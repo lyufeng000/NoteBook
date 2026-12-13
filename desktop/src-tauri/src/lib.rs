@@ -1,0 +1,348 @@
+pub mod commands;
+pub mod fonts;
+pub mod protocol;
+pub mod watcher;
+
+#[cfg(any(debug_assertions, test))]
+use std::path::Path;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+use notebook_core::{NotebookStore, PortablePaths};
+use tauri::{Manager, RunEvent, WebviewUrl, WebviewWindowBuilder, WindowEvent};
+
+use crate::watcher::DbWatcher;
+
+/// Shared desktop host state owned by Tauri.
+pub struct AppState {
+    pub paths: PortablePaths,
+    pub store: Arc<Mutex<Option<NotebookStore>>>,
+    watcher: Mutex<Option<DbWatcher>>,
+}
+
+impl AppState {
+    fn new(paths: PortablePaths, store: NotebookStore) -> Self {
+        Self {
+            paths,
+            store: Arc::new(Mutex::new(Some(store))),
+            watcher: Mutex::new(None),
+        }
+    }
+
+    fn set_watcher(&self, watcher: DbWatcher) {
+        if let Ok(mut guard) = self.watcher.lock() {
+            *guard = Some(watcher);
+        }
+    }
+
+    pub fn set_hot_reload_enabled(&self, enabled: bool) {
+        if let Ok(guard) = self.watcher.lock() {
+            if let Some(ref w) = *guard {
+                w.set_enabled(enabled);
+            }
+        }
+    }
+
+    pub fn record_page_state(&self, page_id: &str, version: i64, updated_at: i64) {
+        if let Ok(guard) = self.watcher.lock() {
+            if let Some(ref w) = *guard {
+                w.record_page_state(page_id, version, updated_at);
+            }
+        }
+    }
+
+    pub fn remove_page_state(&self, page_id: &str) {
+        if let Ok(guard) = self.watcher.lock() {
+            if let Some(ref w) = *guard {
+                w.remove_page_state(page_id);
+            }
+        }
+    }
+
+    pub fn sync_watcher_baseline(&self, store: &NotebookStore) {
+        if let Ok(guard) = self.watcher.lock() {
+            if let Some(ref w) = *guard {
+                w.sync_baseline(store);
+            }
+        }
+    }
+
+    /// Run `PRAGMA wal_checkpoint(TRUNCATE)` while keeping the store open (e.g. on window close request).
+    pub fn checkpoint_now(&self) {
+        if let Ok(guard) = self.store.lock() {
+            if let Some(ref store) = *guard {
+                let _ = store.checkpoint_truncate();
+            }
+        }
+    }
+
+    /// Stop background watcher, execute `PRAGMA wal_checkpoint(TRUNCATE)`, and drop the SQLite
+    /// connection so `-wal` and `-shm` sidecar files are cleanly removed before process exit.
+    pub fn shutdown(&self) {
+        if let Ok(mut w_guard) = self.watcher.lock() {
+            if let Some(w) = w_guard.take() {
+                w.stop();
+            }
+        }
+        if let Ok(mut s_guard) = self.store.lock() {
+            if let Some(store) = s_guard.take() {
+                let _ = store.checkpoint_truncate();
+                drop(store);
+            }
+        }
+    }
+}
+
+/// Detect whether the executable is running inside a Cargo workspace `target/` build directory.
+#[cfg(debug_assertions)]
+fn detect_cargo_workspace_root(exe_dir: &Path) -> Option<PathBuf> {
+    for ancestor in exe_dir.ancestors() {
+        if ancestor
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case("target"))
+        {
+            if let Some(parent) = ancestor.parent() {
+                if parent.join("Cargo.toml").is_file() {
+                    return Some(parent.to_path_buf());
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Resolve the self-contained runtime base directory (NEVER falls back to OS AppData):
+/// 1. Explicit `NOTEBOOK_BASE_DIR` environment variable if set (useful for isolated tests).
+/// 2. In debug builds running from Cargo's `<repo>/target/...`, uses `<repo>/.dev-runtime`
+///    to keep repository sources clean while preserving full portable layout.
+/// 3. In release / installed / standalone portable executables, uses the executable's own directory.
+pub fn resolve_runtime_paths() -> PortablePaths {
+    if let Ok(custom) = std::env::var("NOTEBOOK_BASE_DIR") {
+        let trimmed = custom.trim();
+        if !trimmed.is_empty() {
+            return PortablePaths::from_base_dir(PathBuf::from(trimmed));
+        }
+    }
+
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(exe_dir) = exe.parent() {
+            #[cfg(debug_assertions)]
+            {
+                if let Some(workspace_root) = detect_cargo_workspace_root(exe_dir) {
+                    return PortablePaths::from_base_dir(workspace_root.join(".dev-runtime"));
+                }
+            }
+            return PortablePaths::from_base_dir(exe_dir.to_path_buf());
+        }
+    }
+
+    // Last-resort fallback in debug builds using compile-time manifest dir
+    #[cfg(debug_assertions)]
+    {
+        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        if let Some(repo_root) = manifest_dir.parent().and_then(|p| p.parent()) {
+            return PortablePaths::from_base_dir(repo_root.join(".dev-runtime"));
+        }
+    }
+
+    PortablePaths::from_base_dir(PathBuf::from("."))
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    let paths = resolve_runtime_paths();
+    if let Err(err) = paths.ensure_dirs() {
+        eprintln!("[NoteBook] Failed to initialize portable directories: {err}");
+    }
+
+    // Belt-and-suspenders WebView2 redirect BEFORE Tauri initializes any WebView2 runtime,
+    // ensuring zero writes to `C:\Users\<user>\AppData\Local`.
+    let webview_cache_dir = paths.webview_cache_dir();
+    std::env::set_var("WEBVIEW2_USER_DATA_FOLDER", &webview_cache_dir);
+
+    let mut store = NotebookStore::open_portable(paths.clone())
+        .expect("Failed to open portable NoteBook database");
+
+    // Seed initial welcome workspace on first run and purge expired 30-day trash silently.
+    let _ = store.ensure_default_workspace();
+    let _ = store.purge_expired_trash(None);
+
+    let hot_reload_enabled = store.config().advanced.hot_reload_enabled;
+    let app_state = AppState::new(paths.clone(), store);
+    let protocol_store = Arc::clone(&app_state.store);
+    let watcher_store = Arc::clone(&app_state.store);
+    let window_data_dir = webview_cache_dir.clone();
+
+    let app = tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            if let Some(window) = app.get_webview_window("main") {
+                let _ = window.unminimize();
+                let _ = window.show();
+                let _ = window.set_focus();
+            }
+        }))
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_process::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .manage(app_state)
+        .register_uri_scheme_protocol(protocol::ASSET_PROTOCOL, move |_ctx, request| {
+            protocol::handle_asset_request(&protocol_store, request)
+        })
+        .setup(move |app| {
+            // Create the main window programmatically so `data_directory(...)` is explicitly
+            // pinned to `<base>/cache/webview/` (tauri.conf.json keeps `app.windows: []`).
+            let main_window = WebviewWindowBuilder::new(
+                app,
+                "main",
+                WebviewUrl::App("index.html".into()),
+            )
+            .title("NoteBook")
+            .inner_size(1360.0, 860.0)
+            .min_inner_size(920.0, 620.0)
+            .resizable(true)
+            .center()
+            .data_directory(window_data_dir.clone())
+            .build()?;
+
+            let handle_for_close = app.handle().clone();
+            main_window.on_window_event(move |event| {
+                if matches!(
+                    event,
+                    WindowEvent::CloseRequested { .. } | WindowEvent::Destroyed
+                ) {
+                    if let Some(state) = handle_for_close.try_state::<AppState>() {
+                        state.checkpoint_now();
+                    }
+                }
+            });
+
+            // Start PRAGMA data_version watcher for external `nb` CLI hot reload.
+            let watcher = DbWatcher::start(
+                app.handle().clone(),
+                watcher_store.clone(),
+                hot_reload_enabled,
+            );
+            if let Some(state) = app.try_state::<AppState>() {
+                state.set_watcher(watcher);
+            }
+
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            commands::get_workspace_tree,
+            commands::create_group,
+            commands::update_group,
+            commands::delete_group,
+            commands::create_page,
+            commands::get_page,
+            commands::update_page,
+            commands::move_page,
+            commands::delete_page,
+            commands::get_child_blocks,
+            commands::save_page_blocks,
+            commands::search_global,
+            commands::search_in_page,
+            commands::upload_asset,
+            commands::list_snapshots,
+            commands::create_snapshot,
+            commands::restore_snapshot,
+            commands::list_trash,
+            commands::restore_trash_item,
+            commands::purge_trash_item,
+            commands::empty_trash,
+            commands::get_config,
+            commands::update_config,
+            commands::reset_config,
+            commands::list_system_fonts,
+            commands::generate_html_template,
+            commands::pick_file,
+            commands::pick_directory,
+            commands::pick_save_path,
+            commands::export_notebook,
+            commands::import_notebook,
+            commands::get_runtime_paths,
+            commands::get_app_info,
+            commands::check_for_updates,
+            commands::install_update,
+        ])
+        .build(tauri::generate_context!())
+        .expect("error while building NoteBook Tauri application");
+
+    app.run(|app_handle, event| match event {
+        RunEvent::ExitRequested { .. } => {
+            if let Some(state) = app_handle.try_state::<AppState>() {
+                state.checkpoint_now();
+            }
+        }
+        RunEvent::Exit => {
+            if let Some(state) = app_handle.try_state::<AppState>() {
+                state.shutdown();
+            }
+        }
+        _ => {}
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolves_portable_paths_without_appdata() {
+        let paths = resolve_runtime_paths();
+        let lower_base = paths.base_dir().to_string_lossy().to_ascii_lowercase();
+        let lower_wv = paths
+            .webview_cache_dir()
+            .to_string_lossy()
+            .to_ascii_lowercase();
+        assert!(
+            !lower_base.contains("appdata"),
+            "base dir must not reside in AppData: {lower_base}"
+        );
+        assert!(
+            !lower_wv.contains("appdata"),
+            "webview cache must not reside in AppData: {lower_wv}"
+        );
+        assert!(paths.db_file().ends_with(Path::new("data").join("notebook.nb")));
+        assert!(paths
+            .config_file()
+            .ends_with(Path::new("data").join("config.json")));
+        assert!(paths
+            .webview_cache_dir()
+            .ends_with(Path::new("cache").join("webview")));
+    }
+
+    #[test]
+    fn shutdown_checkpoints_and_removes_wal_sidecar_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "nb_shutdown_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let paths = PortablePaths::from_base_dir(&dir);
+        let mut store = NotebookStore::open_portable(paths.clone()).unwrap();
+        let _ = store.ensure_default_workspace().unwrap();
+        let state = AppState::new(paths.clone(), store);
+
+        state.shutdown();
+
+        let db = paths.db_file();
+        let wal = PathBuf::from(format!("{}-wal", db.display()));
+        let shm = PathBuf::from(format!("{}-shm", db.display()));
+        assert!(db.is_file(), "main notebook.nb must exist");
+        assert!(
+            !wal.exists() || std::fs::metadata(&wal).map(|m| m.len()).unwrap_or(0) == 0,
+            "WAL sidecar must be removed or truncated to 0 bytes after shutdown"
+        );
+        assert!(
+            !shm.exists(),
+            "SHM sidecar must be cleaned up once connection is closed"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

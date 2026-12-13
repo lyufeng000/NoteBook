@@ -1,0 +1,738 @@
+import './editor.css'
+
+import {
+  forwardRef,
+  useCallback,
+  useEffect,
+  useImperativeHandle,
+  useMemo,
+  useRef,
+  useState,
+} from 'react'
+import { EditorContent, useEditor } from '@tiptap/react'
+import StarterKit from '@tiptap/starter-kit'
+import Underline from '@tiptap/extension-underline'
+import TextStyle from '@tiptap/extension-text-style'
+import Color from '@tiptap/extension-color'
+import Highlight from '@tiptap/extension-highlight'
+import Link from '@tiptap/extension-link'
+import Placeholder from '@tiptap/extension-placeholder'
+import Table from '@tiptap/extension-table'
+import TableRow from '@tiptap/extension-table-row'
+import TableHeader from '@tiptap/extension-table-header'
+import TableCell from '@tiptap/extension-table-cell'
+import type {
+  NoteEditorHandle,
+  NoteEditorProps,
+  PageFindMatch,
+  TocItem,
+} from '@/lib/types'
+import { generateShortId } from '@/lib/utils'
+import { EditorContextProvider, type EditorViewportSize } from './EditorContext'
+import {
+  blocksToTipTapDoc,
+  extractTocItemsFromDoc,
+  tipTapDocToBlocks,
+  tocSignature,
+} from './serializer'
+import { looksLikeRichMarkdown, parseMarkdownToTipTapNodes } from './markdownParser'
+import { BlockIdExtension } from './extensions/blockId'
+import { QuoteBlock } from './extensions/quoteBlock'
+import { CalloutBlock } from './extensions/callout'
+import {
+  ToggleBlock,
+  ToggleBody,
+  ToggleHeading,
+  ToggleSummary,
+  collapseAllCollapsibles,
+  expandAllCollapsibles,
+  expandPathToBlockInEditor,
+  toggleLazyRuntimeBridge,
+} from './extensions/toggleBlocks'
+import { InlineMath, MathBlock, mathEditorRuntimeConfig } from './extensions/math'
+import { NbCodeBlock, codeBlockRuntimeConfig } from './extensions/codeBlock'
+import { ImageBlock } from './extensions/imageBlock'
+import { SubpageLinkBlock } from './extensions/subpageLink'
+import { TocBlock } from './extensions/tocBlock'
+import { HtmlEmbedBlock } from './extensions/htmlEmbed'
+import {
+  SmoothCaretExtension,
+  refreshSmoothCaret,
+  smoothCaretRuntimeConfig,
+} from './extensions/smoothCaret'
+import {
+  FindHighlightExtension,
+  setFindHighlightState,
+} from './extensions/findHighlight'
+import { SlashCommandMenu } from './menus/SlashCommandMenu'
+import { SelectionBubbleMenu } from './menus/SelectionBubbleMenu'
+import { BlockGutterControls } from './menus/BlockGutterControls'
+import { TableControls } from './menus/TableControls'
+
+const AUTO_SAVE_DELAY_MS = 650
+
+export const NoteEditor = forwardRef<NoteEditorHandle, NoteEditorProps>(function NoteEditor(
+  {
+    page,
+    blocks,
+    allPages,
+    config,
+    resolvedTheme,
+    findQuery = '',
+    activeFindMatch = null,
+    onSaveBlocks,
+    onLoadChildBlocks,
+    onUploadAsset,
+    onGenerateHtmlTemplate,
+    onNavigatePage,
+    onCreateSubpage,
+    onTocChange,
+    onNotify,
+  },
+  ref
+) {
+  const rootRef = useRef<HTMLDivElement>(null)
+  const surfaceRef = useRef<HTMLDivElement>(null)
+  const imageInputRef = useRef<HTMLInputElement>(null)
+
+  const [tocItems, setTocItems] = useState<TocItem[]>([])
+  const [loadingBlockIds, setLoadingBlockIds] = useState<Set<string>>(() => new Set())
+  const [viewportSize, setViewportSize] = useState<EditorViewportSize>({
+    width: 960,
+    height: 720,
+  })
+
+  // Mutable refs for stable callbacks & optimistic concurrency
+  const pageIdRef = useRef(page.id)
+  const pageVersionRef = useRef(page.version)
+  const lastSavedVersionRef = useRef(page.version)
+  const dirtyRef = useRef(false)
+  const savingRef = useRef(false)
+  const saveTimerRef = useRef<number | null>(null)
+  const suppressSaveRef = useRef(false)
+  const lastTocSigRef = useRef('')
+
+  const configRef = useRef(config)
+  configRef.current = config
+  const onSaveBlocksRef = useRef(onSaveBlocks)
+  onSaveBlocksRef.current = onSaveBlocks
+  const onUploadAssetRef = useRef(onUploadAsset)
+  onUploadAssetRef.current = onUploadAsset
+  const onNotifyRef = useRef(onNotify)
+  onNotifyRef.current = onNotify
+  const onTocChangeRef = useRef(onTocChange)
+  onTocChangeRef.current = onTocChange
+  const onLoadChildBlocksRef = useRef(onLoadChildBlocks)
+  onLoadChildBlocksRef.current = onLoadChildBlocks
+
+  const setBlockLoading = useCallback((blockId: string, loading: boolean) => {
+    setLoadingBlockIds((prev) => {
+      const next = new Set(prev)
+      if (loading) next.add(blockId)
+      else next.delete(blockId)
+      return next
+    })
+  }, [])
+
+  // Keep plugin runtime configs strictly synchronized with Settings
+  useEffect(() => {
+    smoothCaretRuntimeConfig.enabled = config.editor.smooth_caret_enabled
+    smoothCaretRuntimeConfig.speed = config.editor.smooth_caret_speed
+    smoothCaretRuntimeConfig.width = config.editor.smooth_caret_width
+    smoothCaretRuntimeConfig.blink = config.editor.smooth_caret_blink
+    smoothCaretRuntimeConfig.reducedMotion = config.appearance.reduced_motion
+
+    mathEditorRuntimeConfig.autoPairMath = config.editor.auto_pair_math
+    mathEditorRuntimeConfig.inlineMathShortcut = config.shortcuts.inline_math
+
+    codeBlockRuntimeConfig.tabSize = config.editor.tab_size
+    codeBlockRuntimeConfig.defaultLanguage = config.editor.default_code_language
+    codeBlockRuntimeConfig.defaultLineNumbers = config.editor.code_show_line_numbers
+    codeBlockRuntimeConfig.defaultWordWrap = config.editor.code_word_wrap
+  }, [config])
+
+  // Measure the enclosing scroll viewport (`<main>`) for responsive HTML Embed `viewport_pct`
+  useEffect(() => {
+    const el = rootRef.current
+    if (!el) return
+    const target = el.closest('main') ?? el.parentElement ?? el
+    const updateSize = () => {
+      const rect = target.getBoundingClientRect()
+      if (rect.width > 0 && rect.height > 0) {
+        setViewportSize((prev) =>
+          Math.abs(prev.width - rect.width) < 2 && Math.abs(prev.height - rect.height) < 2
+            ? prev
+            : { width: Math.round(rect.width), height: Math.round(rect.height) }
+        )
+      }
+    }
+    updateSize()
+    if (typeof ResizeObserver !== 'undefined') {
+      const ro = new ResizeObserver(updateSize)
+      ro.observe(target)
+      return () => ro.disconnect()
+    }
+    window.addEventListener('resize', updateSize)
+    return () => window.removeEventListener('resize', updateSize)
+  }, [])
+
+  const initialDoc = useMemo(() => blocksToTipTapDoc(blocks), [])
+
+  const performSaveRef = useRef<() => Promise<void>>(async () => {})
+  const scheduleSaveRef = useRef<() => void>(() => {})
+
+  const editor = useEditor({
+    extensions: [
+      StarterKit.configure({
+        heading: { levels: [1, 2, 3, 4] },
+        blockquote: false,
+        codeBlock: false,
+      }),
+      BlockIdExtension,
+      QuoteBlock,
+      CalloutBlock,
+      ToggleHeading,
+      ToggleBlock,
+      ToggleSummary,
+      ToggleBody,
+      InlineMath,
+      MathBlock,
+      NbCodeBlock,
+      Table.configure({
+        resizable: true,
+        allowTableNodeSelection: true,
+      }),
+      TableRow,
+      TableHeader,
+      TableCell,
+      ImageBlock,
+      SubpageLinkBlock,
+      TocBlock,
+      HtmlEmbedBlock,
+      Underline,
+      TextStyle,
+      Color,
+      Highlight.configure({ multicolor: true }),
+      Link.configure({
+        openOnClick: false,
+        autolink: true,
+        linkOnPaste: true,
+      }),
+      Placeholder.configure({
+        placeholder: ({ node }) => {
+          if (node.type.name === 'heading') return `标题 H${node.attrs.level ?? 1}`
+          if (node.type.name === 'toggleSummary') {
+            return node.attrs.level > 0 ? `可折叠标题 H${node.attrs.level}` : '折叠块标题…'
+          }
+          if (node.type.name === 'paragraph') {
+            return '输入正文，键入 / 插入块或 $ 输入 LaTeX 公式…'
+          }
+          return ''
+        },
+        includeChildren: true,
+      }),
+      SmoothCaretExtension,
+      FindHighlightExtension,
+    ],
+    content: initialDoc,
+    editorProps: {
+      attributes: {
+        class: 'nb-prosemirror',
+        spellcheck: 'false',
+      },
+      handleClick(_view, _pos, event) {
+        // Open link on Ctrl/Cmd + Click
+        const target = event.target as HTMLElement | null
+        const linkEl = target?.closest('a')
+        if (linkEl && (event.ctrlKey || event.metaKey)) {
+          const href = linkEl.getAttribute('href')
+          if (href) {
+            window.open(href, '_blank', 'noopener,noreferrer')
+            return true
+          }
+        }
+        return false
+      },
+      handlePaste(view, event) {
+        const dt = event.clipboardData
+        if (!dt) return false
+
+        // 1. Pasted screenshot / image file -> upload to asset_blobs & insert imageBlock
+        const imageFiles: File[] = []
+        for (const item of Array.from(dt.items)) {
+          if (item.kind === 'file' && item.type.startsWith('image/')) {
+            const f = item.getAsFile()
+            if (f) imageFiles.push(f)
+          }
+        }
+        if (imageFiles.length > 0) {
+          event.preventDefault()
+          void (async () => {
+            for (const file of imageFiles) {
+              try {
+                const res = await onUploadAssetRef.current(file)
+                const node = view.state.schema.nodes.imageBlock.create({
+                  blockId: generateShortId('blk'),
+                  assetHash: res.hash,
+                  src: res.url,
+                  widthPct: 100,
+                  caption: '',
+                })
+                const tr = view.state.tr.replaceSelectionWith(node)
+                view.dispatch(tr)
+                onNotifyRef.current?.(`已粘贴并去重入库图片（${res.filename}）`, 'success')
+              } catch (err) {
+                onNotifyRef.current?.(
+                  `图片粘贴入库失败：${err instanceof Error ? err.message : String(err)}`,
+                  'error'
+                )
+              }
+            }
+          })()
+          return true
+        }
+
+        // 2. Smart rich Markdown paste (AI equations, tables, code blocks, headings)
+        if (!configRef.current.editor.smart_paste_markdown) return false
+        const { $from } = view.state.selection
+        if ($from.parent.type.name === 'codeBlock') return false
+
+        const plain = dt.getData('text/plain')
+        const html = dt.getData('text/html')
+        // Prefer rich Markdown parser when text looks like Markdown/LaTeX (including AI chat copy)
+        if (plain && looksLikeRichMarkdown(plain) && (!html || /\$\$|(?<!\\)\$[^$\n]+\$|```|\|.+\|\n\|[-:\s|]+\|/.test(plain))) {
+          const parsedNodes = parseMarkdownToTipTapNodes(plain)
+          if (parsedNodes.length > 0) {
+            event.preventDefault()
+            // Insert via TipTap chain safely
+            const pmNodes = parsedNodes
+              .map((n) => {
+                try {
+                  return view.state.schema.nodeFromJSON(n)
+                } catch {
+                  return null
+                }
+              })
+              .filter((n): n is NonNullable<typeof n> => n !== null)
+            if (pmNodes.length > 0) {
+              let tr = view.state.tr.deleteSelection()
+              const insertAt = tr.selection.from
+              // If inside an empty paragraph, replace that paragraph cleanly
+              const $ins = tr.doc.resolve(insertAt)
+              if ($ins.parent.type.name === 'paragraph' && $ins.parent.content.size === 0) {
+                tr = tr.replaceWith($ins.before(), $ins.after(), pmNodes)
+              } else {
+                tr = tr.insert(insertAt, pmNodes)
+              }
+              view.dispatch(tr.scrollIntoView())
+              return true
+            }
+          }
+        }
+
+        return false
+      },
+      handleDrop(view, event, _slice, moved) {
+        if (moved) return false
+        const files = event.dataTransfer?.files
+        if (!files || files.length === 0) return false
+        const images = Array.from(files).filter((f) => f.type.startsWith('image/'))
+        if (images.length === 0) return false
+        event.preventDefault()
+        const coords = view.posAtCoords({ left: event.clientX, top: event.clientY })
+        void (async () => {
+          for (const file of images) {
+            try {
+              const res = await onUploadAssetRef.current(file)
+              const node = view.state.schema.nodes.imageBlock.create({
+                blockId: generateShortId('blk'),
+                assetHash: res.hash,
+                src: res.url,
+                widthPct: 100,
+                caption: '',
+              })
+              const insertPos = coords?.pos ?? view.state.selection.from
+              const tr = view.state.tr.insert(insertPos, node)
+              view.dispatch(tr)
+              onNotifyRef.current?.(`已拖入图片（${res.filename}）`, 'success')
+            } catch (err) {
+              onNotifyRef.current?.(
+                `拖入图片失败：${err instanceof Error ? err.message : String(err)}`,
+                'error'
+              )
+            }
+          }
+        })()
+        return true
+      },
+    },
+    onUpdate({ editor: ed, transaction }) {
+      // Refresh TOC whenever doc updates
+      const nextToc = extractTocItemsFromDoc(ed.state.doc)
+      const sig = tocSignature(nextToc)
+      if (sig !== lastTocSigRef.current) {
+        lastTocSigRef.current = sig
+        setTocItems(nextToc)
+        onTocChangeRef.current(nextToc)
+      }
+
+      if (suppressSaveRef.current) return
+      // Pure toggle fold events respect `remember_fold_state`
+      if (transaction.getMeta('nbToggleOperation') && !configRef.current.editor.remember_fold_state) {
+        return
+      }
+      if (transaction.docChanged) {
+        dirtyRef.current = true
+        scheduleSaveRef.current()
+      }
+    },
+  })
+
+  // Refresh Smooth Caret immediately when config changes
+  useEffect(() => {
+    if (editor && !editor.isDestroyed) {
+      refreshSmoothCaret(editor.view)
+    }
+  }, [editor, config.editor, config.appearance.reduced_motion])
+
+  // Implement save & debounced auto-save
+  const performSave = useCallback(async () => {
+    if (!editor || editor.isDestroyed || !dirtyRef.current || savingRef.current) return
+    if (saveTimerRef.current !== null) {
+      window.clearTimeout(saveTimerRef.current)
+      saveTimerRef.current = null
+    }
+    savingRef.current = true
+    dirtyRef.current = false
+    const serialized = tipTapDocToBlocks(editor.state.doc, pageIdRef.current)
+    try {
+      const res = await onSaveBlocksRef.current(serialized, pageVersionRef.current)
+      pageVersionRef.current = res.version
+      lastSavedVersionRef.current = res.version
+    } catch (err) {
+      dirtyRef.current = true
+      onNotifyRef.current?.(
+        `保存页面失败：${err instanceof Error ? err.message : String(err)}`,
+        'error'
+      )
+    } finally {
+      savingRef.current = false
+      // If another edit arrived while saving, schedule follow-up save
+      if (dirtyRef.current) {
+        scheduleSaveRef.current()
+      }
+    }
+  }, [editor])
+
+  const scheduleSave = useCallback(() => {
+    if (saveTimerRef.current !== null) {
+      window.clearTimeout(saveTimerRef.current)
+    }
+    saveTimerRef.current = window.setTimeout(() => {
+      saveTimerRef.current = null
+      void performSave()
+    }, AUTO_SAVE_DELAY_MS)
+  }, [performSave])
+
+  performSaveRef.current = performSave
+  scheduleSaveRef.current = scheduleSave
+
+  const onToggleFoldPersist = useCallback(() => {
+    if (configRef.current.editor.remember_fold_state) {
+      dirtyRef.current = true
+      scheduleSave()
+    }
+  }, [scheduleSave])
+
+  // Initial TOC sync once editor mounts
+  useEffect(() => {
+    if (!editor || editor.isDestroyed) return
+    const items = extractTocItemsFromDoc(editor.state.doc)
+    lastTocSigRef.current = tocSignature(items)
+    setTocItems(items)
+    onTocChangeRef.current(items)
+  }, [editor])
+
+  // Synchronize external page changes or hot-reload (`nb://db-changed` / snapshot rollback)
+  useEffect(() => {
+    if (!editor || editor.isDestroyed) return
+    const isDifferentPage = page.id !== pageIdRef.current
+    const isExternalVersionBump =
+      page.id === pageIdRef.current &&
+      page.version > lastSavedVersionRef.current &&
+      !dirtyRef.current &&
+      !savingRef.current
+
+    if (isDifferentPage || isExternalVersionBump) {
+      pageIdRef.current = page.id
+      pageVersionRef.current = page.version
+      lastSavedVersionRef.current = page.version
+      dirtyRef.current = false
+      if (saveTimerRef.current !== null) {
+        window.clearTimeout(saveTimerRef.current)
+        saveTimerRef.current = null
+      }
+      suppressSaveRef.current = true
+      try {
+        editor.commands.setContent(blocksToTipTapDoc(blocks), false)
+        const items = extractTocItemsFromDoc(editor.state.doc)
+        lastTocSigRef.current = tocSignature(items)
+        setTocItems(items)
+        onTocChangeRef.current(items)
+      } finally {
+        suppressSaveRef.current = false
+      }
+    } else if (page.version > pageVersionRef.current) {
+      pageVersionRef.current = page.version
+    }
+  }, [editor, page.id, page.version, blocks])
+
+  // Flush pending save on unmount
+  useEffect(() => {
+    return () => {
+      if (saveTimerRef.current !== null) {
+        window.clearTimeout(saveTimerRef.current)
+        saveTimerRef.current = null
+      }
+      if (dirtyRef.current) {
+        void performSaveRef.current()
+      }
+    }
+  }, [])
+
+  // Helper context bundle for toggle operations + keep shared lazy hydration bridge synced
+  const toggleCtx = useMemo(
+    () => ({
+      onLoadChildBlocks: (parentId: string) => onLoadChildBlocksRef.current(parentId),
+      setBlockLoading,
+      onToggleFoldPersist,
+      onNotify: (msg: string, variant?: 'info' | 'success' | 'warning' | 'error') =>
+        onNotifyRef.current?.(msg, variant),
+    }),
+    [setBlockLoading, onToggleFoldPersist]
+  )
+
+  useEffect(() => {
+    toggleLazyRuntimeBridge.current = toggleCtx
+    return () => {
+      if (toggleLazyRuntimeBridge.current === toggleCtx) {
+        toggleLazyRuntimeBridge.current = null
+      }
+    }
+  }, [toggleCtx])
+
+  const expandPathToBlock = useCallback(
+    async (blockId: string, knownAncestors?: string[]) => {
+      if (!editor || editor.isDestroyed) return
+      await expandPathToBlockInEditor(editor, blockId, knownAncestors, toggleCtx)
+    },
+    [editor, toggleCtx]
+  )
+
+  const scrollToBlock = useCallback(
+    async (
+      blockId: string,
+      options?: { highlight?: boolean; query?: string; matchIndexInBlock?: number }
+    ) => {
+      if (!editor || editor.isDestroyed) return
+      const knownAncestors =
+        activeFindMatch && activeFindMatch.block_id === blockId
+          ? activeFindMatch.ancestor_block_ids
+          : tocItems.find((t) => t.blockId === blockId)?.ancestorIds
+
+      await expandPathToBlock(blockId, knownAncestors)
+
+      if (options?.highlight) {
+        setFindHighlightState(editor.view, { flashBlockId: blockId })
+        window.setTimeout(() => {
+          if (!editor.isDestroyed) {
+            setFindHighlightState(editor.view, { flashBlockId: null })
+          }
+        }, 1500)
+      }
+
+      requestAnimationFrame(() => {
+        requestAnimationFrame(() => {
+          const behavior: ScrollBehavior = configRef.current.appearance.reduced_motion
+            ? 'auto'
+            : 'smooth'
+          const activeMark = surfaceRef.current?.querySelector<HTMLElement>('.nb-find-match-active')
+          if (activeMark && options?.query) {
+            activeMark.scrollIntoView({ behavior, block: 'center' })
+            return
+          }
+          const blockEl = surfaceRef.current?.querySelector<HTMLElement>(
+            `[data-block-id="${CSS.escape(blockId)}"]`
+          )
+          blockEl?.scrollIntoView({ behavior, block: 'center' })
+        })
+      })
+    },
+    [editor, activeFindMatch, tocItems, expandPathToBlock]
+  )
+
+  const setFindHighlight = useCallback(
+    (query: string, match: PageFindMatch | null) => {
+      if (!editor || editor.isDestroyed) return
+      void (async () => {
+        if (match?.block_id) {
+          await expandPathToBlock(match.block_id, match.ancestor_block_ids)
+        }
+        if (editor.isDestroyed) return
+        setFindHighlightState(editor.view, { query, activeMatch: match })
+        if (match?.block_id) {
+          requestAnimationFrame(() => {
+            const behavior: ScrollBehavior = configRef.current.appearance.reduced_motion
+              ? 'auto'
+              : 'smooth'
+            const activeMark = surfaceRef.current?.querySelector<HTMLElement>('.nb-find-match-active')
+            if (activeMark) {
+              activeMark.scrollIntoView({ behavior, block: 'center' })
+            } else {
+              const blockEl = surfaceRef.current?.querySelector<HTMLElement>(
+                `[data-block-id="${CSS.escape(match.block_id)}"]`
+              )
+              blockEl?.scrollIntoView({ behavior, block: 'center' })
+            }
+          })
+        }
+      })()
+    },
+    [editor, expandPathToBlock]
+  )
+
+  // Keep FindHighlight synced with shell props (`findQuery` & `activeFindMatch`)
+  useEffect(() => {
+    if (!editor || editor.isDestroyed) return
+    setFindHighlight(findQuery, activeFindMatch)
+  }, [editor, findQuery, activeFindMatch, setFindHighlight])
+
+  // Expose imperative handle to `@frontend-shell`
+  useImperativeHandle(
+    ref,
+    () => ({
+      expandAll() {
+        if (!editor || editor.isDestroyed) return
+        void expandAllCollapsibles(editor, toggleCtx)
+      },
+      collapseAll() {
+        if (!editor || editor.isDestroyed) return
+        collapseAllCollapsibles(editor, onToggleFoldPersist)
+      },
+      expandPathToBlock(blockId: string) {
+        return expandPathToBlock(blockId)
+      },
+      scrollToBlock,
+      setFindHighlight,
+      focus(position = 'start') {
+        if (!editor || editor.isDestroyed) return
+        editor.commands.focus(position)
+      },
+      async flushSave() {
+        await performSave()
+      },
+    }),
+    [editor, toggleCtx, onToggleFoldPersist, expandPathToBlock, scrollToBlock, setFindHighlight, performSave]
+  )
+
+  // File picker for `/图片` slash command
+  const handleManualImagePick = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0]
+    e.target.value = ''
+    if (!file || !editor || editor.isDestroyed) return
+    try {
+      const res = await onUploadAsset(file)
+      editor
+        .chain()
+        .focus()
+        .insertContent({
+          type: 'imageBlock',
+          attrs: {
+            blockId: generateShortId('blk'),
+            assetHash: res.hash,
+            src: res.url,
+            widthPct: 100,
+            caption: '',
+          },
+        })
+        .run()
+      onNotify?.(`图片已插入（${res.filename}）`, 'success')
+    } catch (err) {
+      onNotify?.(`图片上传失败：${err instanceof Error ? err.message : String(err)}`, 'error')
+    }
+  }
+
+  const contextValue = useMemo(
+    () => ({
+      pageId: page.id,
+      config,
+      resolvedTheme,
+      allPages,
+      tocItems,
+      viewportSize,
+      loadingBlockIds,
+      setBlockLoading,
+      onLoadChildBlocks,
+      onUploadAsset,
+      onGenerateHtmlTemplate,
+      onNavigatePage,
+      onCreateSubpage,
+      onNotify,
+      onJumpToBlock: (blockId: string) => {
+        void scrollToBlock(blockId, { highlight: true })
+      },
+      onToggleFoldPersist,
+      onRequestInsertImage: () => {
+        imageInputRef.current?.click()
+      },
+    }),
+    [
+      page.id,
+      config,
+      resolvedTheme,
+      allPages,
+      tocItems,
+      viewportSize,
+      loadingBlockIds,
+      setBlockLoading,
+      onLoadChildBlocks,
+      onUploadAsset,
+      onGenerateHtmlTemplate,
+      onNavigatePage,
+      onCreateSubpage,
+      onNotify,
+      scrollToBlock,
+      onToggleFoldPersist,
+    ]
+  )
+
+  return (
+    <EditorContextProvider value={contextValue}>
+      <article ref={rootRef} className="nb-editor-root nb-editor-canvas">
+        <div ref={surfaceRef} className="nb-editor-surface pl-8 sm:pl-6">
+          {editor && <BlockGutterControls editor={editor} surfaceRef={surfaceRef} />}
+          <EditorContent editor={editor} />
+        </div>
+
+        {/* Floating Liquid Glass Overlays & Contextual Menus */}
+        {editor && (
+          <>
+            <SlashCommandMenu editor={editor} />
+            <SelectionBubbleMenu editor={editor} />
+            <TableControls editor={editor} />
+          </>
+        )}
+
+        <input
+          ref={imageInputRef}
+          type="file"
+          accept="image/*"
+          className="hidden"
+          onChange={handleManualImagePick}
+        />
+      </article>
+    </EditorContextProvider>
+  )
+})
+
+export default NoteEditor

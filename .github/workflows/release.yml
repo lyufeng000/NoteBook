@@ -1,0 +1,168 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.1.0). Defaults to v<version> from tauri.conf.json when empty."
+        required: false
+        type: string
+      prerelease:
+        description: "Mark GitHub Release as pre-release"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: Build & Publish Windows Release
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Validate signing key secret
+        env:
+          SIGNING_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:SIGNING_KEY)) {
+            Write-Error "Repository secret TAURI_SIGNING_PRIVATE_KEY is required to sign Tauri updater artifacts."
+            exit 1
+          }
+
+      - name: Resolve release tag & verify version consistency
+        id: meta
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_PRERELEASE: ${{ inputs.prerelease }}
+        run: |
+          $tauriConfPath = "desktop/src-tauri/tauri.conf.json"
+          $tauriConf = Get-Content -Raw -Path $tauriConfPath | ConvertFrom-Json
+          $confVersion = [string]$tauriConf.version
+
+          if ($env:GITHUB_EVENT_NAME -eq "push" -and $env:GITHUB_REF_TYPE -eq "tag") {
+            $tag = $env:GITHUB_REF_NAME
+          } elseif (-not [string]::IsNullOrWhiteSpace($env:INPUT_TAG)) {
+            $tag = $env:INPUT_TAG.Trim()
+          } else {
+            $tag = "v$confVersion"
+          }
+
+          if (-not ($tag -match '^v(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)$')) {
+            Write-Error "Invalid release tag '$tag'. Expected SemVer tag starting with 'v' (e.g. v0.1.0)."
+            exit 1
+          }
+          $version = $Matches[1]
+
+          $isPrerelease = ($env:INPUT_PRERELEASE -eq "true") -or $version.Contains("-")
+
+          if ($confVersion -ne $version) {
+            Write-Warning "Version in tauri.conf.json ($confVersion) differs from release tag ($version). Syncing manifest versions in CI workspace."
+            $tauriConf.version = $version
+            $tauriConf | ConvertTo-Json -Depth 20 | Set-Content -Path $tauriConfPath -Encoding UTF8
+
+            $pkgPath = "desktop/package.json"
+            $pkg = Get-Content -Raw -Path $pkgPath | ConvertFrom-Json
+            $pkg.version = $version
+            $pkg | ConvertTo-Json -Depth 20 | Set-Content -Path $pkgPath -Encoding UTF8
+
+            $rootCargo = Get-Content -Raw -Path "Cargo.toml"
+            $rootCargo = [regex]::Replace($rootCargo, '(?ms)(\[workspace\.package\][^\[]*?version\s*=\s*")[^"]+(")', "`${1}$version`${2}", 1)
+            Set-Content -Path "Cargo.toml" -Value $rootCargo -Encoding UTF8 -NoNewline
+
+            $tauriCargoPath = "desktop/src-tauri/Cargo.toml"
+            $tauriCargo = Get-Content -Raw -Path $tauriCargoPath
+            $tauriCargo = [regex]::Replace($tauriCargo, '(?ms)(\[package\][^\[]*?version\s*=\s*")[^"]+(")', "`${1}$version`${2}", 1)
+            Set-Content -Path $tauriCargoPath -Value $tauriCargo -Encoding UTF8 -NoNewline
+          }
+
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "prerelease=$($isPrerelease.ToString().ToLowerInvariant())" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          Write-Host "Resolved release tag=$tag version=$version prerelease=$isPrerelease"
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 12
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: desktop/pnpm-lock.yaml
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install frontend dependencies
+        run: pnpm --dir desktop install --frozen-lockfile
+
+      - name: Release gate - Frontend typecheck & build
+        run: |
+          pnpm --dir desktop run typecheck
+          pnpm --dir desktop run build
+
+      - name: Release gate - Workspace tests
+        run: cargo test --workspace
+
+      - name: Build Release nb CLI binary
+        run: cargo build --release -p notebook-cli
+
+      - name: Install Tauri CLI v2
+        run: npm install -g "@tauri-apps/cli@^2"
+
+      - name: Build signed NSIS installer & publish GitHub Release with latest.json
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          NOTEBOOK_SKIP_BUILD_CLI: "1"
+        with:
+          projectPath: desktop
+          tauriScript: tauri
+          args: --bundles nsis
+          uploadUpdaterJson: true
+          tagName: ${{ steps.meta.outputs.tag }}
+          releaseName: NoteBook ${{ steps.meta.outputs.tag }}
+          releaseBody: |
+            ## NoteBook ${{ steps.meta.outputs.tag }}
+
+            ### 下载说明
+            - **Windows 安装包（推荐）**：`NoteBook_${{ steps.meta.outputs.version }}_x64-setup.exe`（同目录自包含桌面端 + `nb.exe` CLI + `skills/notebook/SKILL.md`，零 `AppData` 残留，支持应用内自动更新）。
+            - **独立 CLI 与技能文件**：`nb-windows-x64.exe` 与 `SKILL.md`（供仅需命令行或 Agent 集成的用户按需单独取用）。
+          releaseDraft: false
+          prerelease: ${{ steps.meta.outputs.prerelease == 'true' }}
+
+      - name: Upload standalone nb CLI & SKILL.md release assets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          $stageDir = Join-Path $env:RUNNER_TEMP "nb-cli-release-assets"
+          New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
+          Copy-Item -Path "target/release/nb.exe" -Destination (Join-Path $stageDir "nb-windows-x64.exe") -Force
+          Copy-Item -Path "skills/notebook/SKILL.md" -Destination (Join-Path $stageDir "SKILL.md") -Force
+          gh release upload $env:RELEASE_TAG `
+            (Join-Path $stageDir "nb-windows-x64.exe") `
+            (Join-Path $stageDir "SKILL.md") `
+            --clobber

@@ -1,0 +1,35 @@
+[package]
+name = "notebook-desktop"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+authors = ["NoteBook Contributors"]
+description = "Tauri 2 desktop host for NoteBook (portable zero-AppData layout, single-instance lock, nb-asset custom protocol, system font enumeration, WAL hot-reload watcher)"
+
+[lib]
+name = "notebook_desktop_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[[bin]]
+name = "notebook-desktop"
+path = "src/main.rs"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+notebook-core = { path = "../../crates/notebook-core" }
+tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
+tauri-plugin-process = "2"
+tauri-plugin-single-instance = "2"
+tauri-plugin-updater = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gdi"] }
+winreg = "0.56"
+
+[features]
+custom-protocol = ["tauri/custom-protocol"]

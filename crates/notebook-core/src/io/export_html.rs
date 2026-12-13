@@ -1,0 +1,1502 @@
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::Path;
+
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use base64::Engine;
+use serde_json::Value;
+
+use crate::error::{CoreError, CoreResult};
+use crate::io::{HtmlExportOptions, StaticExportResult};
+use crate::models::{Block, Page, PageTreeNode};
+use crate::repo::{collect_descendant_page_ids, extract_sha256_hashes, is_block_collapsed};
+use crate::NotebookStore;
+
+/// Export a single page, a sub-page tree, or the entire notebook as a self-contained,
+/// 100% offline-capable single-file `.html` document.
+///
+/// Features preserved in the exported HTML:
+/// - Clean reading typography with interactive Light / Dark theme toggle
+/// - Interactive `<details>` / `<summary>` collapsible headings & toggles + Expand All / Collapse All
+/// - Auto-generated TOC sidebar (and page navigation sidebar for multi-page exports)
+/// - Offline LaTeX formula rendering (`nb-math-inline` / `nb-math-block` with `data-latex` preserved)
+/// - Offline code syntax highlighting & one-click Copy button
+/// - Inline base64 `data:<mime>;base64,...` images embedded from `asset_blobs`
+/// - Sandboxed `iframe` (`sandbox="allow-scripts"`) with `srcdoc` & responsive sizing for `html_embed` blocks
+pub fn export_html(
+    store: &NotebookStore,
+    dest_path: &Path,
+    opts: &HtmlExportOptions,
+) -> CoreResult<StaticExportResult> {
+    if dest_path.as_os_str().is_empty() {
+        return Err(CoreError::Validation(
+            "HTML export destination path cannot be empty".into(),
+        ));
+    }
+    if let Some(parent) = dest_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+
+    // Collect ordered `(page, depth)` list.
+    let pages_with_depth: Vec<(Page, usize)> = match opts.root_page_identifier.as_deref() {
+        Some(ident) if !ident.trim().is_empty() => {
+            let root = store.resolve_page(ident.trim())?;
+            if opts.include_children {
+                let desc_ids = collect_descendant_page_ids(store.db().conn(), &root.id, true)?;
+                let mut sub_pages = vec![root.clone()];
+                for id in desc_ids {
+                    sub_pages.push(store.get_page(&id)?);
+                }
+                flatten_subtree_with_depth(&root.id, &sub_pages)
+            } else {
+                vec![(root, 0)]
+            }
+        }
+        _ => {
+            let workspace = store.get_workspace_tree()?;
+            let mut out = Vec::new();
+            for gt in workspace.groups {
+                flatten_tree_nodes(&gt.pages, 0, &mut out);
+            }
+            out
+        }
+    };
+
+    if pages_with_depth.is_empty() {
+        return Err(CoreError::Validation(
+            "No active pages available to export".into(),
+        ));
+    }
+
+    // Fetch blocks & referenced assets.
+    let mut blocks_by_page: HashMap<String, Vec<Block>> =
+        HashMap::with_capacity(pages_with_depth.len());
+    let mut referenced_hashes: HashSet<String> = HashSet::new();
+    let mut total_blocks = 0_usize;
+
+    for (page, _) in &pages_with_depth {
+        let blocks = store.get_page_blocks(&page.id)?;
+        for b in &blocks {
+            extract_sha256_hashes(&b.props_json, &mut referenced_hashes);
+            extract_sha256_hashes(&b.content_json, &mut referenced_hashes);
+        }
+        total_blocks += blocks.len();
+        blocks_by_page.insert(page.id.clone(), blocks);
+    }
+
+    // Inline all referenced assets as `data:<mime>;base64,...`.
+    let mut asset_data_uris: HashMap<String, String> = HashMap::new();
+    for hash in referenced_hashes {
+        if let Ok(blob) = store.get_asset(&hash) {
+            let b64 = BASE64_STANDARD.encode(&blob.data);
+            asset_data_uris.insert(hash, format!("data:{};base64,{b64}", blob.meta.mime));
+        }
+    }
+
+    let page_names: HashMap<String, String> = pages_with_depth
+        .iter()
+        .map(|(p, _)| (p.id.clone(), p.name.clone()))
+        .collect();
+
+    let doc_title = opts
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .unwrap_or_else(|| {
+            if pages_with_depth.len() == 1 {
+                pages_with_depth[0].0.name.clone()
+            } else {
+                format!("{} — NoteBook Export", pages_with_depth[0].0.name)
+            }
+        });
+
+    let initial_theme = match opts.initial_theme.as_deref() {
+        Some("dark") => "dark",
+        _ => "light",
+    };
+
+    let multi_page = pages_with_depth.len() > 1;
+    let first_page_id = pages_with_depth[0].0.id.clone();
+
+    // Build navigation sidebar list for multi-page exports.
+    let mut nav_html = String::new();
+    if multi_page {
+        nav_html.push_str("<aside class=\"nb-sidebar\" aria-label=\"Pages\"><div class=\"nb-sidebar-title\">页面目录</div><nav class=\"nb-page-nav\">");
+        for (idx, (page, depth)) in pages_with_depth.iter().enumerate() {
+            let active_cls = if idx == 0 { " is-active" } else { "" };
+            let indent = (*depth).min(6) * 14;
+            let icon = page.icon.as_deref().unwrap_or("📄");
+            nav_html.push_str(&format!(
+                "<button type=\"button\" class=\"nb-nav-item{active_cls}\" data-page-target=\"{}\" style=\"padding-left:{}px\"><span class=\"nb-nav-icon\">{}</span><span class=\"nb-nav-label\">{}</span></button>",
+                escape_html_attr(&page.id),
+                12 + indent,
+                escape_html(icon),
+                escape_html(&page.name)
+            ));
+        }
+        nav_html.push_str("</nav></aside>");
+    }
+
+    // Render every page article.
+    let mut articles_html = String::new();
+    for (idx, (page, _)) in pages_with_depth.iter().enumerate() {
+        let blocks = blocks_by_page
+            .get(&page.id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let rendered_blocks = render_blocks_html(blocks, &page_names, &asset_data_uris, initial_theme);
+        let hidden_attr = if idx == 0 { "" } else { " hidden" };
+        let width_cls = if page.full_width { " is-full-width" } else { "" };
+        let icon_html = page
+            .icon
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(|ic| format!("<span class=\"nb-page-icon\">{}</span>", escape_html(ic)))
+            .unwrap_or_default();
+
+        articles_html.push_str(&format!(
+            "<article class=\"nb-article{width_cls}\" id=\"page-{}\" data-page-id=\"{}\"{hidden_attr}>\n  <header class=\"nb-page-header\">{icon_html}<h1 class=\"nb-page-title\">{}</h1></header>\n  <div class=\"nb-page-body\">\n{rendered_blocks}\n  </div>\n</article>\n",
+            escape_html_attr(&page.id),
+            escape_html_attr(&page.id),
+            escape_html(&page.name)
+        ));
+    }
+
+    let html = format!(
+        r#"<!DOCTYPE html>
+<html lang="zh-CN" data-nb-theme="{initial_theme}">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>{title}</title>
+  <style>
+{styles}
+  </style>
+</head>
+<body>
+  <header class="nb-topbar">
+    <div class="nb-topbar-left">
+      <span class="nb-brand">NoteBook</span>
+      <span class="nb-doc-title">{title}</span>
+    </div>
+    <div class="nb-topbar-actions">
+      <button type="button" id="nb-expand-all" class="nb-btn">全部展开</button>
+      <button type="button" id="nb-collapse-all" class="nb-btn">全部折叠</button>
+      <button type="button" id="nb-theme-toggle" class="nb-btn">切换主题</button>
+    </div>
+  </header>
+
+  <div class="nb-shell{multi_cls}">
+    {nav_html}
+    <main class="nb-main" id="nb-main">
+      {articles_html}
+    </main>
+    <aside class="nb-toc-rail" aria-label="Table of contents">
+      <div class="nb-toc-title">本页大纲</div>
+      <nav id="nb-toc-list" class="nb-toc-list"></nav>
+    </aside>
+  </div>
+
+  <script>
+    window.__NB_INITIAL_PAGE_ID__ = {first_page_json};
+{runtime_script}
+  </script>
+</body>
+</html>
+"#,
+        title = escape_html(&doc_title),
+        styles = STATIC_EXPORT_CSS,
+        multi_cls = if multi_page { " has-sidebar" } else { "" },
+        first_page_json = serde_json::to_string(&first_page_id)?,
+        runtime_script = STATIC_EXPORT_JS,
+    );
+
+    fs::write(dest_path, html.as_bytes())?;
+
+    Ok(StaticExportResult {
+        format: "html".to_string(),
+        output_path: dest_path.to_string_lossy().into_owned(),
+        page_count: pages_with_depth.len(),
+        block_count: total_blocks,
+        asset_count: asset_data_uris.len(),
+        total_bytes: html.len() as u64,
+    })
+}
+
+fn flatten_tree_nodes(nodes: &[PageTreeNode], depth: usize, out: &mut Vec<(Page, usize)>) {
+    for node in nodes {
+        out.push((node.page.clone(), depth));
+        flatten_tree_nodes(&node.children, depth + 1, out);
+    }
+}
+
+fn flatten_subtree_with_depth(root_id: &str, pages: &[Page]) -> Vec<(Page, usize)> {
+    let mut by_parent: HashMap<Option<String>, Vec<Page>> = HashMap::new();
+    let mut root_page = None;
+    for p in pages {
+        if p.id == root_id {
+            root_page = Some(p.clone());
+        } else {
+            by_parent
+                .entry(p.parent_id.clone())
+                .or_default()
+                .push(p.clone());
+        }
+    }
+    for list in by_parent.values_mut() {
+        list.sort_by(|a, b| {
+            a.sort_order
+                .partial_cmp(&b.sort_order)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+    }
+
+    let mut out = Vec::new();
+    fn walk(
+        page: Page,
+        depth: usize,
+        map: &HashMap<Option<String>, Vec<Page>>,
+        out: &mut Vec<(Page, usize)>,
+    ) {
+        let pid = page.id.clone();
+        out.push((page, depth));
+        if let Some(kids) = map.get(&Some(pid)) {
+            for kid in kids {
+                walk(kid.clone(), depth + 1, map, out);
+            }
+        }
+    }
+
+    if let Some(rp) = root_page {
+        walk(rp, 0, &by_parent, &mut out);
+    }
+    out
+}
+
+fn render_blocks_html(
+    blocks: &[Block],
+    page_names: &HashMap<String, String>,
+    asset_data_uris: &HashMap<String, String>,
+    initial_theme: &str,
+) -> String {
+    let mut by_parent: HashMap<Option<String>, Vec<&Block>> = HashMap::new();
+    for b in blocks {
+        by_parent
+            .entry(b.parent_block_id.clone())
+            .or_default()
+            .push(b);
+    }
+    for list in by_parent.values_mut() {
+        list.sort_by(|a, b| {
+            a.sort_order
+                .partial_cmp(&b.sort_order)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+    }
+
+    let mut out = String::new();
+    if let Some(roots) = by_parent.get(&None) {
+        for b in roots {
+            out.push_str(&render_block_html(
+                b,
+                &by_parent,
+                page_names,
+                asset_data_uris,
+                initial_theme,
+            ));
+            out.push('\n');
+        }
+    }
+    out
+}
+
+fn render_block_html(
+    block: &Block,
+    by_parent: &HashMap<Option<String>, Vec<&Block>>,
+    page_names: &HashMap<String, String>,
+    asset_data_uris: &HashMap<String, String>,
+    initial_theme: &str,
+) -> String {
+    let props = block.props_value();
+    let content = block.content_value();
+    let children = by_parent
+        .get(&Some(block.id.clone()))
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+
+    let render_children = || -> String {
+        children
+            .iter()
+            .map(|c| render_block_html(c, by_parent, page_names, asset_data_uris, initial_theme))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+
+    let blk_id_attr = escape_html_attr(&block.id);
+
+    match block.block_type.as_str() {
+        "paragraph" => {
+            let inner = render_inline_html(&content, &block.plain_text, page_names);
+            format!("<p id=\"blk-{blk_id_attr}\" class=\"nb-p\">{inner}</p>")
+        }
+
+        "heading" => {
+            let level = props
+                .get("level")
+                .and_then(Value::as_u64)
+                .unwrap_or(1)
+                .clamp(1, 4);
+            let inner = render_inline_html(&content, &block.plain_text, page_names);
+            format!(
+                "<h{level} id=\"blk-{blk_id_attr}\" class=\"nb-h nb-h{level}\" data-toc-heading=\"{level}\">{inner}</h{level}>"
+            )
+        }
+
+        "toggle_heading" | "toggle" => {
+            let collapsed = is_block_collapsed(&block.props_json);
+            let open_attr = if collapsed { "" } else { " open" };
+            let inner = render_inline_html(&content, &block.plain_text, page_names);
+            let child_html = render_children();
+            if block.block_type == "toggle_heading" {
+                let level = props
+                    .get("level")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(2)
+                    .clamp(1, 4);
+                format!(
+                    "<details id=\"blk-{blk_id_attr}\" class=\"nb-toggle nb-toggle-h{level}\"{open_attr}><summary class=\"nb-toggle-summary\"><span class=\"nb-caret\" aria-hidden=\"true\"></span><h{level} class=\"nb-h nb-h{level} nb-toggle-heading-text\" data-toc-heading=\"{level}\">{inner}</h{level}></summary><div class=\"nb-toggle-body\">{child_html}</div></details>"
+                )
+            } else {
+                format!(
+                    "<details id=\"blk-{blk_id_attr}\" class=\"nb-toggle\"{open_attr}><summary class=\"nb-toggle-summary\"><span class=\"nb-caret\" aria-hidden=\"true\"></span><span class=\"nb-toggle-title\">{inner}</span></summary><div class=\"nb-toggle-body\">{child_html}</div></details>"
+                )
+            }
+        }
+
+        "callout" => {
+            let icon = props.get("icon").and_then(Value::as_str).unwrap_or("💡");
+            let bg = sanitize_bg_color(props.get("bg_color").and_then(Value::as_str));
+            let title_html = render_inline_html(&content, &block.plain_text, page_names);
+            let child_html = render_children();
+            format!(
+                "<aside id=\"blk-{blk_id_attr}\" class=\"nb-callout nb-bg-{bg}\"><div class=\"nb-callout-icon\">{}</div><div class=\"nb-callout-content\"><div class=\"nb-callout-title\">{title_html}</div>{child_html}</div></aside>",
+                escape_html(icon)
+            )
+        }
+
+        "quote" => {
+            let bg = sanitize_bg_color(props.get("bg_color").and_then(Value::as_str));
+            let inner = render_inline_html(&content, &block.plain_text, page_names);
+            let child_html = render_children();
+            format!(
+                "<blockquote id=\"blk-{blk_id_attr}\" class=\"nb-quote nb-bg-{bg}\"><p>{inner}</p>{child_html}</blockquote>"
+            )
+        }
+
+        "divider" => format!("<hr id=\"blk-{blk_id_attr}\" class=\"nb-divider\" />"),
+
+        "code_block" => {
+            let lang = props
+                .get("language")
+                .and_then(Value::as_str)
+                .unwrap_or("plaintext");
+            let raw_code = extract_code_text(&content, &block.plain_text);
+            format!(
+                "<div id=\"blk-{blk_id_attr}\" class=\"nb-code-wrap\"><div class=\"nb-code-bar\"><span class=\"nb-code-lang\">{}</span><button type=\"button\" class=\"nb-copy-btn\">复制代码</button></div><pre class=\"nb-code\"><code data-lang=\"{}\">{}</code></pre></div>",
+                escape_html(lang),
+                escape_html_attr(lang),
+                escape_html(&raw_code)
+            )
+        }
+
+        "math_block" => {
+            let latex = props
+                .get("latex")
+                .and_then(Value::as_str)
+                .unwrap_or(&block.plain_text)
+                .trim();
+            format!(
+                "<div id=\"blk-{blk_id_attr}\" class=\"nb-math-block\" data-latex=\"{}\">$${}$$</div>",
+                escape_html_attr(latex),
+                escape_html(latex)
+            )
+        }
+
+        "bullet_list" | "ordered_list" => {
+            let tag = if block.block_type == "ordered_list" {
+                "ol"
+            } else {
+                "ul"
+            };
+            let items_html = render_list_html(&content, &block.plain_text, page_names);
+            format!("<{tag} id=\"blk-{blk_id_attr}\" class=\"nb-list\">{items_html}</{tag}>")
+        }
+
+        "table" => render_table_html(&blk_id_attr, &content, &props, page_names),
+
+        "image" => {
+            let width_pct = props
+                .get("width_pct")
+                .and_then(Value::as_u64)
+                .unwrap_or(100)
+                .clamp(10, 100);
+            let caption = props
+                .get("caption")
+                .and_then(Value::as_str)
+                .unwrap_or(&block.plain_text);
+            let src = props
+                .get("asset_hash")
+                .or_else(|| props.get("assetHash"))
+                .and_then(Value::as_str)
+                .and_then(|h| asset_data_uris.get(h).cloned())
+                .or_else(|| {
+                    props
+                        .get("src")
+                        .and_then(Value::as_str)
+                        .and_then(sanitize_image_src)
+                        .map(String::from)
+                })
+                .unwrap_or_default();
+            let caption_html = if caption.trim().is_empty() {
+                String::new()
+            } else {
+                format!("<figcaption>{}</figcaption>", escape_html(caption))
+            };
+            format!(
+                "<figure id=\"blk-{blk_id_attr}\" class=\"nb-figure\" style=\"width:{width_pct}%\"><img src=\"{}\" alt=\"{}\" loading=\"lazy\" />{caption_html}</figure>",
+                escape_html_attr(&src),
+                escape_html_attr(caption)
+            )
+        }
+
+        "subpage_link" | "subpage" | "page_link" => {
+            let target_id = props
+                .get("target_page_id")
+                .or_else(|| props.get("targetPageId"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let label = page_names
+                .get(target_id)
+                .map(String::as_str)
+                .or_else(|| props.get("target_page_name").and_then(Value::as_str))
+                .unwrap_or(&block.plain_text);
+            if !target_id.is_empty() && page_names.contains_key(target_id) {
+                format!(
+                    "<a id=\"blk-{blk_id_attr}\" class=\"nb-subpage-card\" href=\"#page-{}\" data-page-target=\"{}\"><span aria-hidden=\"true\">📄</span><span>{}</span></a>",
+                    escape_html_attr(target_id),
+                    escape_html_attr(target_id),
+                    escape_html(label)
+                )
+            } else {
+                format!(
+                    "<div id=\"blk-{blk_id_attr}\" class=\"nb-subpage-card\"><span aria-hidden=\"true\">📄</span><span>{}</span></div>",
+                    escape_html(label)
+                )
+            }
+        }
+
+        "toc" => format!(
+            "<div id=\"blk-{blk_id_attr}\" class=\"nb-inline-toc\" data-inline-toc=\"true\"></div>"
+        ),
+
+        "html_embed" => render_html_embed(&blk_id_attr, &props, initial_theme),
+
+        _ => {
+            let inner = render_inline_html(&content, &block.plain_text, page_names);
+            format!("<p id=\"blk-{blk_id_attr}\" class=\"nb-p\">{inner}</p>")
+        }
+    }
+}
+
+fn render_html_embed(blk_id_attr: &str, props: &Value, initial_theme: &str) -> String {
+    let embed = props.get("html_embed").unwrap_or(props);
+    let title = embed
+        .get("title")
+        .and_then(Value::as_str)
+        .unwrap_or("Interactive HTML");
+    let raw_html = embed.get("html").and_then(Value::as_str).unwrap_or("");
+    let width_mode = embed
+        .get("width_mode")
+        .and_then(Value::as_str)
+        .unwrap_or("content_pct");
+    let width_pct = embed
+        .get("width_pct")
+        .and_then(Value::as_u64)
+        .unwrap_or(100)
+        .clamp(20, 100);
+    let height_mode = embed
+        .get("height_mode")
+        .and_then(Value::as_str)
+        .unwrap_or("aspect_ratio");
+    let aspect_ratio = embed
+        .get("aspect_ratio")
+        .and_then(Value::as_str)
+        .unwrap_or("16:9");
+    let viewport_height_pct = embed
+        .get("viewport_height_pct")
+        .and_then(Value::as_u64)
+        .unwrap_or(65)
+        .clamp(20, 100);
+    let height_px = embed.get("height_px").and_then(Value::as_u64);
+
+    let stage_style = match height_mode {
+        "viewport_pct" => format!("height: {viewport_height_pct}vh; min-height: 240px;"),
+        "auto_height" => "height: 360px; min-height: 140px;".to_string(),
+        "fixed_px" => format!("height: {}px;", height_px.unwrap_or(360).clamp(120, 2400)),
+        _ => {
+            let css_ratio = crate::html_template::validate_aspect_ratio(aspect_ratio)
+                .map(|(w, h, _)| format!("{w} / {h}"))
+                .unwrap_or_else(|_| "16 / 9".to_string());
+            format!("aspect-ratio: {css_ratio}; min-height: 220px;")
+        }
+    };
+
+    let wrap_cls = if width_mode == "viewport_pct" {
+        "nb-embed-wrap is-viewport-width"
+    } else {
+        "nb-embed-wrap"
+    };
+
+    let srcdoc = inject_export_iframe_bridge(raw_html, initial_theme);
+    format!(
+        "<section id=\"blk-{blk_id_attr}\" class=\"{wrap_cls}\" style=\"width:{width_pct}%\" data-height-mode=\"{}\"><div class=\"nb-embed-bar\"><span>{}</span><span class=\"nb-embed-meta\">{}% · {}</span></div><div class=\"nb-embed-stage\" style=\"{stage_style}\"><iframe class=\"nb-embed-iframe\" sandbox=\"allow-scripts\" srcdoc=\"{}\" title=\"{}\"></iframe></div></section>",
+        escape_html_attr(height_mode),
+        escape_html(title),
+        width_pct,
+        escape_html(height_mode),
+        escape_html_attr(&srcdoc),
+        escape_html_attr(title)
+    )
+}
+
+fn inject_export_iframe_bridge(raw_html: &str, theme: &str) -> String {
+    let initial_vars = if theme == "dark" {
+        "color-scheme:dark;--nb-bg:#0f172a;--nb-surface:#161b22;--nb-text:#f1f5f9;--nb-fg:#f1f5f9;--nb-muted:#94a3b8;--nb-border:rgba(148,163,184,0.24);--nb-accent:#60a5fa;"
+    } else {
+        "color-scheme:light;--nb-bg:#ffffff;--nb-surface:#f8fafc;--nb-text:#0f172a;--nb-fg:#0f172a;--nb-muted:#475569;--nb-border:rgba(148,163,184,0.32);--nb-accent:#2563eb;"
+    };
+    let theme_style = format!(
+        r#"<style id="nb-host-theme-vars">:root{{{initial_vars}}}:root[data-nb-theme="light"]{{color-scheme:light;--nb-bg:#ffffff;--nb-surface:#f8fafc;--nb-text:#0f172a;--nb-fg:#0f172a;--nb-muted:#475569;--nb-border:rgba(148,163,184,0.32);--nb-accent:#2563eb;}}:root[data-nb-theme="dark"]{{color-scheme:dark;--nb-bg:#0f172a;--nb-surface:#161b22;--nb-text:#f1f5f9;--nb-fg:#f1f5f9;--nb-muted:#94a3b8;--nb-border:rgba(148,163,184,0.24);--nb-accent:#60a5fa;}}</style><script id="nb-export-theme-bridge">(function(){{if(window.__nbExportThemeBridge)return;window.__nbExportThemeBridge=true;window.addEventListener("message",function(ev){{var m=ev&&ev.data;if(!m||typeof m!=="object"||m.type!=="nb:theme")return;if(m.theme==="light"||m.theme==="dark")document.documentElement.setAttribute("data-nb-theme",m.theme);if(m.tokens&&typeof m.tokens==="object"){{var st=document.documentElement.style;for(var k in m.tokens){{if(k.indexOf("--nb-")===0&&typeof m.tokens[k]==="string")st.setProperty(k,m.tokens[k]);}}}}}});}})();</script>"#
+    );
+    let trimmed = raw_html.trim();
+    if trimmed.is_empty() {
+        return format!("<!doctype html><html data-nb-theme=\"{theme}\"><head><meta charset=\"utf-8\"/>{theme_style}</head><body></body></html>");
+    }
+    if let Some(pos) = trimmed.to_ascii_lowercase().find("<head") {
+        if let Some(gt_rel) = trimmed[pos..].find('>') {
+            let insert_at = pos + gt_rel + 1;
+            let mut out = String::with_capacity(trimmed.len() + theme_style.len() + 2);
+            out.push_str(&trimmed[..insert_at]);
+            out.push('\n');
+            out.push_str(&theme_style);
+            out.push_str(&trimmed[insert_at..]);
+            return out;
+        }
+    }
+    format!(
+        "<!doctype html><html data-nb-theme=\"{theme}\"><head><meta charset=\"utf-8\"/>{theme_style}</head><body>{trimmed}</body></html>"
+    )
+}
+
+fn render_inline_html(
+    content: &Value,
+    fallback: &str,
+    page_names: &HashMap<String, String>,
+) -> String {
+    let Some(arr) = content.as_array() else {
+        return escape_html(fallback);
+    };
+    if arr.is_empty() {
+        return escape_html(fallback);
+    }
+
+    let mut out = String::new();
+    for node in arr {
+        let ntype = node.get("type").and_then(Value::as_str).unwrap_or("");
+        match ntype {
+            "text" => {
+                let raw = node.get("text").and_then(Value::as_str).unwrap_or("");
+                let mut piece = escape_html(raw);
+                if let Some(marks) = node.get("marks").and_then(Value::as_array) {
+                    for mark in marks {
+                        let mtype = mark.get("type").and_then(Value::as_str).unwrap_or("");
+                        match mtype {
+                            "code" => piece = format!("<code class=\"nb-inline-code\">{piece}</code>"),
+                            "bold" => piece = format!("<strong>{piece}</strong>"),
+                            "italic" => piece = format!("<em>{piece}</em>"),
+                            "underline" => piece = format!("<u>{piece}</u>"),
+                            "strike" => piece = format!("<s>{piece}</s>"),
+                            "highlight" => piece = format!("<mark class=\"nb-mark\">{piece}</mark>"),
+                            "textStyle" => {
+                                if let Some(color) = mark
+                                    .get("attrs")
+                                    .and_then(|a| a.get("color"))
+                                    .and_then(Value::as_str)
+                                    .and_then(sanitize_css_color)
+                                {
+                                    piece = format!(
+                                        "<span style=\"color:{}\">{piece}</span>",
+                                        escape_html_attr(color)
+                                    );
+                                }
+                            }
+                            "link" => {
+                                let href = mark
+                                    .get("attrs")
+                                    .and_then(|a| a.get("href"))
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("");
+                                if let Some(pid) = href.strip_prefix("nb-page://") {
+                                    if page_names.contains_key(pid) {
+                                        piece = format!(
+                                            "<a class=\"nb-link\" href=\"#page-{}\" data-page-target=\"{}\">{piece}</a>",
+                                            escape_html_attr(pid),
+                                            escape_html_attr(pid)
+                                        );
+                                    } else {
+                                        piece = format!("<span class=\"nb-link-broken\">{piece}</span>");
+                                    }
+                                } else if let Some(safe_href) = sanitize_link_href(href) {
+                                    piece = format!(
+                                        "<a class=\"nb-link\" href=\"{}\" target=\"_blank\" rel=\"noopener noreferrer\">{piece}</a>",
+                                        escape_html_attr(safe_href)
+                                    );
+                                } else {
+                                    piece = format!("<span class=\"nb-link-blocked\">{piece}</span>");
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                out.push_str(&piece);
+            }
+            "inlineMath" => {
+                let latex = node
+                    .get("attrs")
+                    .and_then(|a| a.get("latex"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                out.push_str(&format!(
+                    "<span class=\"nb-math-inline\" data-latex=\"{}\">${}$</span>",
+                    escape_html_attr(latex),
+                    escape_html(latex)
+                ));
+            }
+            "hardBreak" => out.push_str("<br />"),
+            "paragraph" => {
+                if let Some(inner) = node.get("content") {
+                    out.push_str(&render_inline_html(inner, "", page_names));
+                }
+            }
+            _ => {}
+        }
+    }
+    if out.is_empty() && !fallback.is_empty() {
+        escape_html(fallback)
+    } else {
+        out
+    }
+}
+
+fn render_list_html(
+    content: &Value,
+    fallback: &str,
+    page_names: &HashMap<String, String>,
+) -> String {
+    let Some(arr) = content.as_array() else {
+        return fallback
+            .lines()
+            .map(|l| format!("<li>{}</li>", escape_html(l)))
+            .collect::<Vec<_>>()
+            .join("");
+    };
+    let mut out = String::new();
+    for item in arr {
+        if item.get("type").and_then(Value::as_str) == Some("listItem") {
+            let inner = item
+                .get("content")
+                .and_then(Value::as_array)
+                .map(|children| {
+                    children
+                        .iter()
+                        .map(|c| {
+                            render_inline_html(
+                                c.get("content").unwrap_or(&Value::Null),
+                                "",
+                                page_names,
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                })
+                .unwrap_or_default();
+            out.push_str(&format!("<li>{inner}</li>"));
+        } else {
+            let inner = render_inline_html(&Value::Array(vec![item.clone()]), "", page_names);
+            if !inner.is_empty() {
+                out.push_str(&format!("<li>{inner}</li>"));
+            }
+        }
+    }
+    out
+}
+
+fn render_table_html(
+    blk_id_attr: &str,
+    content: &Value,
+    props: &Value,
+    page_names: &HashMap<String, String>,
+) -> String {
+    let mut head_html = String::new();
+    let mut body_html = String::new();
+
+    if let Some(arr) = content.as_array() {
+        for (row_idx, row_val) in arr.iter().enumerate() {
+            if row_val.get("type").and_then(Value::as_str) != Some("tableRow") {
+                continue;
+            }
+            let Some(cells) = row_val.get("content").and_then(Value::as_array) else {
+                continue;
+            };
+            let is_header = row_idx == 0
+                && cells
+                    .iter()
+                    .all(|c| c.get("type").and_then(Value::as_str) == Some("tableHeader"));
+            let mut row_html = String::from("<tr>");
+            for cell in cells {
+                let tag = if cell.get("type").and_then(Value::as_str) == Some("tableHeader") {
+                    "th"
+                } else {
+                    "td"
+                };
+                let inner = cell
+                    .get("content")
+                    .and_then(Value::as_array)
+                    .map(|paras| {
+                        paras
+                            .iter()
+                            .map(|p| {
+                                render_inline_html(
+                                    p.get("content").unwrap_or(&Value::Null),
+                                    "",
+                                    page_names,
+                                )
+                            })
+                            .collect::<Vec<_>>()
+                            .join("<br />")
+                    })
+                    .unwrap_or_default();
+                row_html.push_str(&format!("<{tag}>{inner}</{tag}>"));
+            }
+            row_html.push_str("</tr>");
+            if is_header {
+                head_html.push_str(&row_html);
+            } else {
+                body_html.push_str(&row_html);
+            }
+        }
+    }
+
+    if head_html.is_empty() && body_html.is_empty() {
+        if let Some(table_data) = props.get("table_data").and_then(Value::as_array) {
+            for (r_idx, r) in table_data.iter().enumerate() {
+                if let Some(cells) = r.as_array() {
+                    let tag = if r_idx == 0 { "th" } else { "td" };
+                    let mut row_html = String::from("<tr>");
+                    for c in cells {
+                        row_html.push_str(&format!(
+                            "<{tag}>{}</{tag}>",
+                            escape_html(c.as_str().unwrap_or(""))
+                        ));
+                    }
+                    row_html.push_str("</tr>");
+                    if r_idx == 0 {
+                        head_html.push_str(&row_html);
+                    } else {
+                        body_html.push_str(&row_html);
+                    }
+                }
+            }
+        }
+    }
+
+    format!(
+        "<div id=\"blk-{blk_id_attr}\" class=\"nb-table-wrap\"><table class=\"nb-table\"><thead>{head_html}</thead><tbody>{body_html}</tbody></table></div>"
+    )
+}
+
+fn extract_code_text(content: &Value, fallback: &str) -> String {
+    if let Some(arr) = content.as_array() {
+        let mut out = String::new();
+        for node in arr {
+            if let Some(t) = node.get("text").and_then(Value::as_str) {
+                out.push_str(t);
+            }
+        }
+        if !out.is_empty() {
+            return out;
+        }
+    }
+    fallback.to_string()
+}
+
+fn sanitize_bg_color(raw: Option<&str>) -> &'static str {
+    match raw.unwrap_or("default") {
+        "gray" => "gray",
+        "brown" => "brown",
+        "orange" => "orange",
+        "yellow" => "yellow",
+        "green" => "green",
+        "blue" => "blue",
+        "purple" => "purple",
+        "pink" => "pink",
+        "red" => "red",
+        _ => "default",
+    }
+}
+
+fn sanitize_link_href(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control()) {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("mailto:")
+        || lower.starts_with('#')
+    {
+        return Some(trimmed);
+    }
+    // Allow scheme-less relative paths (no `:` before first `/`, `?`, or `#`).
+    let first_delim = trimmed.find(['/', '?', '#']).unwrap_or(trimmed.len());
+    if !trimmed[..first_delim].contains(':') {
+        return Some(trimmed);
+    }
+    None
+}
+
+fn sanitize_image_src(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control()) {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        return Some(trimmed);
+    }
+    if lower.starts_with("data:image/") {
+        let allowed_raster = [
+            "data:image/png;base64,",
+            "data:image/jpeg;base64,",
+            "data:image/jpg;base64,",
+            "data:image/gif;base64,",
+            "data:image/webp;base64,",
+            "data:image/bmp;base64,",
+            "data:image/avif;base64,",
+            "data:image/x-icon;base64,",
+        ];
+        if allowed_raster.iter().any(|p| lower.starts_with(p)) {
+            return Some(trimmed);
+        }
+        return None;
+    }
+    let first_delim = trimmed.find(['/', '?', '#']).unwrap_or(trimmed.len());
+    if !trimmed[..first_delim].contains(':') {
+        return Some(trimmed);
+    }
+    None
+}
+
+fn sanitize_css_color(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 64 {
+        return None;
+    }
+    if let Some(hex) = trimmed.strip_prefix('#') {
+        if matches!(hex.len(), 3 | 4 | 6 | 8) && hex.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Some(trimmed);
+        }
+        return None;
+    }
+    if trimmed.len() <= 20 && trimmed.chars().all(|c| c.is_ascii_alphabetic()) {
+        return Some(trimmed);
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    for prefix in ["rgb(", "rgba(", "hsl(", "hsla("] {
+        if let Some(rest) = lower.strip_prefix(prefix) {
+            if let Some(inner) = rest.strip_suffix(')') {
+                if !inner.is_empty()
+                    && inner
+                        .chars()
+                        .all(|c| c.is_ascii_digit() || matches!(c, '.' | ',' | '%' | ' ' | '/'))
+                {
+                    return Some(trimmed);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn escape_html(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+fn escape_html_attr(s: &str) -> String {
+    escape_html(s)
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
+}
+
+const STATIC_EXPORT_CSS: &str = r#"
+:root {
+  color-scheme: light;
+  --nb-bg: #ffffff;
+  --nb-surface: #f7f8fa;
+  --nb-surface-2: #eef1f6;
+  --nb-text: #16181d;
+  --nb-fg: #16181d;
+  --nb-muted: #5c6676;
+  --nb-border: rgba(22, 24, 29, 0.12);
+  --nb-accent: #2563eb;
+  --nb-accent-soft: rgba(37, 99, 235, 0.1);
+  --nb-code-bg: #f3f5f8;
+  --nb-font-sans: system-ui, -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+  --nb-font-mono: ui-monospace, "Cascadia Code", "JetBrains Mono", Consolas, monospace;
+  --nb-font-math: "Cambria Math", "STIX Two Math", "Times New Roman", serif;
+}
+
+:root[data-nb-theme="dark"] {
+  color-scheme: dark;
+  --nb-bg: #0f1218;
+  --nb-surface: #161b24;
+  --nb-surface-2: #1e2532;
+  --nb-text: #edf1f7;
+  --nb-fg: #edf1f7;
+  --nb-muted: #97a3b6;
+  --nb-border: rgba(237, 241, 247, 0.14);
+  --nb-accent: #60a5fa;
+  --nb-accent-soft: rgba(96, 165, 250, 0.14);
+  --nb-code-bg: #141923;
+}
+
+*, *::before, *::after { box-sizing: border-box; }
+html, body {
+  margin: 0; padding: 0;
+  background: var(--nb-bg); color: var(--nb-text);
+  font-family: var(--nb-font-sans); line-height: 1.68;
+}
+
+.nb-topbar {
+  position: sticky; top: 0; z-index: 20;
+  display: flex; align-items: center; justify-content: space-between; gap: 1rem;
+  padding: 0.65rem 1.25rem;
+  background: color-mix(in srgb, var(--nb-bg) 88%, transparent);
+  backdrop-filter: blur(10px);
+  border-bottom: 1px solid var(--nb-border);
+}
+.nb-topbar-left { display: flex; align-items: center; gap: 0.75rem; min-width: 0; }
+.nb-brand { font-weight: 700; font-size: 0.9rem; color: var(--nb-accent); letter-spacing: 0.02em; }
+.nb-doc-title { font-size: 0.9rem; color: var(--nb-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.nb-topbar-actions { display: flex; gap: 0.5rem; flex-shrink: 0; }
+.nb-btn {
+  appearance: none; border: 1px solid var(--nb-border); background: var(--nb-surface);
+  color: var(--nb-text); border-radius: 0.5rem; padding: 0.35rem 0.7rem;
+  font-size: 0.82rem; cursor: pointer; transition: background 0.15s ease;
+}
+.nb-btn:hover { background: var(--nb-surface-2); }
+
+.nb-shell {
+  display: grid; grid-template-columns: minmax(0, 1fr) 230px;
+  max-width: 1400px; margin: 0 auto; min-height: calc(100vh - 52px);
+}
+.nb-shell.has-sidebar { grid-template-columns: 250px minmax(0, 1fr) 220px; }
+
+.nb-sidebar, .nb-toc-rail {
+  position: sticky; top: 52px; height: calc(100vh - 52px); overflow-y: auto;
+  padding: 1.1rem 0.75rem; border-color: var(--nb-border);
+}
+.nb-sidebar { border-right: 1px solid var(--nb-border); background: var(--nb-surface); }
+.nb-toc-rail { border-left: 1px solid var(--nb-border); }
+.nb-sidebar-title, .nb-toc-title {
+  font-size: 0.75rem; font-weight: 600; text-transform: uppercase;
+  color: var(--nb-muted); letter-spacing: 0.05em; margin-bottom: 0.6rem; padding: 0 0.5rem;
+}
+.nb-nav-item {
+  width: 100%; text-align: left; display: flex; align-items: center; gap: 0.45rem;
+  border: none; background: transparent; color: var(--nb-text);
+  padding: 0.42rem 0.6rem; border-radius: 0.45rem; cursor: pointer; font-size: 0.88rem;
+}
+.nb-nav-item:hover { background: var(--nb-surface-2); }
+.nb-nav-item.is-active { background: var(--nb-accent-soft); color: var(--nb-accent); font-weight: 600; }
+.nb-nav-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+.nb-main { padding: 2rem clamp(1.2rem, 4vw, 3rem) 4rem; min-width: 0; }
+.nb-article { max-width: 780px; margin: 0 auto; }
+.nb-article.is-full-width { max-width: 100%; }
+.nb-page-header { display: flex; align-items: center; gap: 0.6rem; margin-bottom: 1.5rem; padding-bottom: 0.75rem; border-bottom: 1px solid var(--nb-border); }
+.nb-page-icon { font-size: 1.9rem; line-height: 1; }
+.nb-page-title { margin: 0; font-size: 2rem; line-height: 1.25; }
+
+.nb-h { margin: 1.5rem 0 0.6rem; line-height: 1.35; font-weight: 700; }
+.nb-h1 { font-size: 1.65rem; }
+.nb-h2 { font-size: 1.35rem; }
+.nb-h3 { font-size: 1.12rem; }
+.nb-h4 { font-size: 1rem; }
+.nb-p { margin: 0.55rem 0; }
+.nb-divider { border: none; border-top: 1px solid var(--nb-border); margin: 1.25rem 0; }
+
+.nb-toggle { margin: 0.65rem 0; }
+.nb-toggle-summary {
+  list-style: none; display: flex; align-items: center; gap: 0.45rem;
+  cursor: pointer; user-select: none; padding: 0.25rem 0.3rem; border-radius: 0.4rem;
+}
+.nb-toggle-summary::-webkit-details-marker { display: none; }
+.nb-toggle-summary:hover { background: var(--nb-surface); }
+.nb-caret {
+  width: 0; height: 0; flex-shrink: 0;
+  border-top: 5px solid transparent; border-bottom: 5px solid transparent;
+  border-left: 7px solid var(--nb-muted); transition: transform 0.15s ease;
+}
+.nb-toggle[open] > .nb-toggle-summary > .nb-caret { transform: rotate(90deg); }
+.nb-toggle-heading-text { margin: 0; }
+.nb-toggle-body {
+  padding-left: 1.35rem; margin-left: 0.45rem; margin-top: 0.35rem;
+  border-left: 2px solid var(--nb-border);
+}
+
+.nb-callout {
+  display: flex; gap: 0.75rem; padding: 0.85rem 1rem; margin: 0.85rem 0;
+  border-radius: 0.65rem; border: 1px solid var(--nb-border); background: var(--nb-surface);
+}
+.nb-callout-icon { font-size: 1.15rem; line-height: 1.4; flex-shrink: 0; }
+.nb-callout-content { flex: 1; min-width: 0; }
+.nb-callout-title { font-weight: 600; margin-bottom: 0.2rem; }
+.nb-quote {
+  margin: 0.85rem 0; padding: 0.65rem 1rem; border-left: 3px solid var(--nb-accent);
+  background: var(--nb-surface); border-radius: 0 0.5rem 0.5rem 0;
+}
+.nb-quote p { margin: 0.2rem 0; }
+.nb-bg-blue { background: rgba(37, 99, 235, 0.08); }
+.nb-bg-green { background: rgba(22, 163, 74, 0.09); }
+.nb-bg-yellow { background: rgba(234, 179, 8, 0.12); }
+.nb-bg-red { background: rgba(220, 38, 38, 0.1); }
+.nb-bg-purple { background: rgba(147, 51, 234, 0.09); }
+.nb-bg-orange { background: rgba(234, 88, 12, 0.1); }
+.nb-bg-gray { background: var(--nb-surface); }
+
+.nb-code-wrap { margin: 0.9rem 0; border: 1px solid var(--nb-border); border-radius: 0.65rem; overflow: hidden; background: var(--nb-code-bg); }
+.nb-code-bar { display: flex; align-items: center; justify-content: space-between; padding: 0.35rem 0.75rem; border-bottom: 1px solid var(--nb-border); font-size: 0.75rem; color: var(--nb-muted); font-family: var(--nb-font-mono); }
+.nb-copy-btn { border: 1px solid var(--nb-border); background: var(--nb-bg); color: var(--nb-text); border-radius: 0.35rem; padding: 0.15rem 0.5rem; font-size: 0.74rem; cursor: pointer; }
+.nb-code { margin: 0; padding: 0.85rem 1rem; overflow-x: auto; font-family: var(--nb-font-mono); font-size: 0.88rem; line-height: 1.55; }
+.nb-inline-code { font-family: var(--nb-font-mono); font-size: 0.88em; padding: 0.12em 0.38em; border-radius: 0.3rem; background: var(--nb-surface-2); }
+.tok-kw { color: #c026d3; font-weight: 600; }
+.tok-str { color: #16a34a; }
+.tok-num { color: #ea580c; }
+.tok-cm { color: var(--nb-muted); font-style: italic; }
+:root[data-nb-theme="dark"] .tok-kw { color: #e879f9; }
+:root[data-nb-theme="dark"] .tok-str { color: #4ade80; }
+:root[data-nb-theme="dark"] .tok-num { color: #fb923c; }
+
+.nb-math-block {
+  margin: 0.95rem 0; padding: 0.85rem 1rem; overflow-x: auto; text-align: center;
+  font-family: var(--nb-font-math); font-size: 1.15rem; background: var(--nb-surface);
+  border-radius: 0.6rem; border: 1px solid var(--nb-border);
+}
+.nb-math-inline { font-family: var(--nb-font-math); font-size: 1.05em; padding: 0 0.14em; }
+.nb-frac { display: inline-flex; flex-direction: column; align-items: center; vertical-align: middle; margin: 0 0.15em; font-size: 0.92em; }
+.nb-frac-num { border-bottom: 1px solid currentColor; padding: 0 0.2em; line-height: 1.15; }
+.nb-frac-den { padding: 0 0.2em; line-height: 1.15; }
+.nb-sqrt { display: inline-flex; align-items: baseline; }
+.nb-sqrt-body { border-top: 1px solid currentColor; padding: 0 0.18em; }
+.nb-matrix { display: inline-table; vertical-align: middle; border-left: 1.5px solid currentColor; border-right: 1.5px solid currentColor; border-radius: 4px; padding: 0.1em 0.35em; margin: 0 0.2em; }
+.nb-matrix td { padding: 0.1em 0.4em; text-align: center; }
+
+.nb-table-wrap { margin: 0.95rem 0; overflow-x: auto; }
+.nb-table { width: 100%; border-collapse: collapse; font-size: 0.94rem; }
+.nb-table th, .nb-table td { border: 1px solid var(--nb-border); padding: 0.5rem 0.7rem; text-align: left; }
+.nb-table th { background: var(--nb-surface); font-weight: 600; }
+
+.nb-list { padding-left: 1.5rem; margin: 0.5rem 0; }
+.nb-list li { margin: 0.25rem 0; }
+.nb-figure { margin: 1rem auto; text-align: center; }
+.nb-figure img { max-width: 100%; height: auto; border-radius: 0.55rem; border: 1px solid var(--nb-border); }
+.nb-figure figcaption { margin-top: 0.4rem; font-size: 0.84rem; color: var(--nb-muted); }
+
+.nb-subpage-card {
+  display: inline-flex; align-items: center; gap: 0.45rem; margin: 0.4rem 0;
+  padding: 0.45rem 0.8rem; border-radius: 0.55rem; border: 1px solid var(--nb-border);
+  background: var(--nb-surface); color: var(--nb-text); text-decoration: none; font-weight: 500;
+}
+.nb-subpage-card:hover { border-color: var(--nb-accent); color: var(--nb-accent); }
+.nb-link { color: var(--nb-accent); text-decoration: underline; text-underline-offset: 2px; }
+.nb-mark { background: rgba(250, 204, 21, 0.35); color: inherit; padding: 0 0.15em; border-radius: 0.2rem; }
+
+.nb-embed-wrap { margin: 1rem auto; border: 1px solid var(--nb-border); border-radius: 0.75rem; overflow: hidden; background: var(--nb-surface); }
+.nb-embed-bar { display: flex; justify-content: space-between; padding: 0.4rem 0.75rem; font-size: 0.78rem; color: var(--nb-muted); border-bottom: 1px solid var(--nb-border); }
+.nb-embed-stage { position: relative; width: 100%; }
+.nb-embed-iframe { position: absolute; inset: 0; width: 100%; height: 100%; border: none; display: block; background: var(--nb-bg); }
+
+.nb-toc-list { display: flex; flex-direction: column; gap: 0.2rem; }
+.nb-toc-item {
+  display: block; font-size: 0.82rem; color: var(--nb-muted); text-decoration: none;
+  padding: 0.24rem 0.45rem; border-radius: 0.35rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.nb-toc-item:hover { background: var(--nb-surface); color: var(--nb-text); }
+
+@media (max-width: 1080px) {
+  .nb-shell, .nb-shell.has-sidebar { grid-template-columns: 1fr; }
+  .nb-sidebar, .nb-toc-rail { position: static; height: auto; border: none; border-bottom: 1px solid var(--nb-border); }
+}
+"#;
+
+const STATIC_EXPORT_JS: &str = r#"
+(function () {
+  const root = document.documentElement;
+  let activePageId = window.__NB_INITIAL_PAGE_ID__;
+
+  function getActiveArticle() {
+    return document.querySelector('.nb-article:not([hidden])');
+  }
+
+  function buildToc() {
+    const tocEl = document.getElementById('nb-toc-list');
+    const article = getActiveArticle();
+    if (!tocEl || !article) return;
+    tocEl.innerHTML = '';
+    const headings = article.querySelectorAll('[data-toc-heading]');
+    headings.forEach(function (el) {
+      const level = Number(el.getAttribute('data-toc-heading') || '1');
+      const link = document.createElement('a');
+      link.className = 'nb-toc-item';
+      link.style.paddingLeft = (8 + (level - 1) * 12) + 'px';
+      link.textContent = el.textContent || '';
+      const targetId = el.id || (el.closest('details') && el.closest('details').id) || '';
+      link.href = '#' + targetId;
+      link.setAttribute('data-toc-target', targetId);
+      tocEl.appendChild(link);
+    });
+    const inlineTocs = article.querySelectorAll('[data-inline-toc="true"]');
+    inlineTocs.forEach(function (box) {
+      box.innerHTML = tocEl.innerHTML;
+    });
+  }
+
+  function showPage(pageId) {
+    const articles = document.querySelectorAll('.nb-article');
+    let found = false;
+    articles.forEach(function (a) {
+      const match = a.getAttribute('data-page-id') === pageId;
+      a.hidden = !match;
+      if (match) found = true;
+    });
+    if (!found) return;
+    activePageId = pageId;
+    document.querySelectorAll('.nb-nav-item').forEach(function (btn) {
+      btn.classList.toggle('is-active', btn.getAttribute('data-page-target') === pageId);
+    });
+    buildToc();
+    window.scrollTo({ top: 0, behavior: 'auto' });
+  }
+
+  document.addEventListener('click', function (ev) {
+    const tocItem = ev.target.closest('.nb-toc-item[data-toc-target]');
+    if (tocItem) {
+      ev.preventDefault();
+      const targetId = tocItem.getAttribute('data-toc-target');
+      const article = getActiveArticle();
+      const targetEl = targetId && article ? article.querySelector('#' + CSS.escape(targetId)) : null;
+      if (targetEl) {
+        let p = targetEl;
+        while (p && p !== article) {
+          if (p.tagName === 'DETAILS') p.open = true;
+          p = p.parentElement;
+        }
+        targetEl.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      }
+      return;
+    }
+    const target = ev.target.closest('[data-page-target]');
+    if (target) {
+      ev.preventDefault();
+      showPage(target.getAttribute('data-page-target'));
+      return;
+    }
+    const copyBtn = ev.target.closest('.nb-copy-btn');
+    if (copyBtn) {
+      const code = copyBtn.closest('.nb-code-wrap')?.querySelector('code')?.textContent || '';
+      if (navigator.clipboard) {
+        navigator.clipboard.writeText(code).then(function () {
+          const old = copyBtn.textContent;
+          copyBtn.textContent = '已复制';
+          setTimeout(function () { copyBtn.textContent = old; }, 1400);
+        }).catch(function () {});
+      }
+    }
+  });
+
+  document.getElementById('nb-expand-all')?.addEventListener('click', function () {
+    const article = getActiveArticle();
+    if (!article) return;
+    article.querySelectorAll('details.nb-toggle').forEach(function (d) { d.open = true; });
+  });
+
+  document.getElementById('nb-collapse-all')?.addEventListener('click', function () {
+    const article = getActiveArticle();
+    if (!article) return;
+    article.querySelectorAll('details.nb-toggle').forEach(function (d) { d.open = false; });
+  });
+
+  const EMBED_THEME_TOKENS = {
+    light: {
+      '--nb-bg': '#ffffff',
+      '--nb-surface': '#f8fafc',
+      '--nb-text': '#0f172a',
+      '--nb-fg': '#0f172a',
+      '--nb-muted': '#475569',
+      '--nb-border': 'rgba(148, 163, 184, 0.32)',
+      '--nb-accent': '#2563eb'
+    },
+    dark: {
+      '--nb-bg': '#0f172a',
+      '--nb-surface': '#161b22',
+      '--nb-text': '#f1f5f9',
+      '--nb-fg': '#f1f5f9',
+      '--nb-muted': '#94a3b8',
+      '--nb-border': 'rgba(148, 163, 184, 0.24)',
+      '--nb-accent': '#60a5fa'
+    }
+  };
+
+  function broadcastTheme(theme) {
+    const tokens = EMBED_THEME_TOKENS[theme] || EMBED_THEME_TOKENS.light;
+    document.querySelectorAll('iframe.nb-embed-iframe').forEach(function (iframe) {
+      try {
+        iframe.contentWindow.postMessage({ type: 'nb:theme', theme: theme, tokens: tokens }, '*');
+      } catch (_) {}
+    });
+  }
+
+  document.getElementById('nb-theme-toggle')?.addEventListener('click', function () {
+    const next = root.getAttribute('data-nb-theme') === 'dark' ? 'light' : 'dark';
+    root.setAttribute('data-nb-theme', next);
+    broadcastTheme(next);
+  });
+
+  // Sync auto_height HTML embeds via postMessage
+  window.addEventListener('message', function (ev) {
+    const d = ev.data;
+    if (!d || typeof d !== 'object') return;
+    if (d.type === 'nb-html-embed-resize' && typeof d.height === 'number' && Number.isFinite(d.height)) {
+      document.querySelectorAll('iframe.nb-embed-iframe').forEach(function (iframe) {
+        if (iframe.contentWindow === ev.source) {
+          const stage = iframe.closest('.nb-embed-stage');
+          if (stage) stage.style.height = Math.max(140, Math.min(2600, Math.ceil(d.height))) + 'px';
+        }
+      });
+    }
+  });
+
+  // Offline zero-dependency LaTeX parser with balanced-brace recursion & exact token lookup
+  const SYMBOLS = {
+    '\\alpha': 'α', '\\beta': 'β', '\\gamma': 'γ', '\\delta': 'δ', '\\epsilon': 'ε', '\\varepsilon': 'ε',
+    '\\zeta': 'ζ', '\\eta': 'η', '\\theta': 'θ', '\\vartheta': 'ϑ', '\\iota': 'ι', '\\kappa': 'κ',
+    '\\lambda': 'λ', '\\mu': 'μ', '\\nu': 'ν', '\\xi': 'ξ', '\\pi': 'π', '\\rho': 'ρ', '\\sigma': 'σ',
+    '\\tau': 'τ', '\\upsilon': 'υ', '\\phi': 'φ', '\\varphi': 'φ', '\\chi': 'χ', '\\psi': 'ψ', '\\omega': 'ω',
+    '\\Gamma': 'Γ', '\\Delta': 'Δ', '\\Theta': 'Θ', '\\Lambda': 'Λ', '\\Xi': 'Ξ', '\\Pi': 'Π',
+    '\\Sigma': 'Σ', '\\Phi': 'Φ', '\\Psi': 'Ψ', '\\Omega': 'Ω',
+    '\\infty': '∞', '\\partial': '∂', '\\nabla': '∇', '\\pm': '±', '\\mp': '∓', '\\times': '×', '\\cdot': '·',
+    '\\div': '÷', '\\le': '≤', '\\leq': '≤', '\\ge': '≥', '\\geq': '≥', '\\ne': '≠', '\\neq': '≠',
+    '\\approx': '≈', '\\equiv': '≡', '\\sim': '∼', '\\propto': '∝', '\\to': '→', '\\rightarrow': '→',
+    '\\leftarrow': '←', '\\Rightarrow': '⇒', '\\Leftarrow': '⇐', '\\iff': '⇔', '\\leftrightarrow': '↔',
+    '\\in': '∈', '\\notin': '∉', '\\subset': '⊂', '\\subseteq': '⊆', '\\supset': '⊃', '\\cup': '∪', '\\cap': '∩',
+    '\\forall': '∀', '\\exists': '∃', '\\emptyset': '∅',
+    '\\int': '∫', '\\iint': '∬', '\\iiint': '∭', '\\oint': '∮', '\\sum': '∑', '\\prod': '∏',
+    '\\lim': 'lim', '\\sin': 'sin', '\\cos': 'cos', '\\tan': 'tan', '\\cot': 'cot', '\\sec': 'sec', '\\csc': 'csc',
+    '\\ln': 'ln', '\\log': 'log', '\\exp': 'exp', '\\det': 'det', '\\max': 'max', '\\min': 'min',
+    '\\dots': '…', '\\cdots': '⋯', '\\ldots': '…', '\\vdots': '⋮', '\\ddots': '⋱',
+    '\\,': ' ', '\\;': ' ', '\\:': ' ', '\\!': '', '\\quad': '  ', '\\qquad': '    ',
+    '\\left': '', '\\right': '', '\\big': '', '\\Big': '', '\\bigg': '', '\\Bigg': ''
+  };
+
+  function escHtml(s) {
+    return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  }
+
+  function readGroup(src, start) {
+    let i = start;
+    while (i < src.length && (src[i] === ' ' || src[i] === '\t')) i++;
+    if (i >= src.length) return null;
+    if (src[i] === '{') {
+      let depth = 1;
+      let j = i + 1;
+      while (j < src.length && depth > 0) {
+        if (src[j] === '\\' && j + 1 < src.length) {
+          j += 2;
+          continue;
+        }
+        if (src[j] === '{') depth++;
+        else if (src[j] === '}') depth--;
+        j++;
+      }
+      if (depth !== 0) return null;
+      return { content: src.slice(i + 1, j - 1), next: j };
+    }
+    if (src[i] === '\\') {
+      const m = /^\\([a-zA-Z]+|.)/.exec(src.slice(i));
+      if (m) return { content: m[0], next: i + m[0].length };
+    }
+    return { content: src[i], next: i + 1 };
+  }
+
+  function renderLatexInner(src, depth) {
+    if (depth > 12) return escHtml(src);
+    let out = '';
+    let i = 0;
+    while (i < src.length) {
+      if (src.startsWith('\\begin{', i)) {
+        const envMatch = /^\\begin\{([pbvV]?matrix)\}([\s\S]*?)\\end\{\1\}/.exec(src.slice(i));
+        if (envMatch) {
+          const rows = envMatch[2].trim().split(/\\\\/).map(function (r) {
+            const cols = r.split('&').map(function (c) {
+              return '<td>' + renderLatexInner(c.trim(), depth + 1) + '</td>';
+            }).join('');
+            return '<tr>' + cols + '</tr>';
+          }).join('');
+          out += '<table class="nb-matrix">' + rows + '</table>';
+          i += envMatch[0].length;
+          continue;
+        }
+      }
+      if (src[i] === '\\') {
+        const cmdMatch = /^\\([a-zA-Z]+|[,;:!{}%$&#_])/.exec(src.slice(i));
+        if (cmdMatch) {
+          const cmd = cmdMatch[0];
+          const afterCmd = i + cmd.length;
+          if (cmd === '\\frac' || cmd === '\\dfrac' || cmd === '\\tfrac') {
+            const num = readGroup(src, afterCmd);
+            const den = num ? readGroup(src, num.next) : null;
+            if (num && den) {
+              out += '<span class="nb-frac"><span class="nb-frac-num">' +
+                renderLatexInner(num.content, depth + 1) +
+                '</span><span class="nb-frac-den">' +
+                renderLatexInner(den.content, depth + 1) +
+                '</span></span>';
+              i = den.next;
+              continue;
+            }
+          }
+          if (cmd === '\\sqrt') {
+            let pos = afterCmd;
+            let rootIdx = '';
+            while (pos < src.length && src[pos] === ' ') pos++;
+            if (src[pos] === '[') {
+              const closeBr = src.indexOf(']', pos + 1);
+              if (closeBr !== -1) {
+                rootIdx = '<sup>' + renderLatexInner(src.slice(pos + 1, closeBr), depth + 1) + '</sup>';
+                pos = closeBr + 1;
+              }
+            }
+            const body = readGroup(src, pos);
+            if (body) {
+              out += '<span class="nb-sqrt">' + rootIdx + '√<span class="nb-sqrt-body">' +
+                renderLatexInner(body.content, depth + 1) + '</span></span>';
+              i = body.next;
+              continue;
+            }
+          }
+          if (cmd === '\\text' || cmd === '\\mathrm' || cmd === '\\mathbf' || cmd === '\\mathbb') {
+            const grp = readGroup(src, afterCmd);
+            if (grp) {
+              const cls = cmd === '\\mathbf' ? ' style="font-weight:700"' : '';
+              out += '<span' + cls + '>' + escHtml(grp.content) + '</span>';
+              i = grp.next;
+              continue;
+            }
+          }
+          if (Object.prototype.hasOwnProperty.call(SYMBOLS, cmd)) {
+            out += SYMBOLS[cmd];
+            i = afterCmd;
+            continue;
+          }
+          if (cmd === '\\{' || cmd === '\\}' || cmd === '\\%' || cmd === '\\$' || cmd === '\\_' || cmd === '\\&') {
+            out += escHtml(cmd[1]);
+            i = afterCmd;
+            continue;
+          }
+          out += escHtml(cmd);
+          i = afterCmd;
+          continue;
+        }
+      }
+      if (src[i] === '^' || src[i] === '_') {
+        const tag = src[i] === '^' ? 'sup' : 'sub';
+        const grp = readGroup(src, i + 1);
+        if (grp) {
+          out += '<' + tag + '>' + renderLatexInner(grp.content, depth + 1) + '</' + tag + '>';
+          i = grp.next;
+          continue;
+        }
+      }
+      if (src[i] === '{') {
+        const grp = readGroup(src, i);
+        if (grp) {
+          out += renderLatexInner(grp.content, depth + 1);
+          i = grp.next;
+          continue;
+        }
+      }
+      out += escHtml(src[i]);
+      i++;
+    }
+    return out;
+  }
+
+  function renderLatexOffline(raw) {
+    try {
+      return renderLatexInner(raw, 0);
+    } catch (_) {
+      return escHtml(raw);
+    }
+  }
+
+  document.querySelectorAll('.nb-math-inline, .nb-math-block').forEach(function (el) {
+    const raw = el.getAttribute('data-latex');
+    if (raw) el.innerHTML = renderLatexOffline(raw);
+  });
+
+  // Offline zero-dependency single-pass code syntax highlighter (never corrupts HTML tags)
+  const TOK_RE = /(\/\/[^\n]*|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\b(?:fn|let|mut|pub|struct|enum|impl|match|if|else|for|while|return|use|const|function|class|import|export|from|async|await|def|SELECT|FROM|WHERE|INSERT|UPDATE|DELETE|CREATE|TABLE|JOIN|GROUP|ORDER|BY|true|false|null|None|Some|Ok|Err)\b|\b\d+(?:\.\d+)?\b)/g;
+  document.querySelectorAll('pre.nb-code code').forEach(function (codeEl) {
+    const lang = (codeEl.getAttribute('data-lang') || '').toLowerCase();
+    if (!lang || lang === 'plaintext' || lang === 'text') return;
+    const raw = codeEl.textContent || '';
+    let out = '';
+    let last = 0;
+    raw.replace(TOK_RE, function (match, _g, offset) {
+      if (offset > last) out += escHtml(raw.slice(last, offset));
+      let cls = 'tok-kw';
+      if (match.startsWith('//')) cls = 'tok-cm';
+      else if (match.startsWith('"') || match.startsWith("'")) cls = 'tok-str';
+      else if (/^\d/.test(match)) cls = 'tok-num';
+      out += '<span class="' + cls + '">' + escHtml(match) + '</span>';
+      last = offset + match.length;
+      return match;
+    });
+    if (last < raw.length) out += escHtml(raw.slice(last));
+    codeEl.innerHTML = out;
+  });
+
+  buildToc();
+})();
+"#;

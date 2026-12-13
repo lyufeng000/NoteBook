@@ -1,0 +1,481 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use notebook_core::io::{infer_mime_from_path, percent_decode_path};
+use notebook_core::io::markdown::parse_markdown_to_blocks;
+use notebook_core::{
+    CreateGroupInput, CreatePageInput, MovePageInput, PageBreadcrumbItem, SavePageBlocksInput,
+    SnapshotSource, UpdateGroupInput, UpdatePageInput,
+};
+use serde::Serialize;
+
+use crate::cli::{GroupAction, GroupCmd, PageAction, PageCmd, PageGetFormat};
+use crate::commands::{
+    compute_page_paths, open_store, resolve_group, resolve_or_create_group,
+};
+use crate::error::{CliError, CliResult};
+use crate::markdown::render_page_markdown;
+use crate::output::{format_timestamp_ms, print_json, BlockView, PageSummaryView};
+
+// ============================================================================
+// `nb group ...`
+// ============================================================================
+
+pub fn run_group(
+    cmd: &GroupCmd,
+    db_override: Option<PathBuf>,
+    base_dir: Option<PathBuf>,
+    json: bool,
+) -> CliResult<()> {
+    let (mut store, _) = open_store(db_override, base_dir)?;
+
+    match &cmd.action {
+        GroupAction::List => {
+            let groups = store.list_groups(false)?;
+            if json {
+                print_json(&groups)?;
+                return Ok(());
+            }
+            if groups.is_empty() {
+                println!("(no groups)");
+                return Ok(());
+            }
+            for g in &groups {
+                println!("{}  {}", g.id, g.name);
+            }
+        }
+        GroupAction::Create { name } => {
+            let created = store.create_group(CreateGroupInput {
+                name: name.clone(),
+                sort_order: None,
+            })?;
+            if json {
+                print_json(&created)?;
+            } else {
+                println!("Created group '{}' ({})", created.name, created.id);
+            }
+        }
+        GroupAction::Update {
+            target,
+            name,
+            collapsed,
+        } => {
+            if name.is_none() && collapsed.is_none() {
+                return Err(CliError::Validation(
+                    "Specify at least one of --name or --collapsed".into(),
+                ));
+            }
+            let group = resolve_group(&store, target)?;
+            let updated = store.update_group(
+                &group.id,
+                UpdateGroupInput {
+                    name: name.clone(),
+                    sort_order: None,
+                    collapsed: *collapsed,
+                },
+            )?;
+            if json {
+                print_json(&updated)?;
+            } else {
+                println!("Updated group '{}' ({})", updated.name, updated.id);
+            }
+        }
+        GroupAction::Delete { target } => {
+            let group = resolve_group(&store, target)?;
+            let res = store.soft_delete_group(&group.id)?;
+            if json {
+                print_json(&serde_json::json!({
+                    "group_id": group.id,
+                    "name": group.name,
+                    "affected_groups": res.affected_groups,
+                    "affected_pages": res.affected_pages,
+                    "deleted_at": res.deleted_at,
+                }))?;
+            } else {
+                println!(
+                    "Moved group '{}' ({}) and {} page(s) to 30-day trash.",
+                    group.name, group.id, res.affected_pages
+                );
+            }
+        }
+    }
+
+    Ok(())
+}
+
+// ============================================================================
+// `nb page ...`
+// ============================================================================
+
+#[derive(Debug, Serialize)]
+struct PageGetJsonOutput {
+    page: PageSummaryView,
+    breadcrumbs: Vec<PageBreadcrumbItem>,
+    lazy: bool,
+    blocks: Vec<BlockView>,
+}
+
+#[derive(Debug, Serialize)]
+struct PageCreateJsonOutput {
+    page: PageSummaryView,
+    blocks_inserted: usize,
+}
+
+pub fn run_page(
+    cmd: &PageCmd,
+    db_override: Option<PathBuf>,
+    base_dir: Option<PathBuf>,
+    json: bool,
+) -> CliResult<()> {
+    let (mut store, _) = open_store(db_override, base_dir)?;
+
+    match &cmd.action {
+        PageAction::Get {
+            target,
+            format,
+            lazy,
+            include_html,
+        } => {
+            let detail = store.get_page_with_blocks(target, *lazy)?;
+            let (path, full_path) = compute_page_paths(&store, &detail.page)?;
+
+            if json || *format == PageGetFormat::Json {
+                let out = PageGetJsonOutput {
+                    page: PageSummaryView::from_page(&detail.page, path, full_path),
+                    breadcrumbs: detail.breadcrumbs,
+                    lazy: detail.lazy,
+                    blocks: detail.blocks.iter().map(BlockView::from).collect(),
+                };
+                print_json(&out)?;
+            } else {
+                let md = render_page_markdown(&detail, &full_path, *include_html);
+                print!("{md}");
+            }
+        }
+
+        PageAction::Create {
+            name,
+            parent,
+            group,
+            icon,
+            pin,
+            full_width,
+            markdown_file,
+            markdown,
+        } => {
+            let (group_id, parent_id) = if let Some(parent_target) = parent.as_deref() {
+                let parent_page = store.resolve_page(parent_target)?;
+                if let Some(group_target) = group.as_deref() {
+                    let resolved_group = resolve_group(&store, group_target)?;
+                    if resolved_group.id != parent_page.group_id {
+                        return Err(CliError::Validation(format!(
+                            "Parent page '{}' belongs to group '{}', not '{}'",
+                            parent_page.name, parent_page.group_id, resolved_group.id
+                        )));
+                    }
+                }
+                (parent_page.group_id, Some(parent_page.id))
+            } else {
+                let g = resolve_or_create_group(&mut store, group.as_deref())?;
+                (g.id, None)
+            };
+
+            let (initial_md, md_base_dir): (Option<String>, Option<PathBuf>) =
+                match (markdown_file, markdown) {
+                    (Some(path), None) => (
+                        Some(fs::read_to_string(path)?),
+                        path.parent().map(Path::to_path_buf),
+                    ),
+                    (None, Some(text)) => (Some(text.clone()), None),
+                    _ => (None, None),
+                };
+
+            let mut page = store.create_page(CreatePageInput {
+                name: name.clone(),
+                group_id,
+                parent_id,
+                sort_order: None,
+                icon: icon.clone(),
+                pinned: Some(*pin),
+                full_width: Some(*full_width),
+            })?;
+
+            let mut blocks_inserted = 0_usize;
+            if let Some(md) = initial_md {
+                let mut resolver = |asset_ref: &str| -> Option<String> {
+                    let base = md_base_dir.as_deref()?;
+                    let trimmed = asset_ref.trim();
+                    if trimmed.is_empty()
+                        || trimmed.starts_with("http://")
+                        || trimmed.starts_with("https://")
+                        || trimmed.starts_with("data:")
+                        || trimmed.starts_with("nb-asset://")
+                    {
+                        return None;
+                    }
+                    let clean_ref = trimmed
+                        .split('#')
+                        .next()
+                        .unwrap_or(trimmed)
+                        .split('?')
+                        .next()
+                        .unwrap_or(trimmed)
+                        .trim();
+                    if clean_ref.is_empty() {
+                        return None;
+                    }
+                    let decoded = percent_decode_path(clean_ref);
+                    let candidate = [decoded.as_str(), clean_ref]
+                        .into_iter()
+                        .map(|rel| base.join(rel))
+                        .find(|p| p.is_file())?;
+                    let bytes = fs::read(&candidate).ok()?;
+                    let mime = infer_mime_from_path(&candidate);
+                    let fname = candidate.file_name().and_then(|s| s.to_str());
+                    store
+                        .put_asset(&bytes, mime, fname)
+                        .ok()
+                        .map(|meta| meta.hash)
+                };
+                let parsed = parse_markdown_to_blocks(&md, &mut resolver);
+                if !parsed.blocks.is_empty() {
+                    let saved = store.save_page_blocks(SavePageBlocksInput {
+                        page_id: page.id.clone(),
+                        expected_version: page.version,
+                        blocks: parsed.blocks,
+                        source: SnapshotSource::Cli,
+                        snapshot_note: Some("cli: page create markdown".to_string()),
+                        force_snapshot: Some(false),
+                    })?;
+                    blocks_inserted = saved.saved_count;
+                    page = store.get_page(&page.id)?;
+                }
+            }
+
+            let (path, full_path) = compute_page_paths(&store, &page)?;
+            let summary = PageSummaryView::from_page(&page, path, full_path);
+
+            if json {
+                print_json(&PageCreateJsonOutput {
+                    page: summary,
+                    blocks_inserted,
+                })?;
+            } else {
+                println!(
+                    "Created page '{}' ({}) [{}] v{} ({} block(s))",
+                    summary.name, summary.id, summary.full_path, summary.version, blocks_inserted
+                );
+            }
+        }
+
+        PageAction::Update {
+            target,
+            name,
+            icon,
+            clear_icon,
+            pin,
+            unpin,
+            full_width,
+            standard_width,
+            expected_version,
+        } => {
+            if name.is_none()
+                && icon.is_none()
+                && !clear_icon
+                && !pin
+                && !unpin
+                && !full_width
+                && !standard_width
+            {
+                return Err(CliError::Validation(
+                    "Specify at least one field to update (--name, --icon, --clear-icon, --pin/--unpin, --full-width/--standard-width)".into(),
+                ));
+            }
+
+            let existing = store.resolve_page(target)?;
+            let icon_update = if *clear_icon {
+                Some(None)
+            } else {
+                icon.as_ref().map(|v| Some(v.clone()))
+            };
+            let pinned_update = if *pin {
+                Some(true)
+            } else if *unpin {
+                Some(false)
+            } else {
+                None
+            };
+            let full_width_update = if *full_width {
+                Some(true)
+            } else if *standard_width {
+                Some(false)
+            } else {
+                None
+            };
+
+            let updated = store.update_page(
+                &existing.id,
+                UpdatePageInput {
+                    name: name.clone(),
+                    icon: icon_update,
+                    pinned: pinned_update,
+                    full_width: full_width_update,
+                    sort_order: None,
+                    expected_version: *expected_version,
+                },
+            )?;
+
+            let (path, full_path) = compute_page_paths(&store, &updated)?;
+            let summary = PageSummaryView::from_page(&updated, path, full_path);
+
+            if json {
+                print_json(&summary)?;
+            } else {
+                println!(
+                    "Updated page '{}' ({}) [{}] v{}",
+                    summary.name, summary.id, summary.full_path, summary.version
+                );
+            }
+        }
+
+        PageAction::Move {
+            target,
+            parent,
+            root,
+            group,
+        } => {
+            if parent.is_none() && !root && group.is_none() {
+                return Err(CliError::Validation(
+                    "Specify at least one of --parent, --root, or --group".into(),
+                ));
+            }
+
+            let existing = store.resolve_page(target)?;
+
+            let (target_group_id, target_parent_id) = if let Some(parent_target) = parent.as_deref()
+            {
+                let parent_page = store.resolve_page(parent_target)?;
+                if let Some(group_target) = group.as_deref() {
+                    let resolved_group = resolve_group(&store, group_target)?;
+                    if resolved_group.id != parent_page.group_id {
+                        return Err(CliError::Validation(format!(
+                            "Target parent '{}' belongs to group '{}', not '{}'",
+                            parent_page.name, parent_page.group_id, resolved_group.id
+                        )));
+                    }
+                }
+                (parent_page.group_id, Some(parent_page.id))
+            } else if let Some(group_target) = group.as_deref() {
+                let resolved_group = resolve_group(&store, group_target)?;
+                // Moving across groups promotes the page to root of the destination group
+                // unless --parent in that group was specified.
+                let next_parent = if *root || resolved_group.id != existing.group_id {
+                    None
+                } else {
+                    existing.parent_id.clone()
+                };
+                (resolved_group.id, next_parent)
+            } else {
+                // --root within current group
+                (existing.group_id.clone(), None)
+            };
+
+            let moved = store.move_page(MovePageInput {
+                page_id: existing.id,
+                target_group_id,
+                target_parent_id,
+                sort_order: None,
+            })?;
+
+            let (path, full_path) = compute_page_paths(&store, &moved)?;
+            let summary = PageSummaryView::from_page(&moved, path, full_path);
+
+            if json {
+                print_json(&summary)?;
+            } else {
+                println!(
+                    "Moved page '{}' ({}) -> [{}] v{}",
+                    summary.name, summary.id, summary.full_path, summary.version
+                );
+            }
+        }
+
+        PageAction::Delete { target } => {
+            let existing = store.resolve_page(target)?;
+            let res = store.soft_delete_page(&existing.id)?;
+            if json {
+                print_json(&serde_json::json!({
+                    "page_id": existing.id,
+                    "name": existing.name,
+                    "affected_pages": res.affected_pages,
+                    "deleted_at": res.deleted_at,
+                }))?;
+            } else {
+                println!(
+                    "Moved page '{}' ({}) ({} page(s) total) to 30-day trash.",
+                    existing.name, existing.id, res.affected_pages
+                );
+            }
+        }
+
+        PageAction::Snapshots { target } => {
+            let page = store.resolve_page(target)?;
+            let snapshots = store.list_snapshots(&page.id)?;
+            if json {
+                print_json(&serde_json::json!({
+                    "page_id": page.id,
+                    "page_name": page.name,
+                    "version": page.version,
+                    "snapshots": snapshots,
+                }))?;
+                return Ok(());
+            }
+            if snapshots.is_empty() {
+                println!("No snapshots for '{}' ({}).", page.name, page.id);
+                return Ok(());
+            }
+            println!(
+                "Snapshots for '{}' ({}, v{}):",
+                page.name, page.id, page.version
+            );
+            for s in &snapshots {
+                let note = if s.note.is_empty() {
+                    String::new()
+                } else {
+                    format!("  note=\"{}\"", s.note)
+                };
+                println!(
+                    "  {}  [{}]  {}  {}B{}",
+                    s.id,
+                    s.source.as_str(),
+                    format_timestamp_ms(s.created_at),
+                    s.compressed_bytes,
+                    note
+                );
+            }
+        }
+
+        PageAction::Rollback {
+            target,
+            snapshot_id,
+        } => {
+            let page = store.resolve_page(target)?;
+            let res = store.rollback_snapshot(&page.id, snapshot_id)?;
+            if json {
+                print_json(&res)?;
+            } else {
+                println!(
+                    "Rolled back '{}' ({}) to snapshot {} -> v{} ({} block(s); pre-rollback backup: {})",
+                    page.name,
+                    res.page_id,
+                    res.restored_from_snapshot_id,
+                    res.new_version,
+                    res.block_count,
+                    res.backup_snapshot_id
+                );
+            }
+        }
+    }
+
+    Ok(())
+}

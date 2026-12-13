@@ -1,0 +1,45 @@
+# Rust / Cargo (keep Cargo.lock tracked for reproducible CI builds)
+/target/
+target/
+desktop/src-tauri/target/
+**/*.rs.bk
+*.pdb
+
+# Node / Frontend (keep desktop/pnpm-lock.yaml tracked for reproducible CI builds)
+node_modules/
+desktop/node_modules/
+desktop/dist/
+desktop/.vite/
+*.tsbuildinfo
+
+# Local runtime, portable user data & caches (never commit personal notes or WebView2 cache)
+/.dev-runtime/
+/data/
+/cache/
+desktop/src-tauri/data/
+desktop/src-tauri/cache/
+desktop/src-tauri/gen/
+*.nb
+*.nb-wal
+*.nb-shm
+*.nb-journal
+
+# Signing keys, updater signatures & local secrets (NEVER commit private keys)
+*.key
+*.sig
+*.pem
+.env
+.env.local
+.env.*.local
+
+# Local research notes (kept locally, excluded from public repo)
+doc/rea/
+
+# Temporary files, logs & OS/IDE artifacts
+*.tmp
+*.temp
+*.log
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

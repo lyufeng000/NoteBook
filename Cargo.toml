@@ -1,0 +1,30 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/notebook-core",
+    "crates/notebook-cli",
+    "desktop/src-tauri",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+authors = ["NoteBook Contributors"]
+
+[workspace.dependencies]
+notebook-core = { path = "crates/notebook-core" }
+rusqlite = { version = "0.32.1", features = ["bundled"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+zstd = "0.13"
+sha2 = "0.10"
+hex = "0.4"
+chrono = { version = "0.4", features = ["serde"] }
+rand = "0.8"
+tempfile = "3"
+zip = { version = "2.6", default-features = false, features = ["deflate"] }
+base64 = "0.22"
+percent-encoding = "2.3"
+walkdir = "2.5"

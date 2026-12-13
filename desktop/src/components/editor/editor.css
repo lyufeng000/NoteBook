@@ -1,0 +1,980 @@
+/* ============================================================================
+ * NoteBook Core Block Editor Styles (Pure Native Semantic HTML + Crisp Controls)
+ * Reuses shell design tokens (--nb-*) from desktop/src/styles/index.css
+ * ============================================================================ */
+
+.nb-editor-root {
+  position: relative;
+  min-height: 58vh;
+  padding-bottom: 12rem;
+}
+
+.nb-editor-surface {
+  position: relative;
+}
+
+/* Main ProseMirror Editable Canvas */
+.nb-prosemirror {
+  outline: none;
+  word-wrap: break-word;
+  overflow-wrap: break-word;
+  color: var(--nb-text);
+  font-family: var(--nb-font-body);
+  font-size: var(--nb-font-size);
+  line-height: var(--nb-line-height);
+}
+
+.nb-prosemirror > * + * {
+  margin-top: var(--nb-paragraph-gap, 0.65rem);
+}
+
+/* Placeholder (strictly text blocks only — never overlap CodeBlock/NodeView headers) */
+.nb-prosemirror p.is-empty::before,
+.nb-prosemirror h1.is-empty::before,
+.nb-prosemirror h2.is-empty::before,
+.nb-prosemirror h3.is-empty::before,
+.nb-prosemirror h4.is-empty::before,
+.nb-prosemirror .nb-toggle-plain-text.is-empty::before {
+  content: attr(data-placeholder);
+  float: left;
+  height: 0;
+  color: var(--nb-muted);
+  opacity: 0.52;
+  pointer-events: none;
+}
+
+.nb-prosemirror .nb-code-block.is-empty::before {
+  display: none !important;
+  content: none !important;
+}
+
+/* Paragraphs */
+.nb-prosemirror p {
+  margin: 0;
+  min-height: 1.5em;
+}
+
+/* Headings H1-H4 */
+.nb-prosemirror h1,
+.nb-prosemirror .nb-h1 {
+  font-size: 1.75em;
+  font-weight: 700;
+  line-height: 1.3;
+  letter-spacing: -0.02em;
+  margin-top: 1.35em;
+  margin-bottom: 0.25em;
+}
+
+.nb-prosemirror h2,
+.nb-prosemirror .nb-h2 {
+  font-size: 1.4em;
+  font-weight: 650;
+  line-height: 1.35;
+  letter-spacing: -0.015em;
+  margin-top: 1.15em;
+  margin-bottom: 0.2em;
+}
+
+.nb-prosemirror h3,
+.nb-prosemirror .nb-h3 {
+  font-size: 1.18em;
+  font-weight: 600;
+  line-height: 1.4;
+  margin-top: 0.95em;
+  margin-bottom: 0.15em;
+}
+
+.nb-prosemirror h4,
+.nb-prosemirror .nb-h4 {
+  font-size: 1.03em;
+  font-weight: 600;
+  line-height: 1.45;
+  margin-top: 0.8em;
+  margin-bottom: 0.1em;
+}
+
+.nb-prosemirror > h1:first-child,
+.nb-prosemirror > h2:first-child,
+.nb-prosemirror > .nb-toggle-block:first-child {
+  margin-top: 0.25em;
+}
+
+/* Inline Formatting Marks */
+.nb-prosemirror strong {
+  font-weight: 650;
+}
+
+.nb-prosemirror em {
+  font-style: italic;
+}
+
+.nb-prosemirror u {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.nb-prosemirror s {
+  text-decoration: line-through;
+  opacity: 0.72;
+}
+
+.nb-prosemirror :not(pre) > code {
+  font-family: var(--nb-font-code);
+  font-size: 0.86em;
+  padding: 0.12em 0.4em;
+  border-radius: 5px;
+  background-color: var(--nb-surface);
+  border: 1px solid var(--nb-border);
+  color: #c2410c;
+}
+
+.dark .nb-prosemirror :not(pre) > code {
+  color: #fb923c;
+}
+
+.nb-prosemirror a {
+  color: var(--nb-accent);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  text-decoration-color: color-mix(in srgb, var(--nb-accent) 45%, transparent);
+  cursor: pointer;
+}
+
+.nb-prosemirror a:hover {
+  text-decoration-color: var(--nb-accent);
+}
+
+.nb-prosemirror mark {
+  border-radius: 3px;
+  padding: 0.05em 0.15em;
+  color: inherit;
+}
+
+/* Lists */
+.nb-prosemirror ul {
+  list-style-type: disc;
+  padding-left: 1.5em;
+  margin: 0.35em 0;
+}
+
+.nb-prosemirror ol {
+  list-style-type: decimal;
+  padding-left: 1.5em;
+  margin: 0.35em 0;
+}
+
+.nb-prosemirror li {
+  margin: 0.2em 0;
+}
+
+.nb-prosemirror li > p {
+  margin: 0;
+}
+
+/* Horizontal Divider */
+.nb-prosemirror hr {
+  border: 0;
+  border-top: 1px solid var(--nb-border);
+  margin: 1.25rem 0;
+}
+
+/* Paper Background Tints for Quote & Callout */
+.nb-bg-default {
+  background-color: transparent;
+}
+.nb-bg-gray {
+  background-color: var(--nb-tint-gray);
+}
+.nb-bg-brown {
+  background-color: var(--nb-tint-brown);
+}
+.nb-bg-orange {
+  background-color: var(--nb-tint-orange);
+}
+.nb-bg-yellow {
+  background-color: var(--nb-tint-yellow);
+}
+.nb-bg-green {
+  background-color: var(--nb-tint-green);
+}
+.nb-bg-blue {
+  background-color: var(--nb-tint-blue);
+}
+.nb-bg-purple {
+  background-color: var(--nb-tint-purple);
+}
+.nb-bg-pink {
+  background-color: var(--nb-tint-pink);
+}
+.nb-bg-red {
+  background-color: var(--nb-tint-red);
+}
+
+/* Quote Block (with optional subtle background tint) */
+.nb-prosemirror blockquote.nb-quote {
+  margin: 0.65rem 0;
+  padding: 0.55rem 0.9rem 0.55rem 1.05rem;
+  border-left: 3px solid color-mix(in srgb, var(--nb-accent) 65%, var(--nb-border));
+  border-radius: 0 10px 10px 0;
+  color: var(--nb-text-secondary);
+}
+
+.nb-prosemirror blockquote.nb-quote[data-bg-color]:not([data-bg-color="default"]) {
+  color: var(--nb-text);
+  padding: 0.7rem 1rem 0.7rem 1.1rem;
+}
+
+.nb-prosemirror blockquote.nb-quote > * + * {
+  margin-top: 0.4rem;
+}
+
+/* Callout Block */
+.nb-callout {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.75rem;
+  margin: 0.75rem 0;
+  padding: 0.8rem 1rem;
+  border-radius: 12px;
+  border: 1px solid color-mix(in srgb, var(--nb-border) 75%, transparent);
+}
+
+.nb-callout-icon-wrap {
+  position: relative;
+  flex-shrink: 0;
+  margin-top: 0.1rem;
+}
+
+.nb-callout-icon-btn {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 1.75rem;
+  height: 1.75rem;
+  border-radius: 8px;
+  font-size: 1rem;
+  cursor: pointer;
+  background: transparent;
+  border: 0;
+  transition: background-color 0.15s ease;
+}
+
+.nb-callout-icon-btn:hover {
+  background-color: rgba(128, 128, 128, 0.14);
+}
+
+.nb-callout-content {
+  min-width: 0;
+  flex: 1;
+}
+
+.nb-callout-content > * + * {
+  margin-top: 0.45rem;
+}
+
+/* Toggle Heading & Toggle Block */
+.nb-toggle-block {
+  margin: 0.45rem 0;
+}
+
+.nb-toggle-heading {
+  margin-top: 0.7rem;
+}
+
+.nb-toggle-summary-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.35rem;
+}
+
+.nb-toggle-summary-row .nb-toggle-heading-text {
+  margin: 0 !important;
+}
+
+.nb-toggle-plain-text {
+  margin: 0;
+  font-weight: 500;
+}
+
+.nb-toggle-chevron {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 1.5rem;
+  height: 1.5rem;
+  margin-top: 0.15em;
+  flex-shrink: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--nb-muted);
+  cursor: pointer;
+  transition: background-color 0.15s ease, color 0.15s ease;
+}
+
+.nb-toggle-level-1 .nb-toggle-chevron {
+  margin-top: 0.42em;
+}
+.nb-toggle-level-2 .nb-toggle-chevron {
+  margin-top: 0.28em;
+}
+.nb-toggle-level-3 .nb-toggle-chevron {
+  margin-top: 0.18em;
+}
+
+.nb-toggle-chevron:hover {
+  background-color: var(--nb-surface-hover);
+  color: var(--nb-text);
+}
+
+.nb-toggle-chevron.is-open svg {
+  transform: rotate(90deg);
+}
+
+.nb-toggle-collapsed-badge {
+  flex-shrink: 0;
+  align-self: center;
+  margin-left: 0.5rem;
+  padding: 0.1rem 0.45rem;
+  border-radius: 9999px;
+  border: 1px solid var(--nb-border);
+  background-color: var(--nb-surface);
+  color: var(--nb-muted);
+  font-size: 11px;
+  line-height: 1.4;
+  cursor: pointer;
+  transition: border-color 0.15s ease, color 0.15s ease;
+}
+
+.nb-toggle-collapsed-badge:hover {
+  border-color: var(--nb-accent);
+  color: var(--nb-accent);
+}
+
+.nb-toggle-body {
+  margin-top: 0.3rem;
+  margin-left: 0.72rem;
+  padding-left: 1.1rem;
+  border-left: 1.5px solid var(--nb-border);
+}
+
+.nb-toggle-body > * + * {
+  margin-top: var(--nb-paragraph-gap, 0.55rem);
+}
+
+.nb-toggle-body-collapsed {
+  display: none !important;
+}
+
+/* Inline & Block LaTeX (KaTeX) */
+.nb-inline-math {
+  position: relative;
+  display: inline-block;
+  vertical-align: baseline;
+  border-radius: 4px;
+  padding: 0 0.16em;
+  transition: background-color 0.15s ease;
+}
+
+.nb-inline-math:hover,
+.nb-inline-math.is-selected {
+  background-color: var(--nb-accent-soft);
+}
+
+.nb-inline-math.has-error {
+  background-color: rgba(220, 38, 38, 0.08);
+}
+
+.nb-inline-math-render {
+  cursor: pointer;
+}
+
+.nb-math-placeholder {
+  font-size: 0.82em;
+  color: var(--nb-muted);
+  font-style: italic;
+  border-bottom: 1px dashed var(--nb-muted);
+}
+
+.nb-math-block {
+  position: relative;
+  margin: 0.85rem 0;
+  border-radius: 12px;
+  border: 1px solid transparent;
+  transition: border-color 0.15s ease, background-color 0.15s ease;
+}
+
+.nb-math-block:hover {
+  background-color: color-mix(in srgb, var(--nb-surface) 55%, transparent);
+  border-color: var(--nb-border);
+}
+
+.nb-math-block.is-selected,
+.nb-math-block.is-editing {
+  background-color: var(--nb-surface);
+  border-color: color-mix(in srgb, var(--nb-accent) 45%, var(--nb-border));
+}
+
+.nb-math-block.has-error {
+  border-color: rgba(220, 38, 38, 0.35);
+}
+
+.nb-math-block-display {
+  position: relative;
+  padding: 0.75rem 1.25rem;
+  cursor: pointer;
+  overflow-x: auto;
+}
+
+.nb-math-katex-wrap .katex-display {
+  margin: 0.25rem 0;
+}
+
+.nb-math-block-empty {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.5rem;
+  padding: 0.6rem;
+  font-size: 0.85rem;
+  color: var(--nb-muted);
+}
+
+.nb-math-block-hover-actions {
+  position: absolute;
+  top: 0.45rem;
+  right: 0.55rem;
+  display: flex;
+  align-items: center;
+  gap: 0.2rem;
+  opacity: 0;
+  transition: opacity 0.15s ease;
+}
+
+.nb-math-block:hover .nb-math-block-hover-actions,
+.nb-math-block.is-editing .nb-math-block-hover-actions {
+  opacity: 1;
+}
+
+.nb-math-editor-drawer {
+  border-top: 1px solid var(--nb-border);
+  padding: 0.65rem 0.85rem 0.85rem;
+}
+
+/* Code Block */
+.nb-code-block {
+  margin: 0.85rem 0;
+  border-radius: 12px;
+  border: 1px solid var(--nb-border);
+  background-color: var(--nb-surface);
+  overflow: hidden;
+}
+
+.nb-code-block-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  padding: 0.4rem 0.75rem;
+  border-bottom: 1px solid var(--nb-border);
+  background-color: color-mix(in srgb, var(--nb-surface-hover) 55%, var(--nb-surface));
+  font-size: 12px;
+}
+
+.nb-code-lang-select {
+  border: 0;
+  background: transparent;
+  color: var(--nb-text-secondary);
+  font-size: 12px;
+  font-weight: 500;
+  outline: none;
+  cursor: pointer;
+}
+
+.nb-code-lang-select option {
+  background-color: var(--nb-bg);
+  color: var(--nb-text);
+}
+
+.nb-code-tool-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+  padding: 0.2rem 0.45rem;
+  border-radius: 6px;
+  border: 0;
+  background: transparent;
+  color: var(--nb-muted);
+  font-size: 11px;
+  cursor: pointer;
+  transition: background-color 0.12s ease, color 0.12s ease;
+}
+
+.nb-code-tool-btn:hover {
+  background-color: var(--nb-surface-hover);
+  color: var(--nb-text);
+}
+
+.nb-code-tool-btn.is-active {
+  color: var(--nb-accent);
+  background-color: var(--nb-accent-soft);
+}
+
+.nb-code-block-body {
+  display: flex;
+  overflow-x: auto;
+  font-family: var(--nb-font-code);
+  font-size: var(--nb-code-font-size, 14px);
+  line-height: 1.62;
+}
+
+.nb-code-gutter {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  padding: 0.85rem 0.65rem 0.85rem 0.75rem;
+  border-right: 1px solid var(--nb-border);
+  color: var(--nb-muted);
+  opacity: 0.65;
+  user-select: none;
+  min-width: 2.5rem;
+}
+
+.nb-code-line-no {
+  font-size: 0.85em;
+  line-height: 1.62;
+}
+
+.nb-code-pre {
+  margin: 0;
+  padding: 0.85rem 1rem;
+  flex: 1;
+  min-width: 0;
+  background: transparent;
+  overflow: visible;
+  white-space: pre;
+}
+
+.nb-code-block.is-wrapped .nb-code-pre {
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.nb-code-pre code {
+  background: transparent !important;
+  border: 0 !important;
+  padding: 0 !important;
+  color: inherit !important;
+  font-size: inherit !important;
+}
+
+/* Simple Tables (supporting LaTeX & full inline rich text) */
+.nb-prosemirror .tableWrapper {
+  margin: 0.9rem 0;
+  overflow-x: auto;
+  border-radius: 10px;
+}
+
+.nb-prosemirror table {
+  border-collapse: collapse;
+  table-layout: fixed;
+  width: 100%;
+  margin: 0;
+  overflow: hidden;
+}
+
+.nb-prosemirror th,
+.nb-prosemirror td {
+  position: relative;
+  min-width: 72px;
+  border: 1px solid var(--nb-border);
+  padding: 0.5rem 0.75rem;
+  vertical-align: top;
+  text-align: left;
+  box-sizing: border-box;
+}
+
+.nb-prosemirror th {
+  font-weight: 600;
+  background-color: var(--nb-surface);
+}
+
+.nb-prosemirror td > p,
+.nb-prosemirror th > p {
+  margin: 0;
+}
+
+.nb-prosemirror .selectedCell::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background: var(--nb-accent-soft);
+  pointer-events: none;
+}
+
+.nb-prosemirror .column-resize-handle {
+  position: absolute;
+  right: -2px;
+  top: 0;
+  bottom: -2px;
+  width: 4px;
+  background-color: var(--nb-accent);
+  pointer-events: none;
+  z-index: 15;
+}
+
+.nb-prosemirror.resize-cursor {
+  cursor: col-resize;
+}
+
+/* Image Block */
+.nb-image-block {
+  margin: 1rem 0;
+  display: flex;
+  justify-content: center;
+}
+
+.nb-image-figure {
+  margin: 0 auto;
+  max-width: 100%;
+}
+
+.nb-image-block.is-selected .nb-image-figure > div {
+  outline: 2px solid var(--nb-accent);
+  outline-offset: 2px;
+}
+
+.nb-image-resize-handle {
+  position: absolute;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 6px;
+  height: 44px;
+  max-height: 55%;
+  border-radius: 9999px;
+  background-color: rgba(15, 23, 42, 0.6);
+  border: 1px solid rgba(255, 255, 255, 0.7);
+  cursor: ew-resize;
+  opacity: 0;
+  transition: opacity 0.15s ease, transform 0.15s ease;
+}
+
+.nb-image-block:hover .nb-image-resize-handle,
+.nb-image-block.is-selected .nb-image-resize-handle {
+  opacity: 1;
+}
+
+.nb-image-resize-left {
+  left: 8px;
+}
+
+.nb-image-resize-right {
+  right: 8px;
+}
+
+.nb-image-hover-bar {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding: 3px 5px;
+  border-radius: 10px;
+  background-color: rgba(15, 23, 42, 0.75);
+  backdrop-filter: blur(8px);
+  opacity: 0;
+  transition: opacity 0.15s ease;
+}
+
+.nb-image-block:hover .nb-image-hover-bar,
+.nb-image-block.is-selected .nb-image-hover-bar {
+  opacity: 1;
+}
+
+/* Subpage Link Block */
+.nb-subpage-link {
+  margin: 0.55rem 0;
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+}
+
+.nb-subpage-link-card {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  align-items: center;
+  gap: 0.6rem;
+  padding: 0.55rem 0.85rem;
+  border-radius: 10px;
+  border: 1px solid var(--nb-border);
+  background-color: var(--nb-surface);
+  color: var(--nb-text);
+  font-size: 0.92em;
+  cursor: pointer;
+  transition: border-color 0.15s ease, background-color 0.15s ease;
+}
+
+.nb-subpage-link-card:hover {
+  border-color: color-mix(in srgb, var(--nb-accent) 45%, var(--nb-border));
+  background-color: var(--nb-surface-hover);
+}
+
+.nb-subpage-icon {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 1.5rem;
+  height: 1.5rem;
+  flex-shrink: 0;
+}
+
+.nb-subpage-switch-btn {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 2rem;
+  height: 2rem;
+  border-radius: 8px;
+  border: 1px solid var(--nb-border);
+  background-color: var(--nb-surface);
+  color: var(--nb-muted);
+  cursor: pointer;
+  opacity: 0;
+  transition: opacity 0.15s ease, color 0.15s ease;
+}
+
+.nb-subpage-link:hover .nb-subpage-switch-btn,
+.nb-subpage-link.is-selected .nb-subpage-switch-btn {
+  opacity: 1;
+}
+
+.nb-subpage-switch-btn:hover {
+  color: var(--nb-accent);
+}
+
+/* In-Page TOC Block */
+.nb-toc-block {
+  margin: 0.85rem 0;
+  padding: 0.75rem 1rem;
+  border-radius: 12px;
+  border: 1px solid var(--nb-border);
+  background-color: var(--nb-surface);
+}
+
+.nb-toc-header {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--nb-muted);
+  margin-bottom: 0.4rem;
+}
+
+.nb-toc-list {
+  list-style: none !important;
+  margin: 0 !important;
+  padding: 0 !important;
+}
+
+.nb-toc-list li {
+  margin: 0.1rem 0 !important;
+}
+
+.nb-toc-item-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  max-width: 100%;
+  padding: 0.22rem 0.45rem;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--nb-text-secondary);
+  font-size: 0.88em;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 0.12s ease, color 0.12s ease;
+}
+
+.nb-toc-item-btn:hover {
+  background-color: var(--nb-surface-hover);
+  color: var(--nb-accent);
+}
+
+/* Custom-Scope Responsive HTML Embed Block */
+.nb-html-embed-outer {
+  margin: 1.15rem 0;
+  position: relative;
+}
+
+.nb-html-embed-shell {
+  transition: width 0.15s ease;
+}
+
+.nb-html-embed-frame {
+  position: relative;
+  width: 100%;
+  overflow: hidden;
+  border-radius: 14px;
+  border: 1px solid var(--nb-border);
+  background-color: var(--nb-surface);
+  box-shadow: 0 2px 12px rgba(0, 0, 0, 0.04);
+}
+
+.nb-html-embed-outer.is-selected .nb-html-embed-frame {
+  border-color: var(--nb-accent);
+  box-shadow: 0 0 0 2px var(--nb-accent-soft);
+}
+
+.nb-html-resize-right {
+  position: absolute;
+  top: 20%;
+  right: 3px;
+  bottom: 20%;
+  width: 6px;
+  border-radius: 9999px;
+  cursor: ew-resize;
+  background-color: transparent;
+  transition: background-color 0.15s ease;
+  z-index: 15;
+}
+
+.nb-html-embed-frame:hover .nb-html-resize-right {
+  background-color: color-mix(in srgb, var(--nb-accent) 40%, transparent);
+}
+
+.nb-html-resize-bottom {
+  position: absolute;
+  left: 25%;
+  right: 25%;
+  bottom: 3px;
+  height: 6px;
+  border-radius: 9999px;
+  cursor: ns-resize;
+  background-color: transparent;
+  transition: background-color 0.15s ease;
+  z-index: 15;
+}
+
+.nb-html-embed-frame:hover .nb-html-resize-bottom {
+  background-color: color-mix(in srgb, var(--nb-accent) 40%, transparent);
+}
+
+.nb-html-resize-corner {
+  position: absolute;
+  right: 4px;
+  bottom: 4px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  border-radius: 6px;
+  background-color: color-mix(in srgb, var(--nb-bg) 82%, transparent);
+  color: var(--nb-muted);
+  border: 1px solid var(--nb-border);
+  cursor: nwse-resize;
+  opacity: 0;
+  transition: opacity 0.15s ease, color 0.15s ease;
+  z-index: 16;
+}
+
+.nb-html-embed-frame:hover .nb-html-resize-corner {
+  opacity: 1;
+}
+
+.nb-html-resize-corner:hover {
+  color: var(--nb-accent);
+  border-color: var(--nb-accent);
+}
+
+/* ============================================================================
+ * Smooth Caret Plugin (Zero React Re-renders)
+ * ============================================================================ */
+
+.nb-smooth-caret-active {
+  caret-color: transparent !important;
+}
+
+/* Keep native caret visible inside inner NodeView inputs & textareas */
+.nb-smooth-caret-active input,
+.nb-smooth-caret-active textarea {
+  caret-color: auto !important;
+}
+
+.nb-smooth-caret {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: var(--nb-caret-width, 2px);
+  border-radius: 9999px;
+  background-color: var(--nb-accent);
+  pointer-events: none;
+  z-index: 30;
+  opacity: 0;
+  will-change: transform, height, opacity;
+  transition: opacity 0.12s ease;
+}
+
+.nb-smooth-caret.is-visible {
+  opacity: 1;
+}
+
+.nb-smooth-caret.is-visible:not(.is-typing)[data-blink="smooth"] {
+  animation: nb-caret-smooth 1.05s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+}
+
+.nb-smooth-caret.is-visible:not(.is-typing)[data-blink="phase"] {
+  animation: nb-caret-phase 1.2s ease-in-out infinite;
+}
+
+.nb-smooth-caret.is-visible[data-blink="solid"] {
+  animation: none;
+  opacity: 1;
+}
+
+@keyframes nb-caret-smooth {
+  0%, 42% {
+    opacity: 1;
+  }
+  58%, 92% {
+    opacity: 0.12;
+  }
+  100% {
+    opacity: 1;
+  }
+}
+
+@keyframes nb-caret-phase {
+  0%, 100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.32;
+  }
+}
+
+/* ============================================================================
+ * In-Page Find Highlights (`Ctrl+F` penetrating collapsed toggles)
+ * ============================================================================ */
+
+.nb-find-match {
+  background-color: var(--nb-highlight-bg);
+  border-radius: 3px;
+  padding: 0 1px;
+}
+
+.nb-find-match-active {
+  background-color: var(--nb-highlight-active);
+  outline: 1.5px solid rgba(249, 115, 22, 0.85);
+  border-radius: 3px;
+}
+
+.nb-find-block-active {
+  outline: 2px solid color-mix(in srgb, var(--nb-accent) 55%, transparent);
+  outline-offset: 4px;
+  border-radius: 8px;
+}
