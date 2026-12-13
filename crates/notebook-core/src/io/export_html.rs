@@ -99,6 +99,10 @@ pub fn export_html(
         .iter()
         .map(|(p, _)| (p.id.clone(), p.name.clone()))
         .collect();
+    let page_icons: HashMap<String, String> = pages_with_depth
+        .iter()
+        .filter_map(|(p, _)| p.icon.clone().map(|ic| (p.id.clone(), ic)))
+        .collect();
 
     let doc_title = opts
         .title
@@ -129,12 +133,11 @@ pub fn export_html(
         for (idx, (page, depth)) in pages_with_depth.iter().enumerate() {
             let active_cls = if idx == 0 { " is-active" } else { "" };
             let indent = (*depth).min(6) * 14;
-            let icon = page.icon.as_deref().unwrap_or("📄");
+            let icon_inner = render_page_icon_inner(page.icon.as_deref(), Some("📄"));
             nav_html.push_str(&format!(
-                "<button type=\"button\" class=\"nb-nav-item{active_cls}\" data-page-target=\"{}\" style=\"padding-left:{}px\"><span class=\"nb-nav-icon\">{}</span><span class=\"nb-nav-label\">{}</span></button>",
+                "<button type=\"button\" class=\"nb-nav-item{active_cls}\" data-page-target=\"{}\" style=\"padding-left:{}px\"><span class=\"nb-nav-icon nb-icon-box\" aria-hidden=\"true\">{icon_inner}</span><span class=\"nb-nav-label\">{}</span></button>",
                 escape_html_attr(&page.id),
                 12 + indent,
-                escape_html(icon),
                 escape_html(&page.name)
             ));
         }
@@ -148,15 +151,21 @@ pub fn export_html(
             .get(&page.id)
             .map(Vec::as_slice)
             .unwrap_or(&[]);
-        let rendered_blocks = render_blocks_html(blocks, &page_names, &asset_data_uris, initial_theme);
+        let rendered_blocks = render_blocks_html(
+            blocks,
+            &page_names,
+            &page_icons,
+            &asset_data_uris,
+            initial_theme,
+        );
         let hidden_attr = if idx == 0 { "" } else { " hidden" };
         let width_cls = if page.full_width { " is-full-width" } else { "" };
-        let icon_html = page
-            .icon
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-            .map(|ic| format!("<span class=\"nb-page-icon\">{}</span>", escape_html(ic)))
-            .unwrap_or_default();
+        let icon_inner = render_page_icon_inner(page.icon.as_deref(), None);
+        let icon_html = if icon_inner.is_empty() {
+            String::new()
+        } else {
+            format!("<span class=\"nb-page-icon nb-icon-box\" aria-hidden=\"true\">{icon_inner}</span>")
+        };
 
         articles_html.push_str(&format!(
             "<article class=\"nb-article{width_cls}\" id=\"page-{}\" data-page-id=\"{}\"{hidden_attr}>\n  <header class=\"nb-page-header\">{icon_html}<h1 class=\"nb-page-title\">{}</h1></header>\n  <div class=\"nb-page-body\">\n{rendered_blocks}\n  </div>\n</article>\n",
@@ -281,6 +290,7 @@ fn flatten_subtree_with_depth(root_id: &str, pages: &[Page]) -> Vec<(Page, usize
 fn render_blocks_html(
     blocks: &[Block],
     page_names: &HashMap<String, String>,
+    page_icons: &HashMap<String, String>,
     asset_data_uris: &HashMap<String, String>,
     initial_theme: &str,
 ) -> String {
@@ -307,6 +317,7 @@ fn render_blocks_html(
                 b,
                 &by_parent,
                 page_names,
+                page_icons,
                 asset_data_uris,
                 initial_theme,
             ));
@@ -320,6 +331,7 @@ fn render_block_html(
     block: &Block,
     by_parent: &HashMap<Option<String>, Vec<&Block>>,
     page_names: &HashMap<String, String>,
+    page_icons: &HashMap<String, String>,
     asset_data_uris: &HashMap<String, String>,
     initial_theme: &str,
 ) -> String {
@@ -333,7 +345,16 @@ fn render_block_html(
     let render_children = || -> String {
         children
             .iter()
-            .map(|c| render_block_html(c, by_parent, page_names, asset_data_uris, initial_theme))
+            .map(|c| {
+                render_block_html(
+                    c,
+                    by_parent,
+                    page_names,
+                    page_icons,
+                    asset_data_uris,
+                    initial_theme,
+                )
+            })
             .collect::<Vec<_>>()
             .join("\n")
     };
@@ -486,16 +507,21 @@ fn render_block_html(
                 .map(String::as_str)
                 .or_else(|| props.get("target_page_name").and_then(Value::as_str))
                 .unwrap_or(&block.plain_text);
+            let target_icon = page_icons
+                .get(target_id)
+                .map(String::as_str)
+                .or_else(|| props.get("icon").and_then(Value::as_str));
+            let icon_inner = render_page_icon_inner(target_icon, Some("📄"));
             if !target_id.is_empty() && page_names.contains_key(target_id) {
                 format!(
-                    "<a id=\"blk-{blk_id_attr}\" class=\"nb-subpage-card\" href=\"#page-{}\" data-page-target=\"{}\"><span aria-hidden=\"true\">📄</span><span>{}</span></a>",
+                    "<a id=\"blk-{blk_id_attr}\" class=\"nb-subpage-card\" href=\"#page-{}\" data-page-target=\"{}\"><span class=\"nb-subpage-icon nb-icon-box\" aria-hidden=\"true\">{icon_inner}</span><span>{}</span></a>",
                     escape_html_attr(target_id),
                     escape_html_attr(target_id),
                     escape_html(label)
                 )
             } else {
                 format!(
-                    "<div id=\"blk-{blk_id_attr}\" class=\"nb-subpage-card\"><span aria-hidden=\"true\">📄</span><span>{}</span></div>",
+                    "<div id=\"blk-{blk_id_attr}\" class=\"nb-subpage-card\"><span class=\"nb-subpage-icon nb-icon-box\" aria-hidden=\"true\">{icon_inner}</span><span>{}</span></div>",
                     escape_html(label)
                 )
             }
@@ -847,6 +873,48 @@ fn extract_code_text(content: &Value, fallback: &str) -> String {
     fallback.to_string()
 }
 
+fn sanitize_page_icon_url(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let rest = lower
+        .strip_prefix("https://")
+        .or_else(|| lower.strip_prefix("http://"))?;
+    if rest.is_empty() || rest.starts_with(['/', '?', '#', ':']) {
+        return None;
+    }
+    Some(trimmed)
+}
+
+fn is_blocked_icon_scheme(trimmed: &str) -> bool {
+    let lower = trimmed.to_ascii_lowercase();
+    lower.starts_with("javascript:")
+        || lower.starts_with("vbscript:")
+        || lower.starts_with("data:")
+        || lower.starts_with("file:")
+}
+
+fn render_page_icon_inner(icon: Option<&str>, fallback: Option<&str>) -> String {
+    let trimmed = icon.map(str::trim).filter(|s| !s.is_empty());
+    match trimmed {
+        Some(raw) => {
+            if let Some(safe_url) = sanitize_page_icon_url(raw) {
+                format!(
+                    "<img class=\"nb-icon-img\" src=\"{}\" alt=\"\" referrerpolicy=\"no-referrer\" loading=\"lazy\" />",
+                    escape_html_attr(safe_url)
+                )
+            } else if is_blocked_icon_scheme(raw) {
+                fallback.map(escape_html).unwrap_or_default()
+            } else {
+                escape_html(raw)
+            }
+        }
+        None => fallback.map(escape_html).unwrap_or_default(),
+    }
+}
+
 fn sanitize_bg_color(raw: Option<&str>) -> &'static str {
     match raw.unwrap_or("default") {
         "gray" => "gray",
@@ -1040,12 +1108,19 @@ html, body {
 .nb-nav-item:hover { background: var(--nb-surface-2); }
 .nb-nav-item.is-active { background: var(--nb-accent-soft); color: var(--nb-accent); font-weight: 600; }
 .nb-nav-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.nb-icon-box {
+  display: inline-flex; align-items: center; justify-content: center;
+  flex-shrink: 0; aspect-ratio: 1 / 1; line-height: 1;
+}
+.nb-nav-icon { width: 1.15rem; height: 1.15rem; font-size: 0.95rem; }
+.nb-subpage-icon { width: 1.15rem; height: 1.15rem; font-size: 0.95rem; }
+.nb-icon-img { width: 100%; height: 100%; object-fit: contain; display: block; border-radius: 0.2rem; }
 
 .nb-main { padding: 2rem clamp(1.2rem, 4vw, 3rem) 4rem; min-width: 0; }
 .nb-article { max-width: 780px; margin: 0 auto; }
 .nb-article.is-full-width { max-width: 100%; }
 .nb-page-header { display: flex; align-items: center; gap: 0.6rem; margin-bottom: 1.5rem; padding-bottom: 0.75rem; border-bottom: 1px solid var(--nb-border); }
-.nb-page-icon { font-size: 1.9rem; line-height: 1; }
+.nb-page-icon { width: 2.25rem; height: 2.25rem; font-size: 1.9rem; }
 .nb-page-title { margin: 0; font-size: 2rem; line-height: 1.25; }
 
 .nb-h { margin: 1.5rem 0 0.6rem; line-height: 1.35; font-weight: 700; }
@@ -1495,6 +1570,17 @@ const STATIC_EXPORT_JS: &str = r#"
     });
     if (last < raw.length) out += escHtml(raw.slice(last));
     codeEl.innerHTML = out;
+  });
+
+  document.querySelectorAll('img.nb-icon-img').forEach(function (img) {
+    function fallback() {
+      const span = document.createElement('span');
+      span.setAttribute('aria-hidden', 'true');
+      span.textContent = '📄';
+      img.replaceWith(span);
+    }
+    img.addEventListener('error', fallback, { once: true });
+    if (img.complete && img.naturalWidth === 0) fallback();
   });
 
   buildToc();

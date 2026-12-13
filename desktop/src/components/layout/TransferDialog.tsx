@@ -209,10 +209,11 @@ export function TransferDialog({
       footer={
         <AdaptiveGlassButton
           glassEnabled={glassEnabled}
-          material="clear"
+          material="tinted"
           size="sm"
           pull={true}
           onClick={() => onOpenChange(false)}
+          className="bg-white text-neutral-900 dark:bg-neutral-800 dark:text-neutral-100"
         >
           关闭
         </AdaptiveGlassButton>
@@ -256,17 +257,18 @@ export function TransferDialog({
       {tab === 'export' ? (
         <div className="space-y-3">
           {/* Official Liquid GlassInput for optional export file prefix */}
-          <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-black/8 bg-[#f4f6fa]/85 px-3.5 py-2.5 dark:border-white/10 dark:bg-[#1c202a]/85">
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-black/8 bg-[#f5f7fb] px-3.5 py-2.5 dark:border-white/10 dark:bg-[#1e222b]">
             <span className="text-xs font-medium text-[var(--nb-text)]">默认导出文件名</span>
             <AdaptiveGlassInput
               glassEnabled={glassEnabled}
+              material="tinted"
               size="sm"
               clearable
               clearLabel="清空文件名"
               value={exportPrefix}
               onValueChange={(val) => setExportPrefix(val)}
               placeholder={activePage?.name || 'notebook'}
-              className="w-60"
+              className="w-60 bg-white text-neutral-900 dark:bg-neutral-800 dark:text-neutral-100"
             />
           </div>
 
@@ -337,7 +339,7 @@ export function TransferDialog({
       ) : (
         <div className="space-y-3">
           {groups.length > 0 && (
-            <div className="space-y-2.5 rounded-2xl border border-black/8 bg-[#f4f6fa]/85 p-3.5 text-xs dark:border-white/10 dark:bg-[#1c202a]/85">
+            <div className="space-y-2.5 rounded-2xl border border-black/8 bg-[#f5f7fb] p-3.5 text-xs dark:border-white/10 dark:bg-[#1e222b]">
               <AdaptiveGlassSelect
                 glassEnabled={glassEnabled}
                 label="导入目标分组"
@@ -363,7 +365,7 @@ export function TransferDialog({
           )}
 
           <div className="grid gap-2.5">
-            <div className="flex flex-col gap-3 rounded-2xl border border-black/8 bg-[#f4f6fa]/85 p-3.5 dark:border-white/10 dark:bg-[#1c202a]/85">
+            <div className="flex flex-col gap-3 rounded-2xl border border-black/8 bg-[#f5f7fb] p-3.5 dark:border-white/10 dark:bg-[#1e222b]">
               <div className="flex items-start gap-3">
                 <span className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-[var(--nb-accent-soft)] text-[var(--nb-accent)]">
                   <FolderInput className="size-4" />
@@ -380,7 +382,7 @@ export function TransferDialog({
               <div className="flex flex-wrap items-center gap-2.5 pl-11">
                 <AdaptiveGlassActionButton
                   glassEnabled={glassEnabled}
-                  material="clear"
+                  material="tinted"
                   size="sm"
                   icon={<FileArchive className="size-3.5" />}
                   pendingLabel="导入中…"
@@ -388,12 +390,13 @@ export function TransferDialog({
                   resetAfter={2200}
                   disabled={busy}
                   onAction={() => runImport('notion', 'file')}
+                  className="bg-white text-neutral-900 dark:bg-neutral-800 dark:text-neutral-100"
                 >
                   选择 ZIP 包
                 </AdaptiveGlassActionButton>
                 <AdaptiveGlassActionButton
                   glassEnabled={glassEnabled}
-                  material="clear"
+                  material="tinted"
                   size="sm"
                   icon={<FolderOpen className="size-3.5" />}
                   pendingLabel="导入中…"
@@ -401,6 +404,7 @@ export function TransferDialog({
                   resetAfter={2200}
                   disabled={busy}
                   onAction={() => runImport('notion', 'directory')}
+                  className="bg-white text-neutral-900 dark:bg-neutral-800 dark:text-neutral-100"
                 >
                   选择已解压目录
                 </AdaptiveGlassActionButton>
@@ -450,7 +454,7 @@ function TransferActionRow({
   onAction: () => Promise<void>
 }) {
   return (
-    <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-black/8 bg-[#f4f6fa]/85 p-3.5 dark:border-white/10 dark:bg-[#1c202a]/85">
+    <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-black/8 bg-[#f5f7fb] p-3.5 dark:border-white/10 dark:bg-[#1e222b]">
       <div className="flex min-w-0 flex-1 items-start gap-3">
         <span className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-[var(--nb-accent-soft)] text-[var(--nb-accent)]">
           {icon}
@@ -463,7 +467,7 @@ function TransferActionRow({
       <div className="shrink-0">
         <AdaptiveGlassActionButton
           glassEnabled={glassEnabled}
-          material="clear"
+          material="tinted"
           size="sm"
           pendingLabel="执行中…"
           successLabel="已完成"
@@ -471,6 +475,7 @@ function TransferActionRow({
           resetAfter={2200}
           disabled={disabled}
           onAction={onAction}
+          className="bg-white text-neutral-900 dark:bg-neutral-800 dark:text-neutral-100"
         >
           {actionLabel}
         </AdaptiveGlassActionButton>

@@ -2,7 +2,8 @@ import { useEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { Node, mergeAttributes } from '@tiptap/core'
 import { NodeViewWrapper, ReactNodeViewRenderer, type NodeViewProps } from '@tiptap/react'
-import { ArrowUpRight, FileText, Link2, Search } from 'lucide-react'
+import { ArrowUpRight, Link2, Search } from 'lucide-react'
+import { PageIcon } from '@/components/layout/PageIcon'
 import { useEditorContext } from '../EditorContext'
 import { AdaptiveGlassInput, FloatingGlassSurface } from '../FloatingGlassSurface'
 
@@ -79,13 +80,12 @@ function SubpageLinkNodeView({ node, updateAttributes, editor, selected }: NodeV
         }}
         className="nb-subpage-link-card"
       >
-        <span className="nb-subpage-icon">
-          {displayIcon ? (
-            <span>{displayIcon}</span>
-          ) : (
-            <FileText className="h-4 w-4 text-neutral-500 dark:text-neutral-400" />
-          )}
-        </span>
+        <PageIcon
+          icon={displayIcon}
+          size={20}
+          className="text-neutral-500 dark:text-neutral-400"
+          imgClassName="rounded-[4px]"
+        />
         <span className="min-w-0 flex-1 truncate text-left font-medium">{displayName}</span>
         {!livePage && targetPageId && (
           <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[11px] text-amber-700 dark:text-amber-300">
@@ -158,7 +158,7 @@ function SubpageLinkNodeView({ node, updateAttributes, editor, selected }: NodeV
                           : 'nb-glass-micro'
                       }`}
                     >
-                      <span className="w-4 text-center">{p.icon || '📄'}</span>
+                      <PageIcon icon={p.icon} size={16} imgClassName="rounded-[3px]" />
                       <span className="min-w-0 flex-1 truncate">{p.name}</span>
                       <span className="nb-glass-chip rounded px-1.5 py-0.5 font-mono text-[10px] opacity-70">
                         {p.id}

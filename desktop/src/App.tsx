@@ -43,7 +43,7 @@ interface FallbackToastItem {
 }
 
 const DEFAULT_APP_INFO: AppInfo = {
-  version: '0.1.1',
+  version: '0.1.2',
   update_endpoint:
     'https://github.com/lyufeng000/NoteBook/releases/latest/download/latest.json',
   repo_url: 'https://github.com/lyufeng000/NoteBook',
@@ -57,23 +57,82 @@ interface PersistedLayout {
   tocOpen: boolean
 }
 
+const DEFAULT_SIDEBAR_WIDTH = 284
+const MIN_SIDEBAR_WIDTH = 276
+const MAX_SIDEBAR_WIDTH = 380
+
 function loadPersistedLayout(): PersistedLayout {
-  const defaults: PersistedLayout = { sidebarOpen: true, sidebarWidth: 264, tocOpen: true }
+  const defaults: PersistedLayout = {
+    sidebarOpen: true,
+    sidebarWidth: DEFAULT_SIDEBAR_WIDTH,
+    tocOpen: true,
+  }
   try {
     const raw = typeof localStorage !== 'undefined' ? localStorage.getItem(LAYOUT_STORAGE_KEY) : null
     if (!raw) return defaults
     const parsed = JSON.parse(raw) as Partial<PersistedLayout>
+    const persistedWidth =
+      typeof parsed.sidebarWidth === 'number' && parsed.sidebarWidth <= MAX_SIDEBAR_WIDTH
+        ? parsed.sidebarWidth < MIN_SIDEBAR_WIDTH
+          ? DEFAULT_SIDEBAR_WIDTH
+          : parsed.sidebarWidth
+        : defaults.sidebarWidth
     return {
       sidebarOpen: typeof parsed.sidebarOpen === 'boolean' ? parsed.sidebarOpen : defaults.sidebarOpen,
-      sidebarWidth:
-        typeof parsed.sidebarWidth === 'number' && parsed.sidebarWidth >= 200 && parsed.sidebarWidth <= 380
-          ? parsed.sidebarWidth
-          : defaults.sidebarWidth,
+      sidebarWidth: persistedWidth,
       tocOpen: typeof parsed.tocOpen === 'boolean' ? parsed.tocOpen : defaults.tocOpen,
     }
   } catch {
     return defaults
   }
+}
+
+function isUnnamedPageTitle(name: string): boolean {
+  const trimmed = name.trim()
+  return trimmed === '' || trimmed === '未命名页面'
+}
+
+function isBlockContentBlank(content: unknown): boolean {
+  if (!content) return true
+  if (typeof content === 'string') return content.trim() === ''
+  if (Array.isArray(content)) {
+    return content.every((node) => {
+      if (!node || typeof node !== 'object') return true
+      const n = node as { type?: string; text?: string; content?: unknown }
+      if (n.type === 'text') return !n.text || n.text.trim() === ''
+      if (n.type && n.type !== 'paragraph') return false
+      return isBlockContentBlank(n.content)
+    })
+  }
+  if (typeof content === 'object') {
+    const obj = content as { text?: string; content?: unknown }
+    if (typeof obj.text === 'string' && obj.text.trim() !== '') return false
+    if ('content' in obj) return isBlockContentBlank(obj.content)
+  }
+  return true
+}
+
+function areBlocksBlank(blocks: Block[]): boolean {
+  if (blocks.length === 0) return true
+  if (blocks.length > 1) return false
+  const only = blocks[0]
+  if (only.type !== 'paragraph') return false
+  if ((only.plain_text ?? '').trim() !== '') return false
+  if ((only.children_count ?? 0) > 0) return false
+  if (only.children && only.children.length > 0) return false
+  return isBlockContentBlank(only.content)
+}
+
+function isLiveEditorBlank(): boolean {
+  if (typeof document === 'undefined') return true
+  const pm = document.querySelector('.ProseMirror')
+  if (!pm) return true
+  const text = (pm.textContent ?? '').replace(/\u200B/g, '').trim()
+  if (text.length > 0) return false
+  const hasRichNode = pm.querySelector(
+    'h1, h2, h3, h4, pre, table, img, iframe, blockquote, ul, ol, hr, [data-type="mathBlock"], [data-type="callout"], [data-type="subpageLink"], [data-type="htmlEmbed"], [data-type="toggleHeading"], [data-type="toggleBlock"]'
+  )
+  return !hasRichNode
 }
 
 function resolveSystemDark(): boolean {
@@ -87,6 +146,12 @@ export function App() {
   const [trashCount, setTrashCount] = useState(0)
   const [activePageId, setActivePageId] = useState<string | null>(null)
   const [activePageDetail, setActivePageDetail] = useState<PageDetail | null>(null)
+  const [titleFocusSignal, setTitleFocusSignal] = useState(0)
+  const creatingPageRef = useRef(false)
+  const pagesRef = useRef<Page[]>(pages)
+  pagesRef.current = pages
+  const activePageDetailRef = useRef<PageDetail | null>(activePageDetail)
+  activePageDetailRef.current = activePageDetail
   const [loadingPage, setLoadingPage] = useState(false)
   const [savingState, setSavingState] = useState<'idle' | 'saving' | 'saved' | 'error'>('idle')
 
@@ -94,6 +159,7 @@ export function App() {
   const initialLayout = useMemo(loadPersistedLayout, [])
   const [sidebarOpen, setSidebarOpen] = useState(initialLayout.sidebarOpen)
   const [sidebarWidth, setSidebarWidth] = useState(initialLayout.sidebarWidth)
+  const [isResizingSidebar, setIsResizingSidebar] = useState(false)
   const [tocOpen, setTocOpen] = useState(initialLayout.tocOpen)
   const [tocItems, setTocItems] = useState<TocItem[]>([])
   const [activeTocBlockId, setActiveTocBlockId] = useState<string | null>(null)
@@ -691,16 +757,18 @@ export function App() {
     notify('已恢复默认设置', 'success')
   }, [notify])
 
-  // Sidebar resize drag handle
+  // Sidebar resize drag handle (disables width transition during live drag for zero lag)
   const startSidebarResize = (e: React.MouseEvent) => {
     e.preventDefault()
     const startX = e.clientX
     const startW = sidebarWidth
+    setIsResizingSidebar(true)
     const onMove = (ev: MouseEvent) => {
-      const next = Math.min(380, Math.max(200, startW + (ev.clientX - startX)))
+      const next = Math.min(MAX_SIDEBAR_WIDTH, Math.max(MIN_SIDEBAR_WIDTH, startW + (ev.clientX - startX)))
       setSidebarWidth(next)
     }
     const onUp = () => {
+      setIsResizingSidebar(false)
       window.removeEventListener('mousemove', onMove)
       window.removeEventListener('mouseup', onUp)
     }
@@ -745,16 +813,81 @@ export function App() {
     groupId: string,
     parentId: string | null = null,
     title = '未命名页面'
-  ) => {
-    const created = await notebookApi.createPage({
-      name: title,
-      group_id: groupId,
-      parent_id: parentId,
-      full_width: config.appearance.default_full_width,
-    })
-    await loadWorkspaceTree()
-    await navigateToPage(created.id)
-    return created
+  ): Promise<Page> => {
+    if (creatingPageRef.current) {
+      const existing =
+        activePageDetailRef.current?.page ??
+        pagesRef.current.find(
+          (p) => p.deleted_at === null && p.group_id === groupId && p.parent_id === parentId
+        )
+      if (existing) return existing
+      // Fall back to waiting briefly if no existing page reference is available yet
+      throw new Error('页面创建中，请稍候')
+    }
+
+    creatingPageRef.current = true
+    try {
+      const wantBlankDefault = isUnnamedPageTitle(title)
+      if (wantBlankDefault) {
+        const candidates = pagesRef.current.filter(
+          (p) =>
+            p.deleted_at === null &&
+            p.group_id === groupId &&
+            p.parent_id === parentId &&
+            isUnnamedPageTitle(p.name)
+        )
+
+        // Check active page first if it is among candidates so unsaved live edits are respected
+        const currentDetail = activePageDetailRef.current
+        const ordered = currentDetail
+          ? [
+              ...candidates.filter((c) => c.id === currentDetail.page.id),
+              ...candidates.filter((c) => c.id !== currentDetail.page.id),
+            ]
+          : candidates
+
+        for (const candidate of ordered) {
+          let blank = false
+          if (currentDetail && currentDetail.page.id === candidate.id) {
+            const liveTitleEl =
+              typeof document !== 'undefined'
+                ? document.querySelector<HTMLInputElement>('input[aria-label="页面标题"]')
+                : null
+            const liveTitleOk = liveTitleEl ? isUnnamedPageTitle(liveTitleEl.value) : true
+            blank = liveTitleOk && areBlocksBlank(currentDetail.blocks) && isLiveEditorBlank()
+          } else {
+            try {
+              const detail = await notebookApi.getPage(candidate.id)
+              blank = isUnnamedPageTitle(detail.page.name) && areBlocksBlank(detail.blocks)
+            } catch {
+              blank = false
+            }
+          }
+
+          if (blank) {
+            if (activePageDetailRef.current?.page.id !== candidate.id) {
+              await navigateToPage(candidate.id)
+            }
+            setTitleFocusSignal((n) => n + 1)
+            notify('当前已有空白页面，已为你定位', 'info')
+            return candidate
+          }
+        }
+      }
+
+      const created = await notebookApi.createPage({
+        name: title,
+        group_id: groupId,
+        parent_id: parentId,
+        full_width: config.appearance.default_full_width,
+      })
+      await loadWorkspaceTree()
+      await navigateToPage(created.id)
+      setTitleFocusSignal((n) => n + 1)
+      return created
+    } finally {
+      creatingPageRef.current = false
+    }
   }
 
   const handleRenamePage = async (id: string, name: string) => {
@@ -775,7 +908,17 @@ export function App() {
     if (!activePageDetail) return
     const updated = await notebookApi.updatePage({ id: activePageDetail.page.id, icon })
     setPages((prev) => prev.map((p) => (p.id === updated.id ? updated : p)))
-    setActivePageDetail((prev) => (prev ? { ...prev, page: updated } : prev))
+    setActivePageDetail((prev) =>
+      prev
+        ? {
+            ...prev,
+            page: updated,
+            breadcrumbs: prev.breadcrumbs.map((b) =>
+              b.id === updated.id ? { ...b, icon: updated.icon } : b
+            ),
+          }
+        : prev
+    )
   }
 
   const handleToggleFullWidth = async () => {
@@ -912,43 +1055,44 @@ export function App() {
 
   return (
     <div className="flex h-full w-full overflow-hidden bg-[var(--nb-bg)] text-[var(--nb-text)]">
-      {/* Column 1: Left Pure DOM Sidebar */}
+      {/* Column 1: Left Pure DOM Sidebar (smooth collapsible & mirrored with TocSidebar) */}
+      <Sidebar
+        open={sidebarOpen}
+        width={sidebarWidth}
+        isResizing={isResizingSidebar}
+        reducedMotion={config.appearance.reduced_motion}
+        glassEnabled={glassEnabled}
+        groups={groups}
+        pages={pages}
+        activePageId={activePageId}
+        trashCount={trashCount}
+        searchShortcutLabel={formatShortcutDisplay(config.shortcuts.global_search)}
+        onSelectPage={(id) => void navigateToPage(id)}
+        onCreateGroup={handleCreateGroup}
+        onRenameGroup={handleRenameGroup}
+        onToggleGroupCollapse={handleToggleGroupCollapse}
+        onDeleteGroup={handleDeleteGroup}
+        onCreatePage={async (groupId, parentId) => {
+          await handleCreatePage(groupId, parentId ?? null)
+        }}
+        onRenamePage={handleRenamePage}
+        onDeletePage={handleDeletePage}
+        onMovePage={handleMovePage}
+        onOpenSearch={() => setSearchOpen(true)}
+        onOpenTrash={() => setTrashOpen(true)}
+        onOpenTransfer={() => setTransferOpen(true)}
+        onOpenSettings={() => openSettingsAt('appearance')}
+        onOpenUpdate={() => openSettingsAt('shortcuts')}
+        availableUpdateVersion={updateInfo?.available ? updateInfo.latest_version : null}
+        onCollapseSidebar={() => setSidebarOpen(false)}
+      />
       {sidebarOpen && (
-        <>
-          <Sidebar
-            width={sidebarWidth}
-            glassEnabled={glassEnabled}
-            groups={groups}
-            pages={pages}
-            activePageId={activePageId}
-            trashCount={trashCount}
-            searchShortcutLabel={formatShortcutDisplay(config.shortcuts.global_search)}
-            onSelectPage={(id) => void navigateToPage(id)}
-            onCreateGroup={handleCreateGroup}
-            onRenameGroup={handleRenameGroup}
-            onToggleGroupCollapse={handleToggleGroupCollapse}
-            onDeleteGroup={handleDeleteGroup}
-            onCreatePage={async (groupId, parentId) => {
-              await handleCreatePage(groupId, parentId ?? null)
-            }}
-            onRenamePage={handleRenamePage}
-            onDeletePage={handleDeletePage}
-            onMovePage={handleMovePage}
-            onOpenSearch={() => setSearchOpen(true)}
-            onOpenTrash={() => setTrashOpen(true)}
-            onOpenTransfer={() => setTransferOpen(true)}
-            onOpenSettings={() => openSettingsAt('appearance')}
-            onOpenUpdate={() => openSettingsAt('shortcuts')}
-            availableUpdateVersion={updateInfo?.available ? updateInfo.latest_version : null}
-            onCollapseSidebar={() => setSidebarOpen(false)}
-          />
-          <div
-            role="separator"
-            aria-orientation="vertical"
-            onMouseDown={startSidebarResize}
-            className="w-1 shrink-0 cursor-col-resize bg-transparent transition-colors hover:bg-[var(--nb-accent)]/40"
-          />
-        </>
+        <div
+          role="separator"
+          aria-orientation="vertical"
+          onMouseDown={startSidebarResize}
+          className="w-1 shrink-0 cursor-col-resize bg-transparent transition-colors hover:bg-[var(--nb-accent)]/40"
+        />
       )}
 
       {/* Column 2: Center Header + Pure DOM Reading/Editing Canvas */}
@@ -1021,6 +1165,7 @@ export function App() {
               <PageTitleBanner
                 page={activePageDetail.page}
                 glassEnabled={glassEnabled}
+                titleFocusSignal={titleFocusSignal}
                 onRename={(name) => handleRenamePage(activePageDetail.page.id, name)}
                 onChangeIcon={handleChangePageIcon}
                 onFocusEditor={() => editorRef.current?.focus('start')}
@@ -1073,10 +1218,12 @@ export function App() {
         </main>
       </div>
 
-      {/* Column 3: Right Pure DOM TOC Outline (collapsible & smoothly animated) */}
+      {/* Column 3: Right Pure DOM TOC Outline (collapsible & smoothly animated, mirrored with Sidebar) */}
       <TocSidebar
         open={tocOpen}
         glassEnabled={glassEnabled}
+        reducedMotion={config.appearance.reduced_motion}
+        shortcutLabel={formatShortcutDisplay(config.shortcuts.toggle_toc)}
         items={tocItems}
         activeBlockId={activeTocBlockId}
         onSelectHeading={(item) => void handleSelectTocHeading(item)}

@@ -858,7 +858,7 @@ export const notebookApi = {
 
   async getAppInfo(): Promise<AppInfo> {
     const fallbackInfo: AppInfo = {
-      version: '0.1.1',
+      version: '0.1.2',
       update_endpoint:
         'https://github.com/lyufeng000/NoteBook/releases/latest/download/latest.json',
       repo_url: 'https://github.com/lyufeng000/NoteBook',
@@ -877,8 +877,8 @@ export const notebookApi = {
     if (!isTauriEnv()) {
       return {
         available: false,
-        current_version: '0.1.1',
-        latest_version: '0.1.1',
+        current_version: '0.1.2',
+        latest_version: '0.1.2',
         body: null,
         date: null,
       }
@@ -888,7 +888,7 @@ export const notebookApi = {
     } catch (err) {
       return {
         available: false,
-        current_version: '0.1.1',
+        current_version: '0.1.2',
         latest_version: null,
         body: null,
         date: null,

@@ -1,4 +1,5 @@
 import { ChevronRight, ListTree, PanelRightClose } from 'lucide-react'
+import { useEffect, useRef, useState } from 'react'
 import type { TocItem } from '@/lib/types'
 import { cn } from '@/lib/utils'
 import { AdaptiveGlassButton } from './GlassSurface'
@@ -6,6 +7,8 @@ import { AdaptiveGlassButton } from './GlassSurface'
 export interface TocSidebarProps {
   open: boolean
   glassEnabled: boolean
+  reducedMotion?: boolean
+  shortcutLabel?: string
   items: TocItem[]
   activeBlockId: string | null
   onSelectHeading: (item: TocItem) => void
@@ -15,25 +18,61 @@ export interface TocSidebarProps {
 export function TocSidebar({
   open,
   glassEnabled,
+  reducedMotion = false,
+  shortcutLabel = 'Ctrl+Shift+O',
   items,
   activeBlockId,
   onSelectHeading,
   onCollapse,
 }: TocSidebarProps) {
+  const asideRef = useRef<HTMLElement>(null)
+  const [glassSettled, setGlassSettled] = useState(open)
+
+  useEffect(() => {
+    const el = asideRef.current as (HTMLElement & { inert: boolean }) | null
+    if (el) el.inert = !open
+  }, [open])
+
+  useEffect(() => {
+    if (!open) {
+      setGlassSettled(false)
+      return
+    }
+    if (reducedMotion) {
+      setGlassSettled(true)
+      return
+    }
+    const timer = window.setTimeout(() => setGlassSettled(true), 260)
+    return () => window.clearTimeout(timer)
+  }, [open, reducedMotion])
+
+  const glassActive = glassEnabled && open && glassSettled
+
   return (
     <aside
+      ref={asideRef}
       aria-label="目录大纲"
       aria-hidden={!open}
+      style={{ width: open ? '256px' : '0px' }}
       className={cn(
-        'nb-chrome-toc h-full shrink-0 overflow-hidden text-[var(--nb-text)] transition-[width,opacity] duration-250 ease-out',
-        open
-          ? 'w-64 border-l border-[var(--nb-border)] opacity-100'
-          : 'pointer-events-none w-0 border-l-0 opacity-0'
+        'nb-chrome-toc h-full shrink-0 overflow-hidden text-[var(--nb-text)]',
+        reducedMotion
+          ? 'transition-none'
+          : 'transition-[width] duration-250 ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none',
+        open ? 'border-l border-[var(--nb-border)]' : 'pointer-events-none border-l-0'
       )}
     >
-      {/* Fixed-width inner column avoids text wrapping jitter while sliding */}
-      <div className="flex h-full w-64 flex-col">
-        <div className="flex h-12 shrink-0 items-center justify-between gap-2 border-b border-[var(--nb-border)] px-3.5 text-[12px] font-semibold tracking-wide text-[var(--nb-muted)]">
+      {/* Fixed-width inner column avoids text wrapping jitter while sliding (mirrored with Sidebar) */}
+      <div
+        className={cn(
+          'flex h-full w-64 flex-col',
+          reducedMotion
+            ? 'transition-none'
+            : 'transition-[transform,opacity] duration-250 ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none',
+          open ? 'translate-x-0 opacity-100' : 'translate-x-3 opacity-0'
+        )}
+      >
+        <div className="flex h-12 shrink-0 items-center justify-between gap-2 border-b border-[var(--nb-border)] px-3 text-[12px] font-semibold tracking-wide text-[var(--nb-muted)]">
           <div className="flex items-center gap-2">
             <ListTree className="size-3.5" />
             <span>目录大纲</span>
@@ -44,19 +83,22 @@ export function TocSidebar({
             )}
           </div>
 
-          <AdaptiveGlassButton
-            glassEnabled={glassEnabled}
-            material="clear"
-            size="sm"
-            pull={true}
-            onClick={onCollapse}
-            title="收起目录大纲"
-            aria-label="收起目录大纲"
-            tabIndex={open ? 0 : -1}
-            className="h-7 w-7 px-0"
-          >
-            <PanelRightClose className="size-3.5" />
-          </AdaptiveGlassButton>
+          {open && (
+            <AdaptiveGlassButton
+              glassEnabled={glassActive}
+              material="clear"
+              size="sm"
+              pull={true}
+              onClick={onCollapse}
+              title={`收起目录大纲 (${shortcutLabel})`}
+              aria-label="收起目录大纲"
+              aria-expanded={true}
+              data-toc-toggle="true"
+              className="h-8! w-8! px-0! [&_svg]:size-3.5!"
+            >
+              <PanelRightClose className="size-3.5" />
+            </AdaptiveGlassButton>
+          )}
         </div>
 
         <nav className="nb-scroll min-h-0 flex-1 overflow-y-auto px-2.5 py-3">

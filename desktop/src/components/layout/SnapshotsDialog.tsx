@@ -104,10 +104,11 @@ export function SnapshotsDialog({
           </AdaptiveGlassActionButton>
           <AdaptiveGlassButton
             glassEnabled={glassEnabled}
-            material="clear"
+            material="tinted"
             size="sm"
             pull={true}
             onClick={() => onOpenChange(false)}
+            className="bg-white text-neutral-900 dark:bg-neutral-800 dark:text-neutral-100"
           >
             关闭
           </AdaptiveGlassButton>
@@ -145,7 +146,7 @@ export function SnapshotsDialog({
             return (
               <li
                 key={snap.id}
-                className="flex items-center justify-between gap-3 rounded-2xl border border-black/8 bg-[#f4f6fa]/85 px-3.5 py-2.5 dark:border-white/10 dark:bg-[#1c202a]/85"
+                className="flex items-center justify-between gap-3 rounded-2xl border border-black/8 bg-[#f5f7fb] px-3.5 py-2.5 dark:border-white/10 dark:bg-[#1e222b]"
               >
                 <div className="min-w-0 flex-1">
                   <div className="flex flex-wrap items-center gap-2">
@@ -171,12 +172,13 @@ export function SnapshotsDialog({
                 <div className="shrink-0">
                   <AdaptiveGlassActionButton
                     glassEnabled={glassEnabled}
-                    material="clear"
+                    material="tinted"
                     size="sm"
                     icon={<RotateCcw className="size-3.5" />}
                     pendingLabel="回滚中…"
                     successLabel="已回滚"
                     onAction={() => handleRestore(snap.id)}
+                    className="bg-white text-neutral-900 dark:bg-neutral-800 dark:text-neutral-100"
                   >
                     回滚
                   </AdaptiveGlassActionButton>

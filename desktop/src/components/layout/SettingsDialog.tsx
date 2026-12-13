@@ -199,10 +199,11 @@ export function SettingsDialog({
       footer={
         <AdaptiveGlassButton
           glassEnabled={glassEnabled}
-          material="clear"
+          material="tinted"
           size="sm"
           pull={true}
           onClick={() => onOpenChange(false)}
+          className="bg-white text-neutral-900 dark:bg-neutral-800 dark:text-neutral-100"
         >
           完成
         </AdaptiveGlassButton>
@@ -242,7 +243,7 @@ export function SettingsDialog({
           </SettingRow>
 
           {/* Official Liquid GlassSelect for system body & code fonts */}
-          <div className="grid grid-cols-1 gap-3.5 rounded-2xl border border-black/8 bg-[#f4f6fa]/85 p-4 sm:grid-cols-2 dark:border-white/10 dark:bg-[#1c202a]/85">
+          <div className="grid grid-cols-1 gap-3.5 rounded-2xl border border-black/8 bg-[#f5f7fb] p-4 sm:grid-cols-2 dark:border-white/10 dark:bg-[#1e222b]">
             <AdaptiveGlassSelect
               glassEnabled={glassEnabled}
               label="正文字体（已枚举本机系统字体）"
@@ -261,7 +262,7 @@ export function SettingsDialog({
             />
           </div>
 
-          <div className="rounded-2xl border border-black/8 bg-[#f4f6fa]/85 p-3.5 dark:border-white/10 dark:bg-[#1c202a]/85">
+          <div className="rounded-2xl border border-black/8 bg-[#f5f7fb] p-3.5 dark:border-white/10 dark:bg-[#1e222b]">
             <SettingSlider
               glassEnabled={glassEnabled}
               theme={resolvedTheme}
@@ -284,7 +285,7 @@ export function SettingsDialog({
           </div>
 
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-            <div className="rounded-2xl border border-black/8 bg-[#f4f6fa]/85 p-3 dark:border-white/10 dark:bg-[#1c202a]/85">
+            <div className="rounded-2xl border border-black/8 bg-[#f5f7fb] p-3 dark:border-white/10 dark:bg-[#1e222b]">
               <SettingSlider
                 glassEnabled={glassEnabled}
                 theme={resolvedTheme}
@@ -296,7 +297,7 @@ export function SettingsDialog({
                 onChange={(v) => updateAppearance('font_size', v)}
               />
             </div>
-            <div className="rounded-2xl border border-black/8 bg-[#f4f6fa]/85 p-3 dark:border-white/10 dark:bg-[#1c202a]/85">
+            <div className="rounded-2xl border border-black/8 bg-[#f5f7fb] p-3 dark:border-white/10 dark:bg-[#1e222b]">
               <SettingSlider
                 glassEnabled={glassEnabled}
                 theme={resolvedTheme}
@@ -325,7 +326,7 @@ export function SettingsDialog({
             />
           </SettingRow>
 
-          <div className="rounded-2xl border border-black/8 bg-[#f4f6fa]/85 p-3 dark:border-white/10 dark:bg-[#1c202a]/85">
+          <div className="rounded-2xl border border-black/8 bg-[#f5f7fb] p-3 dark:border-white/10 dark:bg-[#1e222b]">
             <SettingSlider
               glassEnabled={glassEnabled}
               theme={resolvedTheme}
@@ -384,7 +385,7 @@ export function SettingsDialog({
           />
 
           {config.editor.smooth_caret_enabled && (
-            <div className="space-y-3 rounded-2xl border border-black/8 bg-[#f4f6fa]/85 p-3.5 dark:border-white/10 dark:bg-[#1c202a]/85">
+            <div className="space-y-3 rounded-2xl border border-black/8 bg-[#f5f7fb] p-3.5 dark:border-white/10 dark:bg-[#1e222b]">
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                 <SettingSlider
                   glassEnabled={glassEnabled}
@@ -433,7 +434,7 @@ export function SettingsDialog({
             onChange={(v) => updateEditor('auto_pair_math', v)}
           />
 
-          <div className="rounded-2xl border border-black/8 bg-[#f4f6fa]/85 p-4 dark:border-white/10 dark:bg-[#1c202a]/85">
+          <div className="rounded-2xl border border-black/8 bg-[#f5f7fb] p-4 dark:border-white/10 dark:bg-[#1e222b]">
             <AdaptiveGlassSelect
               glassEnabled={glassEnabled}
               label="代码块默认语法高亮语言"
@@ -553,7 +554,7 @@ export function SettingsDialog({
           </div>
 
           {/* Official Liquid GlassSlideToConfirm for destructive Reset Defaults */}
-          <div className="space-y-3 rounded-2xl border border-red-500/20 bg-red-500/[0.04] px-4 py-3.5">
+          <div className="space-y-3 rounded-2xl border border-red-500/20 bg-[#fef2f2] px-4 py-3.5 dark:border-red-400/20 dark:bg-[#2a1b1f]">
             <div>
               <div className="text-[13px] font-medium text-[var(--nb-text)]">
                 一键恢复全部默认设置
@@ -577,7 +578,7 @@ export function SettingsDialog({
           </div>
 
           {/* Compact Version & Auto-Update section with authentic GlassActionButton gooey droplet */}
-          <div className="rounded-2xl border border-black/8 bg-[#f4f6fa]/85 px-4 py-3.5 dark:border-white/10 dark:bg-[#1c202a]/85">
+          <div className="rounded-2xl border border-black/8 bg-[#f5f7fb] px-4 py-3.5 dark:border-white/10 dark:bg-[#1e222b]">
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div className="min-w-0">
                 <div className="flex items-center gap-2">
@@ -600,7 +601,7 @@ export function SettingsDialog({
               <div className="flex shrink-0 flex-wrap items-center gap-2.5">
                 <AdaptiveGlassActionButton
                   glassEnabled={glassEnabled}
-                  material="clear"
+                  material="tinted"
                   size="sm"
                   icon={<RefreshCw className="size-3.5" />}
                   pendingLabel="检查中…"
@@ -609,6 +610,7 @@ export function SettingsDialog({
                   resetAfter={2200}
                   disabled={updateChecking || updateInstalling}
                   onAction={onCheckForUpdates}
+                  className="bg-white text-neutral-900 dark:bg-neutral-800 dark:text-neutral-100"
                 >
                   检查更新
                 </AdaptiveGlassActionButton>
@@ -726,7 +728,7 @@ function SettingRow({
       className={cn(
         'flex flex-wrap items-center justify-between gap-4',
         !compact &&
-          'rounded-2xl border border-black/8 bg-[#f4f6fa]/85 px-3.5 py-2.5 dark:border-white/10 dark:bg-[#1c202a]/85'
+          'rounded-2xl border border-black/8 bg-[#f5f7fb] px-3.5 py-2.5 dark:border-white/10 dark:bg-[#1e222b]'
       )}
     >
       <div className="min-w-0">

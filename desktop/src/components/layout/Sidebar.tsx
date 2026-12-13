@@ -3,7 +3,6 @@ import {
   ChevronDown,
   ChevronRight,
   FilePlus,
-  FileText,
   FolderPlus,
   PanelLeftClose,
   Pencil,
@@ -12,15 +11,11 @@ import {
   Settings,
   Trash2,
 } from 'lucide-react'
-import { useEffect, useMemo, useState, type DragEvent } from 'react'
+import { useEffect, useMemo, useRef, useState, type DragEvent } from 'react'
 import type { Group, Page, PageTreeNode } from '@/lib/types'
 import { cn } from '@/lib/utils'
-import {
-  AdaptiveGlassButton,
-  AdaptiveGlassButtonGroup,
-  AdaptiveGlassButtonGroupItem,
-  AdaptiveGlassButtonGroupSeparator,
-} from './GlassSurface'
+import { AdaptiveGlassButton } from './GlassSurface'
+import { PageIcon } from './PageIcon'
 
 type DropPosition = 'before' | 'inside' | 'after'
 
@@ -30,7 +25,10 @@ interface DragTargetState {
 }
 
 export interface SidebarProps {
+  open: boolean
   width: number
+  isResizing?: boolean
+  reducedMotion?: boolean
   glassEnabled: boolean
   groups: Group[]
   pages: Page[]
@@ -93,7 +91,10 @@ function isDescendant(pages: Page[], candidateParentId: string, draggedId: strin
 }
 
 export function Sidebar({
+  open,
   width,
+  isResizing = false,
+  reducedMotion = false,
   glassEnabled,
   groups,
   pages,
@@ -134,6 +135,30 @@ export function Sidebar({
   const [draggedPageId, setDraggedPageId] = useState<string | null>(null)
   const [dropTarget, setDropTarget] = useState<DragTargetState | null>(null)
   const [dropGroupId, setDropGroupId] = useState<string | null>(null)
+
+  const asideRef = useRef<HTMLElement>(null)
+  const [glassSettled, setGlassSettled] = useState(open)
+
+  useEffect(() => {
+    const el = asideRef.current as (HTMLElement & { inert: boolean }) | null
+    if (el) el.inert = !open
+  }, [open])
+
+  useEffect(() => {
+    if (!open) {
+      setGlassSettled(false)
+      return
+    }
+    if (reducedMotion) {
+      setGlassSettled(true)
+      return
+    }
+    const timer = window.setTimeout(() => setGlassSettled(true), 260)
+    return () => window.clearTimeout(timer)
+  }, [open, reducedMotion])
+
+  const glassActive = glassEnabled && open && glassSettled
+  const skipMotion = isResizing || reducedMotion
 
   useEffect(() => {
     if (!activePageId) return
@@ -365,9 +390,11 @@ export function Sidebar({
             {isExpanded ? <ChevronDown className="size-3.5" /> : <ChevronRight className="size-3.5" />}
           </button>
 
-          <span className="flex w-4 shrink-0 items-center justify-center text-[13px] opacity-85">
-            {node.icon ? node.icon : <FileText className="size-3.5 text-[var(--nb-muted)]" />}
-          </span>
+          <PageIcon
+            icon={node.icon}
+            size={15}
+            className="opacity-85"
+          />
 
           {isRenaming ? (
             <input
@@ -436,11 +463,30 @@ export function Sidebar({
 
   return (
     <aside
+      ref={asideRef}
       aria-label="页面导航栏"
-      style={{ width: `${width}px` }}
-      className="nb-chrome-sidebar flex h-full shrink-0 flex-col border-r border-[var(--nb-border)] text-[var(--nb-text)]"
+      aria-hidden={!open}
+      style={{ width: open ? `${width}px` : '0px' }}
+      className={cn(
+        'nb-chrome-sidebar h-full shrink-0 overflow-hidden text-[var(--nb-text)]',
+        skipMotion
+          ? 'transition-none'
+          : 'transition-[width] duration-250 ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none',
+        open ? 'border-r border-[var(--nb-border)]' : 'pointer-events-none border-r-0'
+      )}
     >
-      {/* Top workspace brand + authentic Liquid GlassButtonGroup */}
+      {/* Fixed-width inner column prevents text wrap jitter during smooth slide/fade */}
+      <div
+        style={{ width: `${width}px` }}
+        className={cn(
+          'flex h-full flex-col',
+          skipMotion
+            ? 'transition-none'
+            : 'transition-[transform,opacity] duration-250 ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none',
+          open ? 'translate-x-0 opacity-100' : '-translate-x-3 opacity-0'
+        )}
+      >
+      {/* Top workspace brand + 3 independent Liquid Glass buttons (8px gap, solo hover swell) */}
       <div className="flex h-12 shrink-0 items-center justify-between gap-2 px-3">
         <div className="flex items-center gap-2 font-semibold tracking-tight">
           <span className="flex h-6 w-6 items-center justify-center rounded-lg bg-blue-600 text-xs font-bold text-white shadow-xs">
@@ -449,47 +495,53 @@ export function Sidebar({
           <span className="text-[14px]">NoteBook</span>
         </div>
 
-        <AdaptiveGlassButtonGroup
-          glassEnabled={glassEnabled}
-          size="sm"
-          material="clear"
-          tempo="quick"
-          aria-label="侧栏操作"
-        >
+        <div className="flex shrink-0 items-center gap-2" role="toolbar" aria-label="侧栏操作">
           {defaultGroupId && (
-            <AdaptiveGlassButtonGroupItem
+            <AdaptiveGlassButton
+              glassEnabled={glassActive}
+              material="clear"
+              size="sm"
+              pull={true}
               title="新建页面"
               aria-label="新建页面"
               onClick={() => void onCreatePage(defaultGroupId, null)}
-              className="px-2"
+              className="h-8! w-8! px-0! [&_svg]:size-3.5!"
             >
               <FilePlus className="size-3.5" />
-            </AdaptiveGlassButtonGroupItem>
+            </AdaptiveGlassButton>
           )}
-          <AdaptiveGlassButtonGroupItem
+          <AdaptiveGlassButton
+            glassEnabled={glassActive}
+            material="clear"
+            size="sm"
+            pull={true}
             title="新建分组"
             aria-label="新建分组"
             onClick={() => setCreatingGroup(true)}
-            className="px-2"
+            className="h-8! w-8! px-0! [&_svg]:size-3.5!"
           >
             <FolderPlus className="size-3.5" />
-          </AdaptiveGlassButtonGroupItem>
-          <AdaptiveGlassButtonGroupSeparator />
-          <AdaptiveGlassButtonGroupItem
+          </AdaptiveGlassButton>
+          <AdaptiveGlassButton
+            glassEnabled={glassActive}
+            material="clear"
+            size="sm"
+            pull={true}
             title="收起侧边栏"
             aria-label="收起侧边栏"
+            aria-expanded={open}
             onClick={onCollapseSidebar}
-            className="px-2"
+            className="h-8! w-8! px-0! [&_svg]:size-3.5!"
           >
             <PanelLeftClose className="size-3.5" />
-          </AdaptiveGlassButtonGroupItem>
-        </AdaptiveGlassButtonGroup>
+          </AdaptiveGlassButton>
+        </div>
       </div>
 
       {/* Authentic GlassButton Search trigger (native swell + gel pull + sharp DirectWrite text) */}
       <div className="px-2.5 pb-3">
         <AdaptiveGlassButton
-          glassEnabled={glassEnabled}
+          glassEnabled={glassActive}
           material="clear"
           size="md"
           pull={true}
@@ -629,7 +681,7 @@ export function Sidebar({
                     {roots.length === 0 ? (
                       <li className="px-3 py-1.5">
                         <AdaptiveGlassButton
-                          glassEnabled={glassEnabled}
+                          glassEnabled={glassActive}
                           material="clear"
                           size="sm"
                           pull={true}
@@ -652,19 +704,17 @@ export function Sidebar({
         </div>
       </nav>
 
-      {/* Bottom authentic Liquid GlassButtonGroup dock: Trash | Import/Export | Settings */}
-      <footer className="shrink-0 border-t border-[var(--nb-border)] px-2 py-2.5">
-        <AdaptiveGlassButtonGroup
-          glassEnabled={glassEnabled}
-          size="sm"
-          material="clear"
-          aria-label="底部功能栏"
-          className="w-full justify-between"
-        >
-          <AdaptiveGlassButtonGroupItem
+      {/* Bottom 3 independent Liquid Glass buttons: Trash | Import/Export | Settings (8px gap, solo hover swell) */}
+      <footer className="shrink-0 border-t border-[var(--nb-border)] px-2.5 py-2.5">
+        <div className="flex w-full items-center gap-2" role="toolbar" aria-label="底部功能栏">
+          <AdaptiveGlassButton
+            glassEnabled={glassActive}
+            size="sm"
+            material="clear"
+            pull={true}
             onClick={onOpenTrash}
             title="回收站（保留 30 天）"
-            className="min-w-0! flex-1 justify-center gap-1! px-1.5! text-[11.5px]! font-medium [&_svg]:size-3.5!"
+            className="h-8! flex-auto! justify-center gap-1! px-2! text-[11.5px]! font-medium whitespace-nowrap [&_svg]:size-3.5!"
           >
             <Trash2 className="size-3.5 shrink-0" />
             <span>回收站</span>
@@ -673,22 +723,26 @@ export function Sidebar({
                 {trashCount}
               </span>
             )}
-          </AdaptiveGlassButtonGroupItem>
+          </AdaptiveGlassButton>
 
-          <AdaptiveGlassButtonGroupSeparator className="mx-0!" />
-
-          <AdaptiveGlassButtonGroupItem
+          <AdaptiveGlassButton
+            glassEnabled={glassActive}
+            size="sm"
+            material="clear"
+            pull={true}
             onClick={onOpenTransfer}
             title="导入与导出"
-            className="min-w-0! flex-1 justify-center gap-1! px-1.5! text-[11.5px]! font-medium [&_svg]:size-3.5!"
+            className="h-8! flex-auto! justify-center gap-1! px-2! text-[11.5px]! font-medium whitespace-nowrap [&_svg]:size-3.5!"
           >
             <ArrowDownUp className="size-3.5 shrink-0" />
             <span>导入导出</span>
-          </AdaptiveGlassButtonGroupItem>
+          </AdaptiveGlassButton>
 
-          <AdaptiveGlassButtonGroupSeparator className="mx-0!" />
-
-          <AdaptiveGlassButtonGroupItem
+          <AdaptiveGlassButton
+            glassEnabled={glassActive}
+            size="sm"
+            material="clear"
+            pull={true}
             onClick={() =>
               availableUpdateVersion && onOpenUpdate ? onOpenUpdate() : onOpenSettings()
             }
@@ -697,7 +751,7 @@ export function Sidebar({
                 ? `发现新版本 v${availableUpdateVersion}（点击查看更新）`
                 : '偏好设置'
             }
-            className="min-w-0! flex-1 justify-center gap-1! px-1.5! text-[11.5px]! font-medium [&_svg]:size-3.5!"
+            className="h-8! flex-auto! justify-center gap-1! px-2! text-[11.5px]! font-medium whitespace-nowrap [&_svg]:size-3.5!"
           >
             <Settings className="size-3.5 shrink-0" />
             <span>设置</span>
@@ -707,9 +761,10 @@ export function Sidebar({
                 className="h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--nb-accent)]"
               />
             )}
-          </AdaptiveGlassButtonGroupItem>
-        </AdaptiveGlassButtonGroup>
+          </AdaptiveGlassButton>
+        </div>
       </footer>
+      </div>
     </aside>
   )
 }

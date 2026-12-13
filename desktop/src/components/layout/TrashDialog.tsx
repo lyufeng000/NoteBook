@@ -1,4 +1,4 @@
-import { FileText, Folder, RotateCcw, Trash2 } from 'lucide-react'
+import { Folder, RotateCcw, Trash2 } from 'lucide-react'
 import { useEffect, useState } from 'react'
 import { notebookApi } from '@/lib/ipc'
 import type { TrashItem } from '@/lib/types'
@@ -9,6 +9,7 @@ import {
   AdaptiveGlassDialog,
   AdaptiveGlassSlideToConfirm,
 } from './GlassSurface'
+import { PageIcon } from './PageIcon'
 
 export interface TrashDialogProps {
   open: boolean
@@ -95,10 +96,11 @@ export function TrashDialog({
       footer={
         <AdaptiveGlassButton
           glassEnabled={glassEnabled}
-          material="clear"
+          material="tinted"
           size="sm"
           pull={true}
           onClick={() => onOpenChange(false)}
+          className="bg-white text-neutral-900 dark:bg-neutral-800 dark:text-neutral-100"
         >
           关闭
         </AdaptiveGlassButton>
@@ -111,62 +113,66 @@ export function TrashDialog({
       ) : (
         <div className="space-y-4">
           <ul className="space-y-2">
-            {items.map((item) => (
-              <li
-                key={`${item.kind}-${item.id}`}
-                className="flex items-center justify-between gap-3 rounded-2xl border border-black/8 bg-[#f4f6fa]/85 px-3.5 py-2.5 dark:border-white/10 dark:bg-[#1c202a]/85"
-              >
-                <div className="flex min-w-0 flex-1 items-center gap-2.5">
-                  <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-black/6 text-[var(--nb-muted)] dark:bg-white/8">
-                    {item.kind === 'group' ? (
-                      <Folder className="size-4" />
-                    ) : (
-                      <FileText className="size-4" />
-                    )}
-                  </span>
-                  <div className="min-w-0 flex-1">
-                    <div className="truncate text-[13.5px] font-medium text-[var(--nb-text)]">
-                      {item.name}
-                    </div>
-                    <div className="mt-0.5 text-[11.5px] text-[var(--nb-muted)]">
-                      {item.kind === 'group' ? '分组' : '页面'} · 删除于{' '}
-                      {formatRelativeTime(item.deleted_at)} · 剩余 {daysRemaining(item.expires_at)}{' '}
-                      天
+            {items.map((item) => {
+              const maybeIcon = (item as TrashItem & { icon?: string | null }).icon
+              return (
+                <li
+                  key={`${item.kind}-${item.id}`}
+                  className="flex items-center justify-between gap-3 rounded-2xl border border-black/8 bg-[#f5f7fb] px-3.5 py-2.5 dark:border-white/10 dark:bg-[#1e222b]"
+                >
+                  <div className="flex min-w-0 flex-1 items-center gap-2.5">
+                    <span className="flex aspect-square h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-black/6 text-[var(--nb-muted)] dark:bg-white/8">
+                      {item.kind === 'group' ? (
+                        <Folder className="size-4" />
+                      ) : (
+                        <PageIcon icon={maybeIcon} size={16} />
+                      )}
+                    </span>
+                    <div className="min-w-0 flex-1">
+                      <div className="truncate text-[13.5px] font-medium text-[var(--nb-text)]">
+                        {item.name}
+                      </div>
+                      <div className="mt-0.5 text-[11.5px] text-[var(--nb-muted)]">
+                        {item.kind === 'group' ? '分组' : '页面'} · 删除于{' '}
+                        {formatRelativeTime(item.deleted_at)} · 剩余 {daysRemaining(item.expires_at)}{' '}
+                        天
+                      </div>
                     </div>
                   </div>
-                </div>
 
-                <div className="flex shrink-0 items-center gap-2">
-                  <AdaptiveGlassActionButton
-                    glassEnabled={glassEnabled}
-                    material="clear"
-                    size="sm"
-                    icon={<RotateCcw className="size-3.5" />}
-                    pendingLabel="恢复中…"
-                    successLabel="已恢复"
-                    onAction={() => handleRestore(item)}
-                  >
-                    恢复
-                  </AdaptiveGlassActionButton>
-                  <AdaptiveGlassButton
-                    glassEnabled={glassEnabled}
-                    material="clear"
-                    size="sm"
-                    pull={true}
-                    title="永久删除"
-                    aria-label={`永久删除 ${item.name}`}
-                    onClick={() => void handlePurge(item)}
-                    className="h-8 w-8 px-0 text-red-600 dark:text-red-400"
-                  >
-                    <Trash2 className="size-3.5" />
-                  </AdaptiveGlassButton>
-                </div>
-              </li>
-            ))}
+                  <div className="flex shrink-0 items-center gap-2">
+                    <AdaptiveGlassActionButton
+                      glassEnabled={glassEnabled}
+                      material="tinted"
+                      size="sm"
+                      icon={<RotateCcw className="size-3.5" />}
+                      pendingLabel="恢复中…"
+                      successLabel="已恢复"
+                      onAction={() => handleRestore(item)}
+                      className="bg-white text-neutral-900 dark:bg-neutral-800 dark:text-neutral-100"
+                    >
+                      恢复
+                    </AdaptiveGlassActionButton>
+                    <AdaptiveGlassButton
+                      glassEnabled={glassEnabled}
+                      material="tinted"
+                      size="sm"
+                      pull={true}
+                      title="永久删除"
+                      aria-label={`永久删除 ${item.name}`}
+                      onClick={() => void handlePurge(item)}
+                      className="h-8! w-8! px-0! bg-red-50 text-red-600 dark:bg-red-950 dark:text-red-300"
+                    >
+                      <Trash2 className="size-3.5" />
+                    </AdaptiveGlassButton>
+                  </div>
+                </li>
+              )
+            })}
           </ul>
 
-          {/* Official Liquid GlassSlideToConfirm for destructive Empty Trash */}
-          <div className="rounded-2xl border border-red-500/20 bg-red-500/[0.04] p-3.5">
+          {/* Official Liquid GlassSlideToConfirm on solid card backing (zero underlying page bleed-through) */}
+          <div className="rounded-2xl border border-red-500/20 bg-[#fef2f2] p-3.5 dark:border-red-400/20 dark:bg-[#2a1b1f]">
             <AdaptiveGlassSlideToConfirm
               glassEnabled={glassEnabled}
               size="sm"

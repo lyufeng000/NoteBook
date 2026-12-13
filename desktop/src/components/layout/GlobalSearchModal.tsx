@@ -19,6 +19,7 @@ import {
 import { notebookApi } from '@/lib/ipc'
 import type { GlobalSearchHit, Page } from '@/lib/types'
 import { cn } from '@/lib/utils'
+import { PageIcon } from './PageIcon'
 
 export interface GlobalSearchModalProps {
   open: boolean
@@ -114,7 +115,7 @@ export function GlobalSearchModal({
       label: p.name,
       description: p.id,
       keywords: [p.id, p.name],
-      icon: <span className="text-sm">{p.icon || '📄'}</span>,
+      icon: <PageIcon icon={p.icon} size={16} />,
     }))
 
     const commandItems: GlassSearchItem[] = [

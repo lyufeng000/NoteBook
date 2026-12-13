@@ -852,7 +852,9 @@ export function AdaptiveGlassDialog({
     <GlassDialog open={open} onOpenChange={onOpenChange}>
       <GlassDialogContent
         finalFocus={openedByPointer ? 'none' : 'trigger'}
-        dim={0.32}
+        dim={0.34}
+        tint={0.88}
+        blur={18}
         className={cn(
           'z-50 max-h-[calc(100dvh-2.5rem)] rounded-[32px] p-0',
           maxWidthClass

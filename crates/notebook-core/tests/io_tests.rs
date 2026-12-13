@@ -968,3 +968,164 @@ fn export_html_sanitizes_xss_css_and_notion_zip_blocks_dotdot_traversal() {
     assert!(store.resolve_page("escape").is_err());
     assert!(store.resolve_page("合法页面").is_ok());
 }
+
+#[test]
+fn export_html_renders_safe_http_icons_as_square_img_and_blocks_dangerous_icon_schemes() {
+    let dir = tempdir().unwrap();
+    let mut store = NotebookStore::open_in_memory().unwrap();
+    let g = store
+        .create_group(CreateGroupInput {
+            name: "图标测试".into(),
+            sort_order: None,
+        })
+        .unwrap();
+
+    // 1. Page with safe https:// icon URL containing query `&` and attribute-breaking quotes.
+    let https_icon = r#"https://cdn.example.com/icons/math.png?v=1&tag="a'<b>"#;
+    let p_https = store
+        .create_page(CreatePageInput {
+            name: "HTTPS图标页".into(),
+            group_id: g.id.clone(),
+            parent_id: None,
+            sort_order: None,
+            icon: Some(https_icon.into()),
+            full_width: None,
+        })
+        .unwrap();
+
+    // 2. Child page with safe http:// icon URL (also linked from parent via subpage_link).
+    let http_icon = "http://assets.example.org/badge.svg?size=64&theme=light";
+    let p_http = store
+        .create_page(CreatePageInput {
+            name: "HTTP子页面".into(),
+            group_id: g.id.clone(),
+            parent_id: Some(p_https.id.clone()),
+            sort_order: None,
+            icon: Some(http_icon.into()),
+            full_width: None,
+        })
+        .unwrap();
+
+    // 3. Sibling page with dangerous javascript: scheme icon (must never become <img> or raw JS).
+    let p_js = store
+        .create_page(CreatePageInput {
+            name: "非法协议页".into(),
+            group_id: g.id.clone(),
+            parent_id: Some(p_https.id.clone()),
+            sort_order: None,
+            icon: Some("javascript:alert(1)".into()),
+            full_width: None,
+        })
+        .unwrap();
+
+    // 4. Sibling page with data:image/svg+xml scheme icon (must also be blocked from <img>).
+    let p_data = store
+        .create_page(CreatePageInput {
+            name: "Data协议页".into(),
+            group_id: g.id.clone(),
+            parent_id: Some(p_https.id.clone()),
+            sort_order: None,
+            icon: Some("data:image/svg+xml,<svg onload=alert(1)>".into()),
+            full_width: None,
+        })
+        .unwrap();
+
+    // 5. Sibling page with normal system Emoji icon.
+    let _p_emoji = store
+        .create_page(CreatePageInput {
+            name: "Emoji图标页".into(),
+            group_id: g.id.clone(),
+            parent_id: Some(p_https.id.clone()),
+            sort_order: None,
+            icon: Some("🚀".into()),
+            full_width: None,
+        })
+        .unwrap();
+
+    // Attach subpage_link blocks to root page pointing at HTTP & dangerous-icon children.
+    store
+        .save_page_blocks(SavePageBlocksInput {
+            page_id: p_https.id.clone(),
+            expected_version: p_https.version,
+            blocks: vec![
+                BlockUpsertInput {
+                    id: Some("bk_sub_http".into()),
+                    parent_block_id: None,
+                    block_type: "subpage_link".into(),
+                    sort_order: 1000.0,
+                    props_json: json!({ "target_page_id": p_http.id, "target_page_name": p_http.name })
+                        .to_string(),
+                    content_json: json!([{ "type": "text", "text": "HTTP子页面" }]).to_string(),
+                    plain_text: None,
+                },
+                BlockUpsertInput {
+                    id: Some("bk_sub_js".into()),
+                    parent_block_id: None,
+                    block_type: "subpage_link".into(),
+                    sort_order: 2000.0,
+                    props_json: json!({ "target_page_id": p_js.id, "target_page_name": p_js.name })
+                        .to_string(),
+                    content_json: json!([{ "type": "text", "text": "非法协议页" }]).to_string(),
+                    plain_text: None,
+                },
+                BlockUpsertInput {
+                    id: Some("bk_sub_data".into()),
+                    parent_block_id: None,
+                    block_type: "subpage_link".into(),
+                    sort_order: 3000.0,
+                    props_json: json!({ "target_page_id": p_data.id, "target_page_name": p_data.name })
+                        .to_string(),
+                    content_json: json!([{ "type": "text", "text": "Data协议页" }]).to_string(),
+                    plain_text: None,
+                },
+            ],
+            source: SnapshotSource::Manual,
+            snapshot_note: None,
+            force_snapshot: Some(false),
+        })
+        .unwrap();
+
+    let out_html = dir.path().join("icons.html");
+    store
+        .export_html(
+            &out_html,
+            &HtmlExportOptions {
+                root_page_identifier: Some(p_https.id),
+                include_children: true,
+                initial_theme: Some("light".into()),
+                title: None,
+            },
+        )
+        .unwrap();
+
+    let html = fs::read_to_string(&out_html).unwrap();
+
+    // Escaped https:// icon rendered as 1:1 <img> with no-referrer and strict attribute escaping.
+    let expected_https_escaped =
+        r#"src="https://cdn.example.com/icons/math.png?v=1&amp;tag=&quot;a&#39;&lt;b&gt;""#;
+    assert!(
+        html.contains(expected_https_escaped),
+        "Expected escaped https icon img src in HTML"
+    );
+    assert!(html.contains(r#"class="nb-icon-img""#));
+    assert!(html.contains(r#"referrerpolicy="no-referrer""#));
+    assert!(html.contains("aspect-ratio: 1 / 1;"));
+    assert!(html.contains("object-fit: contain;"));
+
+    // Escaped http:// icon appears in sidebar, page header, and subpage_link card (3 times).
+    let expected_http_escaped =
+        r#"src="http://assets.example.org/badge.svg?size=64&amp;theme=light""#;
+    assert_eq!(
+        html.matches(expected_http_escaped).count(),
+        3,
+        "http:// icon should render in sidebar nav, page header, and subpage_link card"
+    );
+
+    // Emoji icon renders as escaped text inside 1:1 icon box (not as <img>).
+    assert!(html.contains(r#"<span class="nb-page-icon nb-icon-box" aria-hidden="true">🚀</span>"#));
+
+    // Dangerous schemes must never appear in exported HTML.
+    assert!(!html.contains("javascript:alert(1)"));
+    assert!(!html.contains("data:image/svg+xml"));
+    assert!(!html.contains("onload=alert(1)"));
+}
