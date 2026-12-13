@@ -112,7 +112,7 @@ export function TableControls({ editor }: TableControlsProps) {
           title="在上方插入行"
           aria-label="上方插行"
           onClick={() => editor.chain().focus().addRowBefore().run()}
-          className="px-0"
+          className="aspect-square !w-7 !px-0"
         >
           <ArrowUpToLine className="h-3.5 w-3.5" />
         </AdaptiveGlassButtonGroupItem>
@@ -120,7 +120,7 @@ export function TableControls({ editor }: TableControlsProps) {
           title="在下方插入行"
           aria-label="下方插行"
           onClick={() => editor.chain().focus().addRowAfter().run()}
-          className="px-0"
+          className="aspect-square !w-7 !px-0"
         >
           <ArrowDownToLine className="h-3.5 w-3.5" />
         </AdaptiveGlassButtonGroupItem>
@@ -128,7 +128,7 @@ export function TableControls({ editor }: TableControlsProps) {
           title="删除当前行"
           aria-label="删除当前行"
           onClick={() => editor.chain().focus().deleteRow().run()}
-          className="px-0 text-red-600 dark:text-red-400"
+          className="aspect-square !w-7 !px-0 text-red-600 dark:text-red-400"
         >
           <Rows3 className="h-3.5 w-3.5" />
         </AdaptiveGlassButtonGroupItem>
@@ -139,7 +139,7 @@ export function TableControls({ editor }: TableControlsProps) {
           title="在左侧插入列"
           aria-label="左侧插列"
           onClick={() => editor.chain().focus().addColumnBefore().run()}
-          className="px-0"
+          className="aspect-square !w-7 !px-0"
         >
           <ArrowLeftToLine className="h-3.5 w-3.5" />
         </AdaptiveGlassButtonGroupItem>
@@ -147,7 +147,7 @@ export function TableControls({ editor }: TableControlsProps) {
           title="在右侧插入列"
           aria-label="右侧插列"
           onClick={() => editor.chain().focus().addColumnAfter().run()}
-          className="px-0"
+          className="aspect-square !w-7 !px-0"
         >
           <ArrowRightToLine className="h-3.5 w-3.5" />
         </AdaptiveGlassButtonGroupItem>
@@ -155,7 +155,7 @@ export function TableControls({ editor }: TableControlsProps) {
           title="删除当前列"
           aria-label="删除当前列"
           onClick={() => editor.chain().focus().deleteColumn().run()}
-          className="px-0 text-red-600 dark:text-red-400"
+          className="aspect-square !w-7 !px-0 text-red-600 dark:text-red-400"
         >
           <Columns3 className="h-3.5 w-3.5" />
         </AdaptiveGlassButtonGroupItem>

@@ -216,7 +216,7 @@ function InlineMathNodeView({ node, updateAttributes, editor, getPos, selected, 
                     setEditing(false)
                     deleteNode()
                   }}
-                  className="ml-2 cursor-pointer rounded-full p-1 opacity-65 transition-colors hover:bg-red-500/12 hover:text-red-600 hover:opacity-100 dark:hover:text-red-400"
+                  className="ml-2 flex aspect-square h-6 w-6 shrink-0 cursor-pointer items-center justify-center rounded-full p-0 opacity-65 transition-colors hover:bg-red-500/12 hover:text-red-600 hover:opacity-100 dark:hover:text-red-400"
                 >
                   <Trash2 className="h-3.5 w-3.5" />
                 </button>
@@ -545,7 +545,7 @@ function MathBlockNodeView({ node, updateAttributes, editor, selected, deleteNod
                 title="复制 LaTeX 源码"
                 aria-label="复制公式源码"
                 onClick={handleCopy}
-                className="px-0"
+                className="aspect-square !w-7 !px-0"
               >
                 {copied ? (
                   <Check key="ok" className="h-3.5 w-3.5 text-emerald-500" />
@@ -591,7 +591,7 @@ function MathBlockNodeView({ node, updateAttributes, editor, selected, deleteNod
                 type="button"
                 onClick={() => deleteNode()}
                 title="删除公式块"
-                className="nb-glass-micro flex h-7 w-7 cursor-pointer items-center justify-center rounded-full text-[var(--nb-muted)] hover:bg-red-500/12 hover:text-red-600 dark:hover:text-red-400"
+                className="nb-glass-micro flex aspect-square h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-full p-0 text-[var(--nb-muted)] hover:bg-red-500/12 hover:text-red-600 dark:hover:text-red-400"
               >
                 <Trash2 className="h-3.5 w-3.5" />
               </button>

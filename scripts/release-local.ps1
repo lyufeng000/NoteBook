@@ -157,12 +157,16 @@ function Test-NativeCommand {
 }
 
 function Stop-RunningNoteBookProcesses {
+    $repoPrefix = $repoRoot.TrimEnd('\', '/') + '\'
     $targets = @('notebook-desktop')
     $stoppedAny = $false
     foreach ($procName in $targets) {
-        $procs = @(Get-Process -Name $procName -ErrorAction SilentlyContinue)
+        $procs = @(Get-Process -Name $procName -ErrorAction SilentlyContinue | Where-Object {
+            $exePath = try { $_.Path } catch { $null }
+            $exePath -and $exePath.StartsWith($repoPrefix, [System.StringComparison]::OrdinalIgnoreCase)
+        })
         if ($procs.Count -gt 0) {
-            Write-Step "Stopping $($procs.Count) running '$procName' process(es) to avoid file locks"
+            Write-Step "Stopping $($procs.Count) workspace '$procName' process(es) to avoid file locks"
             foreach ($p in $procs) {
                 Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
             }

@@ -2672,7 +2672,7 @@ function createEngine(): GlassEngine | null {
       // (A texture that holds only a part of the picture is painted again once the glass reads past it.)
       const held = holds(p.held, part)
       if (pointer.active && Math.abs(pointer.x - m.screenX) <= m.width / 2 + POINTER_NEAR.reach && Math.abs(pointer.y - m.screenY) <= m.height / 2 + POINTER_NEAR.reach) p.near = now
-      const away = lightOnly && now - p.near > POINTER_NEAR.after
+      const away = lightOnly && (!m.cursorLight || now - p.near > POINTER_NEAR.after)
       fresh = !repaint && sized && held && (kept || away || now - p.at < REPAINT_EVERY)
       if (!fresh) {
         // The page's picture, smaller where the frost never reads it at full size (BACK_SKIP),

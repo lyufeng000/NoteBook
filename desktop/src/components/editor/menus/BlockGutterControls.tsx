@@ -265,6 +265,23 @@ export function BlockGutterControls({ editor, surfaceRef }: BlockGutterControlsP
     if (!hovered) return
     const fresh = findBlockByIdInDoc(editor.state.doc, hovered.blockId)
     if (!fresh) return
+
+    const isEmptyParagraph =
+      fresh.node.type.name === 'paragraph' &&
+      fresh.node.textContent.trim().length === 0 &&
+      fresh.node.childCount === 0
+
+    // Focus first so SlashCommandMenu sees `editor.isFocused === true` on the update event
+    editor.view.focus()
+
+    if (isEmptyParagraph) {
+      const startPos = fresh.pos + 1
+      const tr = editor.state.tr.insertText('/', startPos)
+      tr.setSelection(TextSelection.create(tr.doc, startPos + 1))
+      editor.view.dispatch(tr)
+      return
+    }
+
     const insertPos = fresh.pos + fresh.node.nodeSize
     const p = editor.schema.nodes.paragraph.create(
       { blockId: generateShortId('blk') },
@@ -273,7 +290,6 @@ export function BlockGutterControls({ editor, surfaceRef }: BlockGutterControlsP
     const tr = editor.state.tr.insert(insertPos, p)
     tr.setSelection(TextSelection.create(tr.doc, insertPos + 2))
     editor.view.dispatch(tr)
-    editor.commands.focus()
   }
 
   const openBlockMenu = (e: React.MouseEvent) => {
@@ -321,17 +337,23 @@ export function BlockGutterControls({ editor, surfaceRef }: BlockGutterControlsP
           style={{
             position: 'absolute',
             top: `${Math.max(0, hovered.top + 1)}px`,
-            left: `${Math.max(-52, hovered.left - 50)}px`,
+            left: `${Math.max(-56, hovered.left - 56)}px`,
             zIndex: 25,
           }}
           className="inline-flex items-center gap-0.5 rounded-full border border-[var(--nb-border)] bg-[var(--nb-bg)]/90 p-0.5 shadow-xs backdrop-blur-sm select-none"
         >
           <button
             type="button"
-            title="在下方插入新块（呼出 / 菜单）"
+            title={
+              activeNode?.type.name === 'paragraph' &&
+              activeNode.textContent.trim().length === 0 &&
+              activeNode.childCount === 0
+                ? '在当前行插入块（呼出 / 菜单）'
+                : '在下方插入新块（呼出 / 菜单）'
+            }
             onMouseDown={(e) => e.preventDefault()}
             onClick={handleInsertBelow}
-            className="nb-glass-micro flex h-6 w-5 cursor-pointer items-center justify-center rounded-full text-[var(--nb-muted)] hover:text-[var(--nb-text)]"
+            className="nb-glass-micro flex aspect-square h-6 w-6 shrink-0 cursor-pointer items-center justify-center rounded-full p-0 text-[var(--nb-muted)] hover:text-[var(--nb-text)]"
           >
             <Plus className="h-3.5 w-3.5" />
           </button>
@@ -365,7 +387,7 @@ export function BlockGutterControls({ editor, surfaceRef }: BlockGutterControlsP
             }}
             onClick={openBlockMenu}
             onContextMenu={openBlockMenu}
-            className="nb-glass-micro flex h-6 w-5 cursor-grab items-center justify-center rounded-full text-[var(--nb-muted)] hover:text-[var(--nb-text)] active:cursor-grabbing"
+            className="nb-glass-micro flex aspect-square h-6 w-6 shrink-0 cursor-grab items-center justify-center rounded-full p-0 text-[var(--nb-muted)] hover:text-[var(--nb-text)] active:cursor-grabbing"
           >
             <GripVertical className="h-3.5 w-3.5" />
           </button>

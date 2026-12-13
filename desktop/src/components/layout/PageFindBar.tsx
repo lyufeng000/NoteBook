@@ -105,7 +105,7 @@ export function PageFindBar({
             disabled={matches.length === 0}
             title="上一个匹配 (Shift+Enter)"
             aria-label="上一个匹配"
-            className="px-1.5!"
+            className="aspect-square! h-7! w-7! min-w-7! p-0!"
           >
             <ChevronUp className="size-4" />
           </AdaptiveGlassButtonGroupItem>
@@ -114,7 +114,7 @@ export function PageFindBar({
             disabled={matches.length === 0}
             title="下一个匹配 (Enter)"
             aria-label="下一个匹配"
-            className="px-1.5!"
+            className="aspect-square! h-7! w-7! min-w-7! p-0!"
           >
             <ChevronDown className="size-4" />
           </AdaptiveGlassButtonGroupItem>
@@ -123,7 +123,7 @@ export function PageFindBar({
             onClick={onClose}
             title="关闭查找 (Esc)"
             aria-label="关闭页内查找"
-            className="px-1.5!"
+            className="aspect-square! h-7! w-7! min-w-7! p-0!"
           >
             <X className="size-4" />
           </AdaptiveGlassButtonGroupItem>

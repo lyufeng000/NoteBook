@@ -1,3 +1,4 @@
+import { X } from 'lucide-react'
 import {
   Children,
   createContext,
@@ -831,10 +832,11 @@ export function AdaptiveGlassDialog({
             <button
               type="button"
               onClick={() => onOpenChange(false)}
-              className="flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-lg text-[var(--nb-muted)] hover:bg-[var(--nb-surface-hover)] hover:text-[var(--nb-text)]"
+              className="flex aspect-square h-9 w-9 min-w-9 shrink-0 cursor-pointer items-center justify-center rounded-full p-0 text-[var(--nb-muted)] transition-colors hover:bg-[var(--nb-surface-hover)] hover:text-[var(--nb-text)]"
               aria-label="关闭"
+              title="关闭 (Esc)"
             >
-              ✕
+              <X className="size-4" />
             </button>
           </div>
           <div className="nb-scroll min-h-0 flex-1 overflow-y-auto px-6 py-4">{children}</div>
@@ -872,13 +874,18 @@ export function AdaptiveGlassDialog({
                 </GlassDialogDescription>
               )}
             </div>
-            <GlassDialogClose
-              variant="quiet"
-              className="h-8 w-8 shrink-0 px-0 text-sm"
+            <AdaptiveGlassButton
+              glassEnabled={glassEnabled}
+              material="tinted"
+              size="sm"
+              pull={true}
+              onClick={() => onOpenChange(false)}
               aria-label="关闭"
+              title="关闭 (Esc)"
+              className="aspect-square! h-9! w-9! min-w-9! shrink-0! rounded-full! p-0! bg-white text-neutral-700 dark:bg-neutral-800 dark:text-neutral-200"
             >
-              ✕
-            </GlassDialogClose>
+              <X className="size-4" />
+            </AdaptiveGlassButton>
           </div>
           <div className="nb-scroll min-h-0 flex-1 overflow-y-auto px-6 py-4">
             {children}

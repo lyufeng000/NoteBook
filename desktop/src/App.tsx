@@ -43,7 +43,7 @@ interface FallbackToastItem {
 }
 
 const DEFAULT_APP_INFO: AppInfo = {
-  version: '0.1.2',
+  version: '0.1.3',
   update_endpoint:
     'https://github.com/lyufeng000/NoteBook/releases/latest/download/latest.json',
   repo_url: 'https://github.com/lyufeng000/NoteBook',
@@ -173,6 +173,7 @@ export function App() {
 
   // Config & Theme
   const [config, setConfig] = useState<AppConfig>(DEFAULT_APP_CONFIG)
+  const [configLoaded, setConfigLoaded] = useState(false)
   const [systemDark, setSystemDark] = useState<boolean>(resolveSystemDark)
 
   // Floating overlays & dialogs
@@ -206,7 +207,6 @@ export function App() {
   const mainScrollRef = useRef<HTMLElement | null>(null)
   const pendingScrollBlockRef = useRef<string | null>(null)
   const configSaveTimerRef = useRef<number | null>(null)
-  const savedIndicatorTimerRef = useRef<number | null>(null)
 
   const resolvedTheme: 'light' | 'dark' = useMemo(() => {
     if (config.appearance.theme === 'dark') return 'dark'
@@ -294,6 +294,12 @@ export function App() {
     root.style.setProperty('--nb-caret-width', `${config.editor.smooth_caret_width}px`)
     root.style.setProperty('--nb-caret-speed', String(config.editor.smooth_caret_speed))
   }, [config, resolvedTheme])
+
+  // Sync native OS window title bar theme immediately once config is loaded & on every theme switch
+  useEffect(() => {
+    if (!configLoaded) return
+    void notebookApi.setWindowTheme(config.appearance.theme)
+  }, [configLoaded, config.appearance.theme])
 
   const loadWorkspaceTree = useCallback(async () => {
     const [tree, trash] = await Promise.all([
@@ -456,6 +462,7 @@ export function App() {
         ])
         if (!alive) return
         setConfig(cfg)
+        setConfigLoaded(true)
         setAppInfo(info)
         const firstPage = tree.pages[0]
         if (firstPage) {
@@ -969,7 +976,6 @@ export function App() {
   const handleSaveBlocks = useCallback(
     async (blocks: Block[], expectedVersion: number) => {
       if (!activePageId) throw new Error('No active page')
-      setSavingState('saving')
       try {
         const res = await notebookApi.savePageBlocks({
           page_id: activePageId,
@@ -987,9 +993,7 @@ export function App() {
             p.id === activePageId ? { ...p, version: res.version, updated_at: res.updated_at } : p
           )
         )
-        setSavingState('saved')
-        if (savedIndicatorTimerRef.current) window.clearTimeout(savedIndicatorTimerRef.current)
-        savedIndicatorTimerRef.current = window.setTimeout(() => setSavingState('idle'), 1800)
+        setSavingState((prev) => (prev === 'idle' ? prev : 'idle'))
         return res
       } catch (err) {
         setSavingState('error')

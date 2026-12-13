@@ -505,7 +505,7 @@ export function Sidebar({
               title="新建页面"
               aria-label="新建页面"
               onClick={() => void onCreatePage(defaultGroupId, null)}
-              className="h-8! w-8! px-0! [&_svg]:size-3.5!"
+              className="aspect-square! h-8! w-8! min-w-8! shrink-0! p-0! [&_svg]:size-3.5!"
             >
               <FilePlus className="size-3.5" />
             </AdaptiveGlassButton>
@@ -518,7 +518,7 @@ export function Sidebar({
             title="新建分组"
             aria-label="新建分组"
             onClick={() => setCreatingGroup(true)}
-            className="h-8! w-8! px-0! [&_svg]:size-3.5!"
+            className="aspect-square! h-8! w-8! min-w-8! shrink-0! p-0! [&_svg]:size-3.5!"
           >
             <FolderPlus className="size-3.5" />
           </AdaptiveGlassButton>
@@ -531,7 +531,7 @@ export function Sidebar({
             aria-label="收起侧边栏"
             aria-expanded={open}
             onClick={onCollapseSidebar}
-            className="h-8! w-8! px-0! [&_svg]:size-3.5!"
+            className="aspect-square! h-8! w-8! min-w-8! shrink-0! p-0! [&_svg]:size-3.5!"
           >
             <PanelLeftClose className="size-3.5" />
           </AdaptiveGlassButton>

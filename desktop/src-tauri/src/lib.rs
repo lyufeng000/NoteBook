@@ -8,10 +8,101 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use notebook_core::{NotebookStore, PortablePaths};
-use tauri::{Manager, RunEvent, WebviewUrl, WebviewWindowBuilder, WindowEvent};
+use notebook_core::{NotebookStore, PortablePaths, ThemeMode};
+use tauri::{AppHandle, Manager, RunEvent, Theme, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 
 use crate::watcher::DbWatcher;
+
+/// Map NoteBook's persisted `ThemeMode` into Tauri's native window `Option<Theme>`:
+/// - `Light`  -> `Some(Theme::Light)` (forces light native Windows title bar)
+/// - `Dark`   -> `Some(Theme::Dark)` (forces dark native Windows title bar)
+/// - `System` -> `None` (follows live OS dark/light mode)
+pub fn to_tauri_theme(mode: ThemeMode) -> Option<Theme> {
+    match mode {
+        ThemeMode::Light => Some(Theme::Light),
+        ThemeMode::Dark => Some(Theme::Dark),
+        ThemeMode::System => None,
+    }
+}
+
+/// Synchronize the main native window's title bar theme immediately at runtime.
+pub fn apply_window_theme(app: &AppHandle, mode: ThemeMode) -> Result<(), String> {
+    if let Some(window) = app.get_webview_window("main") {
+        window
+            .set_theme(to_tauri_theme(mode))
+            .map_err(|err| format!("[WINDOW_THEME_ERROR] {err}"))?;
+
+        #[cfg(target_os = "windows")]
+        {
+            let win_for_dwm = window.clone();
+            let _ = window.run_on_main_thread(move || {
+                sync_windows_titlebar_theme(&win_for_dwm, mode);
+            });
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "windows")]
+fn windows_system_uses_dark_mode() -> bool {
+    use winreg::enums::HKEY_CURRENT_USER;
+    use winreg::RegKey;
+
+    RegKey::predef(HKEY_CURRENT_USER)
+        .open_subkey(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize")
+        .and_then(|key| key.get_value::<u32, _>("AppsUseLightTheme"))
+        .map(|val| val == 0)
+        .unwrap_or(false)
+}
+
+#[cfg(target_os = "windows")]
+fn sync_windows_titlebar_theme(window: &tauri::WebviewWindow, mode: ThemeMode) {
+    use windows_sys::Win32::Graphics::Dwm::{
+        DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        SetWindowPos, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    };
+
+    let Ok(hwnd) = window.hwnd() else {
+        return;
+    };
+    let is_dark = match mode {
+        ThemeMode::Light => false,
+        ThemeMode::Dark => true,
+        ThemeMode::System => windows_system_uses_dark_mode(),
+    };
+    let dark_flag: i32 = i32::from(is_dark);
+    let raw_hwnd = hwnd.0;
+
+    unsafe {
+        // Primary Windows 10 20H1+ / Windows 11 attribute (20), fallback to Win10 1809–1909 (19).
+        let hr = DwmSetWindowAttribute(
+            raw_hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE as u32,
+            (&dark_flag as *const i32).cast(),
+            core::mem::size_of::<i32>() as u32,
+        );
+        if hr < 0 {
+            const DWMWA_USE_IMMERSIVE_DARK_MODE_BEFORE_20H1: u32 = 19;
+            let _ = DwmSetWindowAttribute(
+                raw_hwnd,
+                DWMWA_USE_IMMERSIVE_DARK_MODE_BEFORE_20H1,
+                (&dark_flag as *const i32).cast(),
+                core::mem::size_of::<i32>() as u32,
+            );
+        }
+        let _ = SetWindowPos(
+            raw_hwnd,
+            core::ptr::null_mut(),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        );
+    }
+}
 
 /// Shared desktop host state owned by Tauri.
 pub struct AppState {
@@ -169,6 +260,7 @@ pub fn run() {
     let _ = store.purge_expired_trash(None);
 
     let hot_reload_enabled = store.config().advanced.hot_reload_enabled;
+    let initial_theme = store.config().appearance.theme;
     let app_state = AppState::new(paths.clone(), store);
     let protocol_store = Arc::clone(&app_state.store);
     let watcher_store = Arc::clone(&app_state.store);
@@ -191,7 +283,8 @@ pub fn run() {
         })
         .setup(move |app| {
             // Create the main window programmatically so `data_directory(...)` is explicitly
-            // pinned to `<base>/cache/webview/` (tauri.conf.json keeps `app.windows: []`).
+            // pinned to `<base>/cache/webview/` and initial native title bar theme matches config
+            // from frame 1 without dark-bar flash (tauri.conf.json keeps `app.windows: []`).
             let main_window = WebviewWindowBuilder::new(
                 app,
                 "main",
@@ -202,8 +295,12 @@ pub fn run() {
             .min_inner_size(920.0, 620.0)
             .resizable(true)
             .center()
+            .theme(to_tauri_theme(initial_theme))
             .data_directory(window_data_dir.clone())
             .build()?;
+
+            #[cfg(target_os = "windows")]
+            sync_windows_titlebar_theme(&main_window, initial_theme);
 
             let handle_for_close = app.handle().clone();
             main_window.on_window_event(move |event| {
@@ -254,6 +351,7 @@ pub fn run() {
             commands::get_config,
             commands::update_config,
             commands::reset_config,
+            commands::set_window_theme,
             commands::list_system_fonts,
             commands::generate_html_template,
             commands::pick_file,
@@ -287,6 +385,13 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn maps_theme_mode_to_tauri_native_theme() {
+        assert_eq!(to_tauri_theme(ThemeMode::Light), Some(Theme::Light));
+        assert_eq!(to_tauri_theme(ThemeMode::Dark), Some(Theme::Dark));
+        assert_eq!(to_tauri_theme(ThemeMode::System), None);
+    }
 
     #[test]
     fn resolves_portable_paths_without_appdata() {

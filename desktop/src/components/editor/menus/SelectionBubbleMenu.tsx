@@ -230,7 +230,7 @@ export function SelectionBubbleMenu({ editor }: SelectionBubbleMenuProps) {
         title="加粗 (Ctrl+B)"
         aria-label="加粗"
         onClick={() => editor.chain().focus().toggleBold().run()}
-        className="px-0"
+        className="aspect-square !w-7 !px-0"
       >
         <Bold className="h-3.5 w-3.5" />
       </AdaptiveGlassButtonGroupItem>
@@ -239,7 +239,7 @@ export function SelectionBubbleMenu({ editor }: SelectionBubbleMenuProps) {
         title="斜体 (Ctrl+I)"
         aria-label="斜体"
         onClick={() => editor.chain().focus().toggleItalic().run()}
-        className="px-0"
+        className="aspect-square !w-7 !px-0"
       >
         <Italic className="h-3.5 w-3.5" />
       </AdaptiveGlassButtonGroupItem>
@@ -248,7 +248,7 @@ export function SelectionBubbleMenu({ editor }: SelectionBubbleMenuProps) {
         title="下划线 (Ctrl+U)"
         aria-label="下划线"
         onClick={() => editor.chain().focus().toggleUnderline().run()}
-        className="px-0"
+        className="aspect-square !w-7 !px-0"
       >
         <Underline className="h-3.5 w-3.5" />
       </AdaptiveGlassButtonGroupItem>
@@ -257,7 +257,7 @@ export function SelectionBubbleMenu({ editor }: SelectionBubbleMenuProps) {
         title="删除线"
         aria-label="删除线"
         onClick={() => editor.chain().focus().toggleStrike().run()}
-        className="px-0"
+        className="aspect-square !w-7 !px-0"
       >
         <Strikethrough className="h-3.5 w-3.5" />
       </AdaptiveGlassButtonGroupItem>
@@ -266,7 +266,7 @@ export function SelectionBubbleMenu({ editor }: SelectionBubbleMenuProps) {
         title="行内代码"
         aria-label="行内代码"
         onClick={() => editor.chain().focus().toggleCode().run()}
-        className="px-0"
+        className="aspect-square !w-7 !px-0"
       >
         <Code className="h-3.5 w-3.5" />
       </AdaptiveGlassButtonGroupItem>
@@ -286,7 +286,7 @@ export function SelectionBubbleMenu({ editor }: SelectionBubbleMenuProps) {
         title="插入 / 编辑链接"
         aria-label="链接"
         onClick={openLinkInput}
-        className="px-0"
+        className="aspect-square !w-7 !px-0"
       >
         <Link2 className="h-3.5 w-3.5" />
       </AdaptiveGlassButtonGroupItem>
@@ -296,7 +296,7 @@ export function SelectionBubbleMenu({ editor }: SelectionBubbleMenuProps) {
         title="文字颜色与背景高亮"
         aria-label="颜色与高亮"
         onClick={() => setSubPanel((p) => (p === 'color' ? 'none' : 'color'))}
-        className="px-0"
+        className="aspect-square !w-7 !px-0"
       >
         <Palette className="h-3.5 w-3.5" />
       </AdaptiveGlassButtonGroupItem>
@@ -393,7 +393,7 @@ export function SelectionBubbleMenu({ editor }: SelectionBubbleMenuProps) {
               size="sm"
               title="应用链接"
               onClick={applyLink}
-              className="h-8 bg-blue-600 px-3 text-white"
+              className="aspect-square !h-8 !w-8 !min-w-8 shrink-0 !px-0 bg-blue-600 text-white"
             >
               <Check className="h-3.5 w-3.5" />
             </AdaptiveGlassButton>
@@ -406,7 +406,7 @@ export function SelectionBubbleMenu({ editor }: SelectionBubbleMenuProps) {
                   editor.chain().focus().unsetLink().run()
                   setSubPanel('none')
                 }}
-                className="h-8 px-2.5 text-red-600 dark:text-red-400"
+                className="aspect-square !h-8 !w-8 !min-w-8 shrink-0 !px-0 text-red-600 dark:text-red-400"
               >
                 <Unlink className="h-3.5 w-3.5" />
               </AdaptiveGlassButton>

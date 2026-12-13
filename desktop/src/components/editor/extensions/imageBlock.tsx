@@ -147,7 +147,7 @@ function ImageBlockNodeView({ node, updateAttributes, editor, selected, deleteNo
                     title="替换图片"
                     aria-label="替换图片"
                     onClick={() => fileInputRef.current?.click()}
-                    className="px-0"
+                    className="aspect-square !w-7 !px-0"
                   >
                     <Upload className="h-3.5 w-3.5" />
                   </AdaptiveGlassButtonGroupItem>
@@ -155,7 +155,7 @@ function ImageBlockNodeView({ node, updateAttributes, editor, selected, deleteNo
                     title="删除图片"
                     aria-label="删除图片"
                     onClick={() => deleteNode()}
-                    className="px-0 text-red-600 dark:text-red-400"
+                    className="aspect-square !w-7 !px-0 text-red-600 dark:text-red-400"
                   >
                     <Trash2 className="h-3.5 w-3.5" />
                   </AdaptiveGlassButtonGroupItem>

@@ -161,7 +161,7 @@ export function TrashDialog({
                       title="永久删除"
                       aria-label={`永久删除 ${item.name}`}
                       onClick={() => void handlePurge(item)}
-                      className="h-8! w-8! px-0! bg-red-50 text-red-600 dark:bg-red-950 dark:text-red-300"
+                      className="aspect-square! h-8! w-8! min-w-8! shrink-0! p-0! bg-red-50 text-red-600 dark:bg-red-950 dark:text-red-300"
                     >
                       <Trash2 className="size-3.5" />
                     </AdaptiveGlassButton>

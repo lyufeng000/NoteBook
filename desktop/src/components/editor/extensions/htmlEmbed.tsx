@@ -741,7 +741,7 @@ function HtmlEmbedNodeView({ node, updateAttributes, editor, selected, deleteNod
                 title="复制 HTML 源码"
                 aria-label="复制源码"
                 onClick={handleCopyHtml}
-                className="px-0"
+                className="aspect-square !w-7 !px-0"
               >
                 {copied ? (
                   <Check key="ok" className="h-3.5 w-3.5 text-emerald-500" />
@@ -763,7 +763,7 @@ function HtmlEmbedNodeView({ node, updateAttributes, editor, selected, deleteNod
                     title="删除 HTML 挂载块"
                     aria-label="删除"
                     onClick={() => deleteNode()}
-                    className="px-0 text-red-600 dark:text-red-400"
+                    className="aspect-square !w-7 !px-0 text-red-600 dark:text-red-400"
                   >
                     <Trash2 className="h-3.5 w-3.5" />
                   </AdaptiveGlassButtonGroupItem>

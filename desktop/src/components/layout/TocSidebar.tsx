@@ -94,7 +94,7 @@ export function TocSidebar({
               aria-label="收起目录大纲"
               aria-expanded={true}
               data-toc-toggle="true"
-              className="h-8! w-8! px-0! [&_svg]:size-3.5!"
+              className="aspect-square! h-8! w-8! min-w-8! shrink-0! p-0! [&_svg]:size-3.5!"
             >
               <PanelRightClose className="size-3.5" />
             </AdaptiveGlassButton>

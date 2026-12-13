@@ -11,13 +11,10 @@ import {
   PanelLeftOpen,
   PanelRightOpen,
   Search,
+  X,
 } from 'lucide-react'
-import { useEffect, useRef, useState } from 'react'
-import {
-  GlassPopover,
-  GlassPopoverContent,
-  GlassPopoverTrigger,
-} from '@/components/liquid-glass/glass-popover'
+import { memo, useCallback, useEffect, useRef, useState } from 'react'
+import { createPortal } from 'react-dom'
 import type { Group, Page, PageBreadcrumb } from '@/lib/types'
 import { cn } from '@/lib/utils'
 import {
@@ -25,7 +22,7 @@ import {
   AdaptiveGlassButtonGroup,
   AdaptiveGlassButtonGroupItem,
   AdaptiveGlassButtonGroupSeparator,
-  AdaptiveGlassInput,
+  FloatingGlassPanel,
 } from './GlassSurface'
 import { PageIcon, validatePageIconInput } from './PageIcon'
 
@@ -90,7 +87,7 @@ export function PageHeader({
             title="展开左侧栏"
             aria-label="展开左侧栏"
             aria-expanded={false}
-            className="h-8! w-8! px-0! [&_svg]:size-3.5!"
+            className="aspect-square! h-8! w-8! min-w-8! shrink-0! p-0! [&_svg]:size-3.5!"
           >
             <PanelLeftOpen className="size-3.5" />
           </AdaptiveGlassButton>
@@ -108,7 +105,7 @@ export function PageHeader({
             disabled={!canGoBack}
             aria-label="后退"
             title="后退 (Alt+← 或鼠标后退键)"
-            className="px-2!"
+            className="aspect-square! h-7! w-7! min-w-7! p-0!"
           >
             <ArrowLeft className="size-3.5" />
           </AdaptiveGlassButtonGroupItem>
@@ -118,7 +115,7 @@ export function PageHeader({
             disabled={!canGoForward}
             aria-label="前进"
             title="前进 (Alt+→ 或鼠标前进键)"
-            className="px-2!"
+            className="aspect-square! h-7! w-7! min-w-7! p-0!"
           >
             <ArrowRight className="size-3.5" />
           </AdaptiveGlassButtonGroupItem>
@@ -164,18 +161,12 @@ export function PageHeader({
 
       {/* Right: page action GlassButtonGroups + single merged TOC expand button ONLY when collapsed */}
       <div className="flex shrink-0 items-center gap-2">
-        {page && savingState !== 'idle' && (
+        {page && savingState === 'error' && (
           <span
-            className={cn(
-              'nb-glass-chip rounded-full px-2.5 py-0.5 text-[11.5px]',
-              savingState === 'error' ? 'text-[var(--nb-danger)]' : 'text-[var(--nb-text-secondary)]'
-            )}
+            role="alert"
+            className="nb-glass-chip rounded-full px-2.5 py-0.5 text-[11.5px] font-medium text-[var(--nb-danger)]"
           >
-            {savingState === 'saving'
-              ? '保存中…'
-              : savingState === 'saved'
-                ? '已本地保存'
-                : '保存失败'}
+            保存失败
           </span>
         )}
 
@@ -296,6 +287,45 @@ const ICON_CATEGORIES: { label: string; icons: string[] }[] = [
   },
 ]
 
+const IconPresetGrid = memo(function IconPresetGrid({
+  currentIcon,
+  onPick,
+}: {
+  currentIcon?: string | null
+  onPick: (ic: string) => void
+}) {
+  return (
+    <div className="nb-scroll max-h-60 space-y-2.5 overflow-y-auto pr-1">
+      {ICON_CATEGORIES.map((cat) => (
+        <div key={cat.label}>
+          <div className="mb-1 text-[11px] font-medium text-[var(--nb-muted)]">{cat.label}</div>
+          <div className="grid grid-cols-7 gap-1">
+            {cat.icons.map((ic) => {
+              const selected = currentIcon === ic
+              return (
+                <button
+                  key={ic}
+                  type="button"
+                  onClick={() => onPick(ic)}
+                  className={cn(
+                    'inline-flex aspect-square h-8 w-8 cursor-pointer items-center justify-center rounded-xl transition-colors',
+                    selected
+                      ? 'bg-[var(--nb-accent-soft)] ring-1 ring-[var(--nb-accent)]/50'
+                      : 'hover:bg-black/8 dark:hover:bg-white/12'
+                  )}
+                  title={`选择图标 ${ic}`}
+                >
+                  <PageIcon icon={ic} size={18} />
+                </button>
+              )
+            })}
+          </div>
+        </div>
+      ))}
+    </div>
+  )
+})
+
 export function PageTitleBanner({
   page,
   glassEnabled = true,
@@ -315,16 +345,47 @@ export function PageTitleBanner({
   const [pickerOpen, setPickerOpen] = useState(false)
   const [customIconDraft, setCustomIconDraft] = useState(page.icon ?? '')
   const [iconError, setIconError] = useState<string | null>(null)
+  const [pickerPos, setPickerPos] = useState<{ top: number; left: number } | null>(null)
   const titleInputRef = useRef<HTMLInputElement>(null)
+  const triggerRef = useRef<HTMLDivElement>(null)
+  const popoverRef = useRef<HTMLDivElement>(null)
 
   useEffect(() => {
     setTitleDraft(page.name)
   }, [page.id, page.name])
 
   useEffect(() => {
-    if (pickerOpen) {
-      setCustomIconDraft(page.icon ?? '')
-      setIconError(null)
+    if (!pickerOpen) return
+    setCustomIconDraft(page.icon ?? '')
+    setIconError(null)
+    const updatePos = () => {
+      const rect = triggerRef.current?.getBoundingClientRect()
+      if (!rect) return
+      const width = 356
+      const left = Math.max(12, Math.min(rect.left, window.innerWidth - width - 12))
+      const top = Math.min(rect.bottom + 8, window.innerHeight - 380)
+      setPickerPos({ top: Math.max(12, top), left })
+    }
+    updatePos()
+    const onPointerDown = (e: MouseEvent) => {
+      const target = e.target as Node | null
+      if (!target) return
+      if (triggerRef.current?.contains(target) || popoverRef.current?.contains(target)) return
+      setPickerOpen(false)
+    }
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault()
+        setPickerOpen(false)
+      }
+    }
+    window.addEventListener('mousedown', onPointerDown, true)
+    window.addEventListener('keydown', onKeyDown)
+    window.addEventListener('resize', updatePos)
+    return () => {
+      window.removeEventListener('mousedown', onPointerDown, true)
+      window.removeEventListener('keydown', onKeyDown)
+      window.removeEventListener('resize', updatePos)
     }
   }, [pickerOpen, page.icon])
 
@@ -359,12 +420,20 @@ export function PageTitleBanner({
     void onChangeIcon(check.value)
   }
 
+  const handlePickPreset = useCallback(
+    (ic: string) => {
+      setPickerOpen(false)
+      void onChangeIcon(ic)
+    },
+    [onChangeIcon]
+  )
+
   const previewValidation = validatePageIconInput(customIconDraft)
   const previewIconValue = previewValidation.ok ? previewValidation.value : page.icon
 
   const pickerBody = (
     <div className="flex flex-col gap-3 text-[var(--nb-text)]">
-      {/* Custom Emoji / Unicode / https:// URL input + live 1:1 preview */}
+      {/* Custom Emoji / Unicode / https:// URL input + live 1:1 preview (native controls inside outer GlassPopover to avoid nested WebGL2 storm) */}
       <div className="space-y-1.5">
         <div className="flex items-center gap-2">
           <div
@@ -373,41 +442,48 @@ export function PageTitleBanner({
           >
             <PageIcon icon={previewIconValue} size={22} />
           </div>
-          <AdaptiveGlassInput
-            glassEnabled={glassEnabled}
-            material="tinted"
-            size="sm"
-            clearable
-            clearLabel="清空图标输入"
-            aria-label="自定义页面图标或链接"
-            value={customIconDraft}
-            onValueChange={(val) => {
-              setCustomIconDraft(val)
-              if (iconError) setIconError(null)
-            }}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter') {
-                e.preventDefault()
-                applyCustomIcon()
-              } else if (e.key === 'Escape') {
-                e.preventDefault()
-                setPickerOpen(false)
-              }
-            }}
-            placeholder="Emoji (Win+.) 或 https:// 链接"
-            inputClassName="text-xs! placeholder:text-neutral-400 dark:placeholder:text-neutral-500"
-            className="min-w-0 flex-1 bg-white text-neutral-900 dark:bg-neutral-800 dark:text-neutral-100"
-          />
-          <AdaptiveGlassButton
-            glassEnabled={glassEnabled}
-            material="tinted"
-            size="sm"
-            pull={true}
+          <div className="flex h-9 min-w-0 flex-1 items-center gap-1.5 rounded-full border border-black/10 bg-white/95 px-3 shadow-2xs focus-within:border-[var(--nb-accent)] focus-within:ring-2 focus-within:ring-[var(--nb-accent)]/20 dark:border-white/14 dark:bg-neutral-800/95">
+            <input
+              type="text"
+              aria-label="自定义页面图标或链接"
+              value={customIconDraft}
+              onChange={(e) => {
+                setCustomIconDraft(e.target.value)
+                if (iconError) setIconError(null)
+              }}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  e.preventDefault()
+                  applyCustomIcon()
+                } else if (e.key === 'Escape') {
+                  e.preventDefault()
+                  setPickerOpen(false)
+                }
+              }}
+              placeholder="Emoji (Win+.) 或 https:// 链接"
+              className="min-w-0 flex-1 bg-transparent text-xs text-neutral-900 outline-none placeholder:text-neutral-400 dark:text-neutral-100 dark:placeholder:text-neutral-500"
+            />
+            {customIconDraft.length > 0 && (
+              <button
+                type="button"
+                aria-label="清空图标输入"
+                onClick={() => {
+                  setCustomIconDraft('')
+                  setIconError(null)
+                }}
+                className="flex aspect-square h-5 w-5 shrink-0 cursor-pointer items-center justify-center rounded-full text-neutral-400 transition-colors hover:bg-black/8 hover:text-neutral-700 dark:hover:bg-white/12 dark:hover:text-neutral-200"
+              >
+                <X className="size-3" />
+              </button>
+            )}
+          </div>
+          <button
+            type="button"
             onClick={applyCustomIcon}
-            className="h-8! shrink-0 bg-blue-600 px-3! text-xs! text-white hover:brightness-105"
+            className="inline-flex h-9 shrink-0 cursor-pointer items-center justify-center rounded-full bg-[#0088ff] px-3.5 text-xs font-semibold text-white shadow-xs transition-[filter,transform] duration-150 hover:brightness-105 active:scale-[0.97]"
           >
             应用
-          </AdaptiveGlassButton>
+          </button>
         </div>
         {iconError ? (
           <p className="text-[11px] font-medium text-[var(--nb-danger)]">{iconError}</p>
@@ -418,38 +494,8 @@ export function PageTitleBanner({
         )}
       </div>
 
-      {/* Categorized 56 curated square icons */}
-      <div className="nb-scroll max-h-60 space-y-2.5 overflow-y-auto pr-1">
-        {ICON_CATEGORIES.map((cat) => (
-          <div key={cat.label}>
-            <div className="mb-1 text-[11px] font-medium text-[var(--nb-muted)]">{cat.label}</div>
-            <div className="grid grid-cols-7 gap-1">
-              {cat.icons.map((ic) => {
-                const selected = page.icon === ic
-                return (
-                  <button
-                    key={ic}
-                    type="button"
-                    onClick={() => {
-                      setPickerOpen(false)
-                      void onChangeIcon(ic)
-                    }}
-                    className={cn(
-                      'inline-flex aspect-square h-8 w-8 cursor-pointer items-center justify-center rounded-xl transition-colors',
-                      selected
-                        ? 'bg-[var(--nb-accent-soft)] ring-1 ring-[var(--nb-accent)]/50'
-                        : 'hover:bg-black/8 dark:hover:bg-white/12'
-                    )}
-                    title={`选择图标 ${ic}`}
-                  >
-                    <PageIcon icon={ic} size={18} />
-                  </button>
-                )
-              })}
-            </div>
-          </div>
-        ))}
-      </div>
+      {/* Memoized 56 curated square icons (zero re-render while typing) */}
+      <IconPresetGrid currentIcon={page.icon} onPick={handlePickPreset} />
 
       <div className="flex items-center justify-between border-t border-black/8 pt-2 dark:border-white/10">
         <span className="text-[11px] text-[var(--nb-muted)]">点击图标即刻生效</span>
@@ -470,44 +516,44 @@ export function PageTitleBanner({
   return (
     <div className="mb-5 pt-7">
       <div className="relative flex items-center gap-3">
-        {glassEnabled ? (
-          <GlassPopover open={pickerOpen} onOpenChange={setPickerOpen} tempo="quick">
-            <GlassPopoverTrigger
-              aria-label="点击更换页面图标"
-              title="点击更换页面图标"
-              data-page-icon-trigger="true"
-              className="aspect-square! h-11! w-11! min-w-11! shrink-0! rounded-2xl! p-0!"
+        <div ref={triggerRef} className="shrink-0">
+          <AdaptiveGlassButton
+            glassEnabled={glassEnabled}
+            material="clear"
+            size="sm"
+            pull={true}
+            onClick={() => setPickerOpen((v) => !v)}
+            aria-label="点击更换页面图标"
+            aria-expanded={pickerOpen}
+            title="点击更换页面图标"
+            data-page-icon-trigger="true"
+            className="aspect-square! h-11! w-11! min-w-11! shrink-0! rounded-2xl! p-0!"
+          >
+            <PageIcon icon={page.icon} size={24} />
+          </AdaptiveGlassButton>
+        </div>
+
+        {pickerOpen &&
+          pickerPos &&
+          typeof document !== 'undefined' &&
+          createPortal(
+            <div
+              ref={popoverRef}
+              data-icon-picker-popover="true"
+              style={{ top: `${pickerPos.top}px`, left: `${pickerPos.left}px` }}
+              className="fixed z-50 w-[356px] max-w-[calc(100vw-1.5rem)]"
             >
-              <PageIcon icon={page.icon} size={24} />
-            </GlassPopoverTrigger>
-            <GlassPopoverContent
-              over="edge"
-              side="bottom"
-              align="start"
-              className="w-[356px] max-w-[calc(100vw-2rem)] p-3.5"
-            >
-              {pickerBody}
-            </GlassPopoverContent>
-          </GlassPopover>
-        ) : (
-          <>
-            <button
-              type="button"
-              onClick={() => setPickerOpen((v) => !v)}
-              aria-label="点击更换页面图标"
-              title="点击更换页面图标"
-              data-page-icon-trigger="true"
-              className="nb-glass-micro inline-flex aspect-square h-11 w-11 min-w-11 shrink-0 cursor-pointer items-center justify-center rounded-2xl border border-[var(--nb-border)] p-0"
-            >
-              <PageIcon icon={page.icon} size={24} />
-            </button>
-            {pickerOpen && (
-              <div className="absolute top-13 left-0 z-30 w-[356px] max-w-[calc(100vw-2rem)] rounded-2xl border border-[var(--nb-border)] bg-[var(--nb-bg)] p-3.5 shadow-xl">
+              <FloatingGlassPanel
+                glassEnabled={glassEnabled}
+                tint={0.88}
+                blur={16}
+                className="rounded-3xl border border-black/10 p-3.5 shadow-[0_20px_54px_rgba(0,0,0,0.16)] dark:border-white/14 dark:shadow-[0_24px_60px_rgba(0,0,0,0.48)]"
+              >
                 {pickerBody}
-              </div>
-            )}
-          </>
-        )}
+              </FloatingGlassPanel>
+            </div>,
+            document.body
+          )}
 
         <input
           ref={titleInputRef}

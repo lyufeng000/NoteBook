@@ -25,6 +25,7 @@ import {
   type PageFindMatch,
   type PageSnapshot,
   type SaveBlocksResult,
+  type ThemeMode,
   type TransferResult,
   type TrashItem,
   type UpdateCheckResult,
@@ -858,7 +859,7 @@ export const notebookApi = {
 
   async getAppInfo(): Promise<AppInfo> {
     const fallbackInfo: AppInfo = {
-      version: '0.1.2',
+      version: '0.1.3',
       update_endpoint:
         'https://github.com/lyufeng000/NoteBook/releases/latest/download/latest.json',
       repo_url: 'https://github.com/lyufeng000/NoteBook',
@@ -877,8 +878,8 @@ export const notebookApi = {
     if (!isTauriEnv()) {
       return {
         available: false,
-        current_version: '0.1.2',
-        latest_version: '0.1.2',
+        current_version: '0.1.3',
+        latest_version: '0.1.3',
         body: null,
         date: null,
       }
@@ -888,7 +889,7 @@ export const notebookApi = {
     } catch (err) {
       return {
         available: false,
-        current_version: '0.1.2',
+        current_version: '0.1.3',
         latest_version: null,
         body: null,
         date: null,
@@ -902,6 +903,17 @@ export const notebookApi = {
       return
     }
     await invoke<void>('install_update')
+  },
+
+  async setWindowTheme(theme: ThemeMode): Promise<void> {
+    if (!isTauriEnv()) {
+      return
+    }
+    try {
+      await invoke<void>('set_window_theme', { theme })
+    } catch {
+      // ignore on older hosts or headless preview
+    }
   },
 
   async subscribeUpdateProgress(

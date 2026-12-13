@@ -998,21 +998,34 @@ pub fn get_config(state: State<'_, AppState>) -> Result<AppConfig, String> {
 }
 
 #[tauri::command(rename_all = "snake_case")]
-pub fn update_config(state: State<'_, AppState>, config: AppConfig) -> Result<AppConfig, String> {
-    with_store(&state, |store| {
+pub fn update_config(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    config: AppConfig,
+) -> Result<AppConfig, String> {
+    let saved = with_store(&state, |store| {
         let saved = store.save_config(config).map_err(map_err)?;
         state.set_hot_reload_enabled(saved.advanced.hot_reload_enabled);
         Ok(saved)
-    })
+    })?;
+    let _ = crate::apply_window_theme(&app, saved.appearance.theme);
+    Ok(saved)
 }
 
 #[tauri::command]
-pub fn reset_config(state: State<'_, AppState>) -> Result<AppConfig, String> {
-    with_store(&state, |store| {
+pub fn reset_config(app: AppHandle, state: State<'_, AppState>) -> Result<AppConfig, String> {
+    let cfg = with_store(&state, |store| {
         let cfg = store.reset_config().map_err(map_err)?;
         state.set_hot_reload_enabled(cfg.advanced.hot_reload_enabled);
         Ok(cfg)
-    })
+    })?;
+    let _ = crate::apply_window_theme(&app, cfg.appearance.theme);
+    Ok(cfg)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn set_window_theme(app: AppHandle, theme: ThemeMode) -> Result<(), String> {
+    crate::apply_window_theme(&app, theme)
 }
 
 #[tauri::command]
