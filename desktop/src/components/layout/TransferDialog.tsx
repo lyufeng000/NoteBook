@@ -8,12 +8,18 @@ import {
   FolderOpen,
   Upload,
 } from 'lucide-react'
-import { useEffect, useState } from 'react'
-import { GlassTabs } from '@/components/liquid-glass/glass-tabs'
+import { useEffect, useMemo, useState } from 'react'
 import { isTauriEnv, notebookApi } from '@/lib/ipc'
 import type { Group, Page, TransferResult } from '@/lib/types'
 import { cn } from '@/lib/utils'
-import { AdaptiveActionButton, AdaptiveGlassDialog } from './GlassSurface'
+import {
+  AdaptiveGlassActionButton,
+  AdaptiveGlassButton,
+  AdaptiveGlassDialog,
+  AdaptiveGlassInput,
+  AdaptiveGlassSelect,
+  AdaptiveGlassTabs,
+} from './GlassSurface'
 
 export interface TransferDialogProps {
   open: boolean
@@ -46,6 +52,7 @@ export function TransferDialog({
   const [tab, setTab] = useState<'export' | 'import'>('export')
   const [busy, setBusy] = useState(false)
   const [exportScope, setExportScope] = useState<'all' | 'subtree'>('all')
+  const [exportPrefix, setExportPrefix] = useState('')
   const [targetGroupId, setTargetGroupId] = useState<string>(groups[0]?.id ?? '')
   const [importUnderActive, setImportUnderActive] = useState(false)
   const [lastResult, setLastResult] = useState<TransferResult | null>(null)
@@ -58,19 +65,27 @@ export function TransferDialog({
     }
   }, [open, groups, targetGroupId, activePage?.group_id])
 
+  const groupSelectOptions = useMemo(
+    () => groups.map((g) => ({ value: g.id, label: g.name })),
+    [groups]
+  )
+
   const runExport = async (format: 'nb_full' | 'nb_subtree' | 'markdown' | 'html') => {
     setBusy(true)
     setLastResult(null)
     try {
       const useSubtree =
-        format === 'nb_subtree' || ((format === 'markdown' || format === 'html') && exportScope === 'subtree')
+        format === 'nb_subtree' ||
+        ((format === 'markdown' || format === 'html') && exportScope === 'subtree')
       const rootPageId = useSubtree ? (activePage?.id ?? null) : null
-      const safePageName = sanitizeFilename(activePage?.name || 'notebook', 'notebook')
+      const baseName = sanitizeFilename(
+        exportPrefix.trim() || (useSubtree ? activePage?.name || 'subtree' : 'notebook'),
+        'notebook'
+      )
 
       let outputPath: string | null = null
       if (isTauriEnv()) {
         if (format === 'markdown') {
-          // Markdown export outputs a folder with .md files + relative assets/ directory
           outputPath = await notebookApi.pickDirectory(
             useSubtree ? '选择当前子树 Markdown 导出目录' : '选择整库 Markdown 导出目录'
           )
@@ -81,19 +96,19 @@ export function TransferDialog({
           > = {
             nb_full: {
               title: '保存完整单文件副本 (.nb)',
-              name: 'notebook-backup.nb',
+              name: `${baseName}-backup.nb`,
               ext: 'nb',
               filterName: 'NoteBook 单文件',
             },
             nb_subtree: {
               title: '保存子页面树单文件 (.nb)',
-              name: `${safePageName}.nb`,
+              name: `${baseName}.nb`,
               ext: 'nb',
               filterName: 'NoteBook 子树文件',
             },
             html: {
               title: '保存独立静态 HTML 网页',
-              name: `${useSubtree ? safePageName : 'notebook'}.html`,
+              name: `${baseName}.html`,
               ext: 'html',
               filterName: '静态 HTML 网页',
             },
@@ -118,10 +133,12 @@ export function TransferDialog({
       })
       setLastResult(res)
       onNotify(res.message, res.ok ? 'success' : 'error')
+      if (!res.ok) throw new Error(res.message)
     } catch (err) {
-      const msg = `导出失败：${String(err)}`
+      const msg = err instanceof Error ? err.message : String(err)
       setLastResult({ ok: false, message: msg })
       onNotify(msg, 'error')
+      throw err
     } finally {
       setBusy(false)
     }
@@ -170,10 +187,12 @@ export function TransferDialog({
       setLastResult(res)
       if (res.ok) await onImported()
       onNotify(res.message, res.ok ? 'success' : 'error')
+      if (!res.ok) throw new Error(res.message)
     } catch (err) {
-      const msg = `导入失败：${String(err)}`
+      const msg = err instanceof Error ? err.message : String(err)
       setLastResult({ ok: false, message: msg })
       onNotify(msg, 'error')
+      throw err
     } finally {
       setBusy(false)
     }
@@ -186,55 +205,39 @@ export function TransferDialog({
       glassEnabled={glassEnabled}
       title="导入与导出"
       description="支持单文件 .nb 无损备份与子树分享（VACUUM INTO）、Markdown 目录 / 独立静态 HTML 导出，以及 Notion / Obsidian 迁移。"
-      maxWidthClass="w-[min(38rem,calc(100vw-2rem))]"
+      maxWidthClass="w-[min(42rem,calc(100vw-2rem))]"
       footer={
-        <AdaptiveActionButton glassEnabled={glassEnabled} onClick={() => onOpenChange(false)}>
+        <AdaptiveGlassButton
+          glassEnabled={glassEnabled}
+          material="clear"
+          size="sm"
+          pull={true}
+          onClick={() => onOpenChange(false)}
+        >
           关闭
-        </AdaptiveActionButton>
+        </AdaptiveGlassButton>
       }
     >
       <div className="mb-4 flex justify-center">
-        {glassEnabled ? (
-          <GlassTabs
-            aria-label="导入导出切换"
-            value={tab}
-            onValueChange={(next) => {
-              setTab(next)
-              setLastResult(null)
-            }}
-            options={[
-              { value: 'export', label: '导出备份与分享', icon: <Download className="size-3.5" /> },
-              { value: 'import', label: '迁移与合并导入', icon: <Upload className="size-3.5" /> },
-            ]}
-          />
-        ) : (
-          <div className="inline-flex rounded-full bg-[var(--nb-surface)] p-1">
-            {(['export', 'import'] as const).map((k) => (
-              <button
-                key={k}
-                type="button"
-                onClick={() => {
-                  setTab(k)
-                  setLastResult(null)
-                }}
-                className={cn(
-                  'h-8 cursor-pointer rounded-full px-4 text-xs font-medium transition-colors',
-                  tab === k
-                    ? 'bg-[var(--nb-bg)] text-[var(--nb-text)] shadow-sm'
-                    : 'text-[var(--nb-muted)] hover:text-[var(--nb-text)]'
-                )}
-              >
-                {k === 'export' ? '导出备份与分享' : '迁移与合并导入'}
-              </button>
-            ))}
-          </div>
-        )}
+        <AdaptiveGlassTabs
+          glassEnabled={glassEnabled}
+          aria-label="导入导出切换"
+          value={tab}
+          onValueChange={(next) => {
+            setTab(next)
+            setLastResult(null)
+          }}
+          options={[
+            { value: 'export', label: '导出备份与分享', icon: <Download className="size-3.5" /> },
+            { value: 'import', label: '迁移与合并导入', icon: <Upload className="size-3.5" /> },
+          ]}
+        />
       </div>
 
       {lastResult && (
         <div
           className={cn(
-            'mb-3.5 flex items-start gap-2 rounded-xl border px-3.5 py-2.5 text-xs',
+            'mb-3.5 flex items-start gap-2 rounded-2xl border px-3.5 py-2.5 text-xs',
             lastResult.ok
               ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
               : 'border-red-500/30 bg-red-500/10 text-[var(--nb-danger)]'
@@ -252,99 +255,98 @@ export function TransferDialog({
 
       {tab === 'export' ? (
         <div className="space-y-3">
+          {/* Official Liquid GlassInput for optional export file prefix */}
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-black/8 bg-[#f4f6fa]/85 px-3.5 py-2.5 dark:border-white/10 dark:bg-[#1c202a]/85">
+            <span className="text-xs font-medium text-[var(--nb-text)]">默认导出文件名</span>
+            <AdaptiveGlassInput
+              glassEnabled={glassEnabled}
+              size="sm"
+              clearable
+              clearLabel="清空文件名"
+              value={exportPrefix}
+              onValueChange={(val) => setExportPrefix(val)}
+              placeholder={activePage?.name || 'notebook'}
+              className="w-60"
+            />
+          </div>
+
           <div className="grid gap-2.5">
-            <TransferOptionCard
+            <TransferActionRow
+              glassEnabled={glassEnabled}
               icon={<FileArchive className="size-4" />}
               title="导出完整单文件副本（.nb）"
-              desc="选择保存路径，通过 SQLite VACUUM INTO 导出整理过碎片的完整单文件备份。"
-              badge="选文件"
+              desc="通过 SQLite VACUUM INTO 导出整理过碎片的完整单文件备份。"
+              actionLabel="导出 .nb"
               disabled={busy}
-              onClick={() => void runExport('nb_full')}
+              onAction={() => runExport('nb_full')}
             />
-            <TransferOptionCard
+            <TransferActionRow
+              glassEnabled={glassEnabled}
               icon={<FileArchive className="size-4" />}
               title="导出当前页及子页面树（.nb）"
               desc={
                 activePage
-                  ? `选择保存路径，仅打包「${activePage.name}」及其全部嵌套子页面与关联附件。`
+                  ? `仅打包「${activePage.name}」及其全部嵌套子页面与关联附件。`
                   : '请先选择一篇页面'
               }
-              badge="选文件"
+              actionLabel="导出子树"
               disabled={busy || !activePage}
-              onClick={() => void runExport('nb_subtree')}
+              onAction={() => runExport('nb_subtree')}
             />
           </div>
 
-          {/* Scope selector for Markdown & HTML */}
-          <div className="flex items-center justify-between rounded-xl border border-black/8 px-3.5 py-2 text-xs dark:border-white/10">
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-black/8 px-3.5 py-2 text-xs dark:border-white/10">
             <span className="font-medium text-[var(--nb-text)]">Markdown / HTML 导出范围</span>
-            <div className="inline-flex rounded-full bg-black/6 p-0.5 dark:bg-white/10">
-              <button
-                type="button"
-                onClick={() => setExportScope('all')}
-                className={cn(
-                  'h-6 cursor-pointer rounded-full px-2.5 text-[11.5px] font-medium transition-colors',
-                  exportScope === 'all'
-                    ? 'bg-[var(--nb-bg)] text-[var(--nb-text)] shadow-xs'
-                    : 'text-[var(--nb-muted)] hover:text-[var(--nb-text)]'
-                )}
-              >
-                整个笔记本
-              </button>
-              <button
-                type="button"
-                disabled={!activePage}
-                onClick={() => setExportScope('subtree')}
-                className={cn(
-                  'h-6 cursor-pointer rounded-full px-2.5 text-[11.5px] font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-40',
-                  exportScope === 'subtree'
-                    ? 'bg-[var(--nb-bg)] text-[var(--nb-text)] shadow-xs'
-                    : 'text-[var(--nb-muted)] hover:text-[var(--nb-text)]'
-                )}
-              >
-                仅当前页及子树
-              </button>
-            </div>
+            <AdaptiveGlassTabs<'all' | 'subtree'>
+              glassEnabled={glassEnabled}
+              aria-label="导出范围"
+              size="sm"
+              value={exportScope}
+              onValueChange={(v) => {
+                if (v === 'subtree' && !activePage) return
+                setExportScope(v)
+              }}
+              options={[
+                { value: 'all', label: '整个笔记本' },
+                { value: 'subtree', label: '仅当前页及子树' },
+              ]}
+            />
           </div>
 
           <div className="grid gap-2.5">
-            <TransferOptionCard
+            <TransferActionRow
+              glassEnabled={glassEnabled}
               icon={<FileText className="size-4" />}
               title="导出标准 Markdown + 附件目录"
               desc="选择目标文件夹，输出层级 Markdown 文件及相对路径 assets/ 图片目录。"
-              badge="选目录"
+              actionLabel="选目录导出"
               disabled={busy}
-              onClick={() => void runExport('markdown')}
+              onAction={() => runExport('markdown')}
             />
-            <TransferOptionCard
+            <TransferActionRow
+              glassEnabled={glassEnabled}
               icon={<FileCode2 className="size-4" />}
               title="导出独立静态 HTML 网页"
-              desc="选择保存路径，输出浏览器离线直开的单文件 HTML（含折叠交互、KaTeX 公式与 HTML 挂载块）。"
-              badge="选文件"
+              desc="输出浏览器离线直开的单文件 HTML（含折叠交互、KaTeX 公式与 HTML 挂载块）。"
+              actionLabel="导出 HTML"
               disabled={busy}
-              onClick={() => void runExport('html')}
+              onAction={() => runExport('html')}
             />
           </div>
         </div>
       ) : (
         <div className="space-y-3">
           {groups.length > 0 && (
-            <div className="space-y-2 rounded-xl border border-black/8 px-3.5 py-2.5 text-xs dark:border-white/10">
-              <label className="flex items-center justify-between gap-3">
-                <span className="font-medium text-[var(--nb-text)]">导入目标分组</span>
-                <select
-                  value={targetGroupId || groups[0]?.id}
-                  disabled={importUnderActive && Boolean(activePage)}
-                  onChange={(e) => setTargetGroupId(e.target.value)}
-                  className="rounded-lg border border-[var(--nb-border)] bg-[var(--nb-bg)] px-2.5 py-1 text-xs text-[var(--nb-text)] outline-none disabled:opacity-50"
-                >
-                  {groups.map((g) => (
-                    <option key={g.id} value={g.id}>
-                      {g.name}
-                    </option>
-                  ))}
-                </select>
-              </label>
+            <div className="space-y-2.5 rounded-2xl border border-black/8 bg-[#f4f6fa]/85 p-3.5 text-xs dark:border-white/10 dark:bg-[#1c202a]/85">
+              <AdaptiveGlassSelect
+                glassEnabled={glassEnabled}
+                label="导入目标分组"
+                value={targetGroupId || groups[0]?.id}
+                disabled={importUnderActive && Boolean(activePage)}
+                onValueChange={(v) => v && setTargetGroupId(v)}
+                options={groupSelectOptions}
+                className="w-full"
+              />
 
               {activePage && (
                 <label className="flex cursor-pointer items-center justify-between gap-2 pt-1 text-[11.5px] text-[var(--nb-muted)]">
@@ -361,10 +363,9 @@ export function TransferDialog({
           )}
 
           <div className="grid gap-2.5">
-            {/* Notion: supports both ZIP file and unzipped folder */}
-            <div className="flex flex-col gap-2.5 rounded-xl border border-black/8 bg-black/[0.02] p-3.5 dark:border-white/10 dark:bg-white/[0.03]">
+            <div className="flex flex-col gap-3 rounded-2xl border border-black/8 bg-[#f4f6fa]/85 p-3.5 dark:border-white/10 dark:bg-[#1c202a]/85">
               <div className="flex items-start gap-3">
-                <span className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-[var(--nb-accent-soft)] text-[var(--nb-accent)]">
+                <span className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-[var(--nb-accent-soft)] text-[var(--nb-accent)]">
                   <FolderInput className="size-4" />
                 </span>
                 <div className="min-w-0 flex-1">
@@ -376,43 +377,53 @@ export function TransferDialog({
                   </div>
                 </div>
               </div>
-              <div className="flex flex-wrap items-center gap-2 pl-11">
-                <button
-                  type="button"
+              <div className="flex flex-wrap items-center gap-2.5 pl-11">
+                <AdaptiveGlassActionButton
+                  glassEnabled={glassEnabled}
+                  material="clear"
+                  size="sm"
+                  icon={<FileArchive className="size-3.5" />}
+                  pendingLabel="导入中…"
+                  successLabel="已导入"
+                  resetAfter={2200}
                   disabled={busy}
-                  onClick={() => void runImport('notion', 'file')}
-                  className="inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-full border border-black/12 bg-[var(--nb-bg)] px-3 text-xs font-medium text-[var(--nb-text)] transition-colors hover:bg-black/6 disabled:opacity-45 dark:border-white/15 dark:hover:bg-white/10"
+                  onAction={() => runImport('notion', 'file')}
                 >
-                  <FileArchive className="size-3.5 text-[var(--nb-accent)]" />
-                  <span>选择 Notion ZIP 包</span>
-                </button>
-                <button
-                  type="button"
+                  选择 ZIP 包
+                </AdaptiveGlassActionButton>
+                <AdaptiveGlassActionButton
+                  glassEnabled={glassEnabled}
+                  material="clear"
+                  size="sm"
+                  icon={<FolderOpen className="size-3.5" />}
+                  pendingLabel="导入中…"
+                  successLabel="已导入"
+                  resetAfter={2200}
                   disabled={busy}
-                  onClick={() => void runImport('notion', 'directory')}
-                  className="inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-full border border-black/12 bg-[var(--nb-bg)] px-3 text-xs font-medium text-[var(--nb-text)] transition-colors hover:bg-black/6 disabled:opacity-45 dark:border-white/15 dark:hover:bg-white/10"
+                  onAction={() => runImport('notion', 'directory')}
                 >
-                  <FolderOpen className="size-3.5 text-[var(--nb-accent)]" />
-                  <span>选择已解压目录</span>
-                </button>
+                  选择已解压目录
+                </AdaptiveGlassActionButton>
               </div>
             </div>
 
-            <TransferOptionCard
+            <TransferActionRow
+              glassEnabled={glassEnabled}
               icon={<FolderOpen className="size-4" />}
               title="导入 Obsidian Vault 目录"
-              desc="选择本地 Vault 文件夹，目录映射为层级页面树，转换 [[双链]] 与 > [!callout] 并内嵌图片。"
-              badge="选目录"
+              desc="目录映射为层级页面树，转换 [[双链]] 与 > [!callout] 并内嵌图片。"
+              actionLabel="选择 Vault"
               disabled={busy}
-              onClick={() => void runImport('obsidian', 'directory')}
+              onAction={() => runImport('obsidian', 'directory')}
             />
-            <TransferOptionCard
+            <TransferActionRow
+              glassEnabled={glassEnabled}
               icon={<FileArchive className="size-4" />}
               title="合并导入外部 .nb 文件"
-              desc="选择外部 .nb 笔记文件，安全重映射 ID 与内部引用并去重合并至目标位置。"
-              badge="选文件"
+              desc="安全重映射 ID 与内部引用并去重合并至目标位置。"
+              actionLabel="选择 .nb"
               disabled={busy}
-              onClick={() => void runImport('nb', 'file')}
+              onAction={() => runImport('nb', 'file')}
             />
           </div>
         </div>
@@ -421,42 +432,49 @@ export function TransferDialog({
   )
 }
 
-function TransferOptionCard({
+function TransferActionRow({
+  glassEnabled,
   icon,
   title,
   desc,
-  badge,
+  actionLabel,
   disabled,
-  onClick,
+  onAction,
 }: {
+  glassEnabled: boolean
   icon: React.ReactNode
   title: string
   desc: string
-  badge?: string
+  actionLabel: string
   disabled?: boolean
-  onClick: () => void
+  onAction: () => Promise<void>
 }) {
   return (
-    <button
-      type="button"
-      disabled={disabled}
-      onClick={onClick}
-      className="flex w-full cursor-pointer items-start gap-3 rounded-xl border border-black/8 bg-black/[0.02] p-3.5 text-left transition-colors hover:bg-black/[0.055] disabled:cursor-not-allowed disabled:opacity-45 dark:border-white/10 dark:bg-white/[0.03] dark:hover:bg-white/[0.07]"
-    >
-      <span className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-[var(--nb-accent-soft)] text-[var(--nb-accent)]">
-        {icon}
-      </span>
-      <div className="min-w-0 flex-1">
-        <div className="flex items-center justify-between gap-2">
-          <span className="text-[13.5px] font-medium text-[var(--nb-text)]">{title}</span>
-          {badge && (
-            <span className="shrink-0 rounded-full bg-black/6 px-2 py-0.5 text-[10.5px] text-[var(--nb-muted)] dark:bg-white/10">
-              {badge}
-            </span>
-          )}
+    <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-black/8 bg-[#f4f6fa]/85 p-3.5 dark:border-white/10 dark:bg-[#1c202a]/85">
+      <div className="flex min-w-0 flex-1 items-start gap-3">
+        <span className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-[var(--nb-accent-soft)] text-[var(--nb-accent)]">
+          {icon}
+        </span>
+        <div className="min-w-0 flex-1">
+          <div className="text-[13.5px] font-medium text-[var(--nb-text)]">{title}</div>
+          <div className="mt-0.5 text-xs leading-relaxed text-[var(--nb-muted)]">{desc}</div>
         </div>
-        <div className="mt-0.5 text-xs leading-relaxed text-[var(--nb-muted)]">{desc}</div>
       </div>
-    </button>
+      <div className="shrink-0">
+        <AdaptiveGlassActionButton
+          glassEnabled={glassEnabled}
+          material="clear"
+          size="sm"
+          pendingLabel="执行中…"
+          successLabel="已完成"
+          errorLabel="重试"
+          resetAfter={2200}
+          disabled={disabled}
+          onAction={onAction}
+        >
+          {actionLabel}
+        </AdaptiveGlassActionButton>
+      </div>
+    </div>
   )
 }

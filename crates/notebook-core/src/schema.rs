@@ -27,6 +27,7 @@ CREATE TABLE IF NOT EXISTS pages (
     parent_id   TEXT REFERENCES pages(id) ON DELETE CASCADE,
     sort_order  REAL NOT NULL DEFAULT 0.0,
     icon        TEXT,
+    -- Retained solely for v0.1.0 .nb schema backward compatibility; unused by application logic.
     pinned      INTEGER NOT NULL DEFAULT 0 CHECK (pinned IN (0, 1)),
     full_width  INTEGER NOT NULL DEFAULT 0 CHECK (full_width IN (0, 1)),
     version     INTEGER NOT NULL DEFAULT 1,

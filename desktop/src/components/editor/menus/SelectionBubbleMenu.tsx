@@ -16,7 +16,19 @@ import {
   Unlink,
 } from 'lucide-react'
 import { useEditorContext } from '../EditorContext'
-import { FloatingGlassSurface } from '../FloatingGlassSurface'
+import {
+  AdaptiveGlassButton,
+  AdaptiveGlassButtonGroup,
+  AdaptiveGlassButtonGroupItem,
+  AdaptiveGlassButtonGroupSeparator,
+  AdaptiveGlassInput,
+  FloatingGlassSurface,
+  GlassButtonGroupItem,
+  GlassDropdownMenu,
+  GlassDropdownMenuContent,
+  GlassDropdownMenuItem,
+  GlassDropdownMenuTrigger,
+} from '../FloatingGlassSurface'
 import {
   convertBlockAtPos,
   getActiveBlockPosition,
@@ -69,12 +81,14 @@ export interface SelectionBubbleMenuProps {
 
 export function SelectionBubbleMenu({ editor }: SelectionBubbleMenuProps) {
   const ctx = useEditorContext()
+  const glassEnabled = ctx.config.appearance.liquid_glass_enabled
   const [pos, setPos] = useState<{ x: number; y: number; visible: boolean }>({
     x: 0,
     y: 0,
     visible: false,
   })
   const [subPanel, setSubPanel] = useState<'none' | 'turnInto' | 'color' | 'link'>('none')
+  const [turnMenuOpen, setTurnMenuOpen] = useState(false)
   const [linkDraft, setLinkDraft] = useState('')
   const barRef = useRef<HTMLDivElement>(null)
 
@@ -91,6 +105,7 @@ export function SelectionBubbleMenu({ editor }: SelectionBubbleMenuProps) {
     ) {
       setPos((p) => (p.visible ? { ...p, visible: false } : p))
       setSubPanel('none')
+      setTurnMenuOpen(false)
       return
     }
 
@@ -106,10 +121,10 @@ export function SelectionBubbleMenu({ editor }: SelectionBubbleMenuProps) {
       return
     }
 
-    const barWidth = 380
+    const barWidth = 420
     const centerX = rect.left + rect.width / 2
     const x = Math.max(barWidth / 2 + 12, Math.min(window.innerWidth - barWidth / 2 - 12, centerX))
-    const y = rect.top > 72 ? rect.top - 10 : rect.bottom + 46
+    const y = rect.top > 76 ? rect.top - 10 : rect.bottom + 48
     setPos({ x, y, visible: true })
   }, [editor])
 
@@ -170,12 +185,123 @@ export function SelectionBubbleMenu({ editor }: SelectionBubbleMenuProps) {
     setSubPanel('none')
   }
 
-  const btnCls = (active: boolean) =>
-    `inline-flex h-7 w-7 items-center justify-center rounded-lg text-xs transition-colors ${
-      active
-        ? 'bg-blue-500/18 text-blue-600 dark:bg-blue-400/22 dark:text-blue-300'
-        : 'text-neutral-700 hover:bg-black/6 dark:text-neutral-200 dark:hover:bg-white/10'
-    }`
+  const handleTurnInto = (target: ConvertibleTarget) => {
+    const active = getActiveBlockPosition(editor)
+    if (active) {
+      convertBlockAtPos(editor, active.pos, target)
+    }
+    setSubPanel('none')
+    setTurnMenuOpen(false)
+  }
+
+  const toolbarContent = (
+    <AdaptiveGlassButtonGroup
+      glassEnabled={glassEnabled}
+      material="clear"
+      size="sm"
+      aria-label="文本格式工具栏"
+    >
+      {glassEnabled ? (
+        <GlassDropdownMenuTrigger asChild>
+          <GlassButtonGroupItem
+            title="转换当前块类型"
+            className={`px-2.5 ${turnMenuOpen ? 'bg-blue-500/15 text-blue-600 dark:bg-blue-400/20 dark:text-blue-300' : ''}`}
+          >
+            <span>转换</span>
+            <ChevronDown className="h-3 w-3 opacity-75" />
+          </GlassButtonGroupItem>
+        </GlassDropdownMenuTrigger>
+      ) : (
+        <AdaptiveGlassButtonGroupItem
+          active={subPanel === 'turnInto'}
+          onClick={() => setSubPanel((p) => (p === 'turnInto' ? 'none' : 'turnInto'))}
+          title="转换当前块类型"
+          className="px-2.5"
+        >
+          <span>转换</span>
+          <ChevronDown className="h-3 w-3 opacity-75" />
+        </AdaptiveGlassButtonGroupItem>
+      )}
+
+      <AdaptiveGlassButtonGroupSeparator />
+
+      <AdaptiveGlassButtonGroupItem
+        active={editor.isActive('bold')}
+        title="加粗 (Ctrl+B)"
+        aria-label="加粗"
+        onClick={() => editor.chain().focus().toggleBold().run()}
+        className="px-0"
+      >
+        <Bold className="h-3.5 w-3.5" />
+      </AdaptiveGlassButtonGroupItem>
+      <AdaptiveGlassButtonGroupItem
+        active={editor.isActive('italic')}
+        title="斜体 (Ctrl+I)"
+        aria-label="斜体"
+        onClick={() => editor.chain().focus().toggleItalic().run()}
+        className="px-0"
+      >
+        <Italic className="h-3.5 w-3.5" />
+      </AdaptiveGlassButtonGroupItem>
+      <AdaptiveGlassButtonGroupItem
+        active={editor.isActive('underline')}
+        title="下划线 (Ctrl+U)"
+        aria-label="下划线"
+        onClick={() => editor.chain().focus().toggleUnderline().run()}
+        className="px-0"
+      >
+        <Underline className="h-3.5 w-3.5" />
+      </AdaptiveGlassButtonGroupItem>
+      <AdaptiveGlassButtonGroupItem
+        active={editor.isActive('strike')}
+        title="删除线"
+        aria-label="删除线"
+        onClick={() => editor.chain().focus().toggleStrike().run()}
+        className="px-0"
+      >
+        <Strikethrough className="h-3.5 w-3.5" />
+      </AdaptiveGlassButtonGroupItem>
+      <AdaptiveGlassButtonGroupItem
+        active={editor.isActive('code')}
+        title="行内代码"
+        aria-label="行内代码"
+        onClick={() => editor.chain().focus().toggleCode().run()}
+        className="px-0"
+      >
+        <Code className="h-3.5 w-3.5" />
+      </AdaptiveGlassButtonGroupItem>
+
+      <AdaptiveGlassButtonGroupSeparator />
+
+      <AdaptiveGlassButtonGroupItem
+        reveal="公式"
+        title="转为行内公式"
+        onClick={convertToInlineMath}
+      >
+        <Sigma className="h-3.5 w-3.5" />
+      </AdaptiveGlassButtonGroupItem>
+
+      <AdaptiveGlassButtonGroupItem
+        active={editor.isActive('link') || subPanel === 'link'}
+        title="插入 / 编辑链接"
+        aria-label="链接"
+        onClick={openLinkInput}
+        className="px-0"
+      >
+        <Link2 className="h-3.5 w-3.5" />
+      </AdaptiveGlassButtonGroupItem>
+
+      <AdaptiveGlassButtonGroupItem
+        active={subPanel === 'color' || editor.isActive('highlight')}
+        title="文字颜色与背景高亮"
+        aria-label="颜色与高亮"
+        onClick={() => setSubPanel((p) => (p === 'color' ? 'none' : 'color'))}
+        className="px-0"
+      >
+        <Palette className="h-3.5 w-3.5" />
+      </AdaptiveGlassButtonGroupItem>
+    </AdaptiveGlassButtonGroup>
+  )
 
   return (
     <div
@@ -188,121 +314,45 @@ export function SelectionBubbleMenu({ editor }: SelectionBubbleMenuProps) {
         zIndex: 55,
       }}
       onMouseDown={(e) => {
-        // Keep editor selection intact unless focusing link input
+        // Keep editor selection intact unless focusing an input field
         if ((e.target as HTMLElement).tagName !== 'INPUT') {
           e.preventDefault()
         }
       }}
     >
-      <FloatingGlassSurface
-        enabled={ctx.config.appearance.liquid_glass_enabled}
-        blur={10}
-        tint={0.88}
-        className="flex items-center gap-0.5 rounded-2xl px-1.5 py-1"
-      >
-        {/* Turn-into dropdown trigger */}
-        <button
-          type="button"
-          onClick={() => setSubPanel((p) => (p === 'turnInto' ? 'none' : 'turnInto'))}
-          className="inline-flex h-7 items-center gap-1 rounded-lg px-2 text-xs font-medium text-neutral-700 hover:bg-black/6 dark:text-neutral-200 dark:hover:bg-white/10"
-          title="转换当前块类型"
+      {glassEnabled ? (
+        <GlassDropdownMenu
+          open={turnMenuOpen}
+          onOpenChange={setTurnMenuOpen}
+          tempo="quick"
         >
-          <span>转换</span>
-          <ChevronDown className="h-3 w-3 opacity-70" />
-        </button>
+          {toolbarContent}
+          <GlassDropdownMenuContent align="start" className="z-[70] max-h-72 overflow-y-auto text-[13px]">
+            {TURN_INTO_OPTIONS.map((opt) => (
+              <GlassDropdownMenuItem
+                key={opt.label}
+                className="h-8 rounded-xl px-3 text-[13px]"
+                onSelect={() => handleTurnInto(opt.target)}
+              >
+                {opt.label}
+              </GlassDropdownMenuItem>
+            ))}
+          </GlassDropdownMenuContent>
+        </GlassDropdownMenu>
+      ) : (
+        toolbarContent
+      )}
 
-        <span className="mx-0.5 h-4 w-px bg-black/10 dark:bg-white/15" />
-
-        <button
-          type="button"
-          title="加粗 (Ctrl+B)"
-          onClick={() => editor.chain().focus().toggleBold().run()}
-          className={btnCls(editor.isActive('bold'))}
-        >
-          <Bold className="h-3.5 w-3.5" />
-        </button>
-        <button
-          type="button"
-          title="斜体 (Ctrl+I)"
-          onClick={() => editor.chain().focus().toggleItalic().run()}
-          className={btnCls(editor.isActive('italic'))}
-        >
-          <Italic className="h-3.5 w-3.5" />
-        </button>
-        <button
-          type="button"
-          title="下划线 (Ctrl+U)"
-          onClick={() => editor.chain().focus().toggleUnderline().run()}
-          className={btnCls(editor.isActive('underline'))}
-        >
-          <Underline className="h-3.5 w-3.5" />
-        </button>
-        <button
-          type="button"
-          title="删除线"
-          onClick={() => editor.chain().focus().toggleStrike().run()}
-          className={btnCls(editor.isActive('strike'))}
-        >
-          <Strikethrough className="h-3.5 w-3.5" />
-        </button>
-        <button
-          type="button"
-          title="行内代码"
-          onClick={() => editor.chain().focus().toggleCode().run()}
-          className={btnCls(editor.isActive('code'))}
-        >
-          <Code className="h-3.5 w-3.5" />
-        </button>
-
-        <span className="mx-0.5 h-4 w-px bg-black/10 dark:bg-white/15" />
-
-        <button
-          type="button"
-          title="转为行内公式 (Ctrl+Shift+E)"
-          onClick={convertToInlineMath}
-          className={btnCls(false)}
-        >
-          <Sigma className="h-3.5 w-3.5" />
-        </button>
-
-        <button
-          type="button"
-          title="插入 / 编辑链接"
-          onClick={openLinkInput}
-          className={btnCls(editor.isActive('link') || subPanel === 'link')}
-        >
-          <Link2 className="h-3.5 w-3.5" />
-        </button>
-
-        <button
-          type="button"
-          title="文字颜色与背景高亮"
-          onClick={() => setSubPanel((p) => (p === 'color' ? 'none' : 'color'))}
-          className={btnCls(subPanel === 'color' || editor.isActive('highlight'))}
-        >
-          <Palette className="h-3.5 w-3.5" />
-        </button>
-      </FloatingGlassSurface>
-
-      {/* Sub-panel: Turn Into */}
-      {subPanel === 'turnInto' && (
-        <div className="mt-1.5">
-          <FloatingGlassSurface
-            enabled={ctx.config.appearance.liquid_glass_enabled}
-            className="grid w-64 grid-cols-2 gap-0.5 p-1.5"
-          >
+      {/* Degraded Turn-Into Panel (only when Liquid Glass is disabled) */}
+      {!glassEnabled && subPanel === 'turnInto' && (
+        <div className="mt-2 flex justify-center">
+          <FloatingGlassSurface enabled={false} className="grid w-64 grid-cols-2 gap-1 p-1.5">
             {TURN_INTO_OPTIONS.map((opt) => (
               <button
                 key={opt.label}
                 type="button"
-                onClick={() => {
-                  const active = getActiveBlockPosition(editor)
-                  if (active) {
-                    convertBlockAtPos(editor, active.pos, opt.target)
-                  }
-                  setSubPanel('none')
-                }}
-                className="rounded-lg px-2 py-1.5 text-left text-xs hover:bg-black/6 dark:hover:bg-white/10"
+                onClick={() => handleTurnInto(opt.target)}
+                className="nb-glass-micro cursor-pointer rounded-xl px-2.5 py-1.5 text-left text-xs text-[var(--nb-text)]"
               >
                 {opt.label}
               </button>
@@ -311,18 +361,19 @@ export function SelectionBubbleMenu({ editor }: SelectionBubbleMenuProps) {
         </div>
       )}
 
-      {/* Sub-panel: Link Editor */}
+      {/* Sub-panel: Link Editor (Official GlassCard + GlassInput + GlassButton) */}
       {subPanel === 'link' && (
-        <div className="mt-1.5">
+        <div className="mt-2 flex justify-center">
           <FloatingGlassSurface
-            enabled={ctx.config.appearance.liquid_glass_enabled}
-            className="flex w-72 items-center gap-1.5 p-2"
+            enabled={glassEnabled}
+            className="flex w-80 items-center gap-2 p-2.5"
           >
-            <input
-              type="url"
+            <AdaptiveGlassInput
+              glassEnabled={glassEnabled}
+              size="sm"
               autoFocus
               value={linkDraft}
-              onChange={(e) => setLinkDraft(e.target.value)}
+              onValueChange={(v) => setLinkDraft(v)}
               onKeyDown={(e) => {
                 e.stopPropagation()
                 if (e.key === 'Enter') {
@@ -334,42 +385,45 @@ export function SelectionBubbleMenu({ editor }: SelectionBubbleMenuProps) {
                 }
               }}
               placeholder="输入链接地址 https://..."
-              className="min-w-0 flex-1 rounded-lg border border-neutral-300/80 bg-white/85 px-2 py-1 text-xs outline-none focus:border-blue-500 dark:border-neutral-700 dark:bg-neutral-900"
+              className="min-w-0 flex-1"
             />
-            <button
-              type="button"
+            <AdaptiveGlassButton
+              glassEnabled={glassEnabled}
+              material="tinted"
+              size="sm"
               title="应用链接"
               onClick={applyLink}
-              className="rounded-lg bg-blue-600 p-1.5 text-white hover:bg-blue-500"
+              className="h-8 bg-blue-600 px-3 text-white"
             >
               <Check className="h-3.5 w-3.5" />
-            </button>
+            </AdaptiveGlassButton>
             {editor.isActive('link') && (
-              <button
-                type="button"
+              <AdaptiveGlassButton
+                glassEnabled={glassEnabled}
+                size="sm"
                 title="移除链接"
                 onClick={() => {
                   editor.chain().focus().unsetLink().run()
                   setSubPanel('none')
                 }}
-                className="rounded-lg p-1.5 text-rose-500 hover:bg-rose-500/12"
+                className="h-8 px-2.5 text-red-600 dark:text-red-400"
               >
                 <Unlink className="h-3.5 w-3.5" />
-              </button>
+              </AdaptiveGlassButton>
             )}
           </FloatingGlassSurface>
         </div>
       )}
 
-      {/* Sub-panel: Text Color & Background Highlight */}
+      {/* Sub-panel: Text Color & Background Highlight (Official GlassCard) */}
       {subPanel === 'color' && (
-        <div className="mt-1.5">
+        <div className="mt-2 flex justify-center">
           <FloatingGlassSurface
-            enabled={ctx.config.appearance.liquid_glass_enabled}
-            className="w-64 space-y-2.5 p-2.5"
+            enabled={glassEnabled}
+            className="w-64 space-y-2.5 p-3"
           >
             <div>
-              <div className="mb-1.5 flex items-center gap-1 text-[11px] font-medium text-neutral-500 dark:text-neutral-400">
+              <div className="mb-1.5 flex items-center gap-1 text-[11px] font-medium text-[var(--nb-muted)]">
                 <Palette className="h-3 w-3" /> 文字颜色
               </div>
               <div className="grid grid-cols-5 gap-1.5">
@@ -386,7 +440,7 @@ export function SelectionBubbleMenu({ editor }: SelectionBubbleMenuProps) {
                       }
                       setSubPanel('none')
                     }}
-                    className="flex h-7 items-center justify-center rounded-lg border border-black/10 text-xs font-bold transition-transform hover:scale-105 dark:border-white/15"
+                    className="nb-glass-chip flex h-7 cursor-pointer items-center justify-center rounded-lg text-xs font-bold transition-transform hover:scale-105"
                     style={{ color: c.value || undefined }}
                   >
                     A
@@ -396,7 +450,7 @@ export function SelectionBubbleMenu({ editor }: SelectionBubbleMenuProps) {
             </div>
 
             <div>
-              <div className="mb-1.5 flex items-center gap-1 text-[11px] font-medium text-neutral-500 dark:text-neutral-400">
+              <div className="mb-1.5 flex items-center gap-1 text-[11px] font-medium text-[var(--nb-muted)]">
                 <Highlighter className="h-3 w-3" /> 背景高亮
               </div>
               <div className="grid grid-cols-5 gap-1.5">
@@ -413,7 +467,7 @@ export function SelectionBubbleMenu({ editor }: SelectionBubbleMenuProps) {
                       }
                       setSubPanel('none')
                     }}
-                    className="flex h-7 items-center justify-center rounded-lg border border-black/10 text-[11px] transition-transform hover:scale-105 dark:border-white/15"
+                    className="flex h-7 cursor-pointer items-center justify-center rounded-lg border border-[var(--nb-border)] text-[11px] transition-transform hover:scale-105"
                     style={{ backgroundColor: c.value || undefined }}
                   >
                     {c.value ? 'A' : '×'}

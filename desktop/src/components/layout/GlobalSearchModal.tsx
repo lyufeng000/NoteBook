@@ -91,7 +91,7 @@ export function GlobalSearchModal({
           page_path: p.name,
           block_id: null,
           block_type: null,
-          snippet: p.pinned ? '常用置顶页面' : `ID: ${p.id}`,
+          snippet: `ID: ${p.id}`,
         }))
       )
       setSelectedIdx(0)
@@ -112,7 +112,7 @@ export function GlobalSearchModal({
     const pageItems: GlassSearchItem[] = pages.map((p) => ({
       value: `page:${p.id}`,
       label: p.name,
-      description: p.pinned ? `常用置顶 · ${p.id}` : p.id,
+      description: p.id,
       keywords: [p.id, p.name],
       icon: <span className="text-sm">{p.icon || '📄'}</span>,
     }))

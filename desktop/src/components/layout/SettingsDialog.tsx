@@ -1,9 +1,8 @@
 import katex from 'katex'
-import { Download, Keyboard, Loader2, Palette, RefreshCw, RotateCcw, Sliders } from 'lucide-react'
-import { useEffect, useMemo, useState } from 'react'
+import { Download, Keyboard, Palette, RefreshCw, RotateCcw, Sliders } from 'lucide-react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { RangeSlider } from '@/components/liquid-glass/controls/RangeSlider'
 import { Switch } from '@/components/liquid-glass/controls/Switch'
-import { GlassTabs } from '@/components/liquid-glass/glass-tabs'
 import { notebookApi } from '@/lib/ipc'
 import { eventToShortcutString, formatShortcutDisplay } from '@/lib/shortcuts'
 import {
@@ -18,7 +17,14 @@ import {
   type UpdateProgressEvent,
 } from '@/lib/types'
 import { cn } from '@/lib/utils'
-import { AdaptiveActionButton, AdaptiveGlassDialog } from './GlassSurface'
+import {
+  AdaptiveGlassActionButton,
+  AdaptiveGlassButton,
+  AdaptiveGlassDialog,
+  AdaptiveGlassSelect,
+  AdaptiveGlassSlideToConfirm,
+  AdaptiveGlassTabs,
+} from './GlassSurface'
 
 export type SettingsTab = 'appearance' | 'editor' | 'shortcuts'
 
@@ -89,21 +95,18 @@ export function SettingsDialog({
   const [tab, setTab] = useState<SettingsTab>(initialTab)
   const [systemFonts, setSystemFonts] = useState<string[]>([])
   const [recordingKey, setRecordingKey] = useState<keyof ShortcutConfig | null>(null)
-  const [confirmReset, setConfirmReset] = useState(false)
 
   const glassEnabled = config.appearance.liquid_glass_enabled
 
   useEffect(() => {
     if (!open) {
       setRecordingKey(null)
-      setConfirmReset(false)
       return
     }
     setTab(initialTab)
     void notebookApi.listSystemFonts().then(setSystemFonts)
   }, [open, initialTab])
 
-  // Keyboard capture when recording a custom shortcut
   useEffect(() => {
     if (!recordingKey) return
     const handleKeyDown = (e: KeyboardEvent) => {
@@ -156,12 +159,17 @@ export function SettingsDialog({
     })
   }
 
-  const fontOptions = useMemo(() => {
+  const fontSelectOptions = useMemo(() => {
     const base = new Set<string>(['system-ui', config.appearance.font_family, ...systemFonts])
-    return Array.from(base).filter(Boolean)
+    return Array.from(base)
+      .filter(Boolean)
+      .map((f) => ({
+        value: f,
+        label: f === 'system-ui' ? '系统默认 (system-ui)' : f,
+      }))
   }, [systemFonts, config.appearance.font_family])
 
-  const monoFontOptions = useMemo(() => {
+  const monoFontSelectOptions = useMemo(() => {
     const base = new Set<string>([
       'JetBrains Mono',
       'Cascadia Code',
@@ -170,8 +178,15 @@ export function SettingsDialog({
       config.appearance.code_font_family,
       ...systemFonts,
     ])
-    return Array.from(base).filter(Boolean)
+    return Array.from(base)
+      .filter(Boolean)
+      .map((f) => ({ value: f, label: f }))
   }, [systemFonts, config.appearance.code_font_family])
+
+  const codeLanguageOptions = useMemo(
+    () => CODE_LANGUAGES.map((lang) => ({ value: lang, label: lang })),
+    []
+  )
 
   return (
     <AdaptiveGlassDialog
@@ -180,60 +195,44 @@ export function SettingsDialog({
       glassEnabled={glassEnabled}
       title="偏好设置"
       description="配置实时写入同目录 data/config.json；底层维护参数可通过 nb config 调整。"
-      maxWidthClass="w-[min(44rem,calc(100vw-2rem))]"
+      maxWidthClass="w-[min(46rem,calc(100vw-2rem))]"
       footer={
-        <AdaptiveActionButton glassEnabled={glassEnabled} onClick={() => onOpenChange(false)}>
+        <AdaptiveGlassButton
+          glassEnabled={glassEnabled}
+          material="clear"
+          size="sm"
+          pull={true}
+          onClick={() => onOpenChange(false)}
+        >
           完成
-        </AdaptiveActionButton>
+        </AdaptiveGlassButton>
       }
     >
-      {/* 3-Group Tabs */}
+      {/* Strict 3-Group Official GlassTabs */}
       <div className="mb-5 flex justify-center">
-        {glassEnabled ? (
-          <GlassTabs
-            aria-label="设置分组"
-            value={tab}
-            onValueChange={setTab}
-            options={[
-              { value: 'appearance', label: '外观与排版', icon: <Palette className="size-3.5" /> },
-              { value: 'editor', label: '编辑器手感', icon: <Sliders className="size-3.5" /> },
-              { value: 'shortcuts', label: '快捷键与重置', icon: <Keyboard className="size-3.5" /> },
-            ]}
-          />
-        ) : (
-          <div className="inline-flex rounded-full bg-[var(--nb-surface)] p-1">
-            {(
-              [
-                ['appearance', '外观与排版'],
-                ['editor', '编辑器手感'],
-                ['shortcuts', '快捷键与重置'],
-              ] as const
-            ).map(([k, lbl]) => (
-              <button
-                key={k}
-                type="button"
-                onClick={() => setTab(k)}
-                className={cn(
-                  'h-8 cursor-pointer rounded-full px-4 text-xs font-medium transition-colors',
-                  tab === k
-                    ? 'bg-[var(--nb-bg)] text-[var(--nb-text)] shadow-sm'
-                    : 'text-[var(--nb-muted)] hover:text-[var(--nb-text)]'
-                )}
-              >
-                {lbl}
-              </button>
-            ))}
-          </div>
-        )}
+        <AdaptiveGlassTabs
+          glassEnabled={glassEnabled}
+          aria-label="设置分组"
+          value={tab}
+          onValueChange={setTab}
+          options={[
+            { value: 'appearance', label: '外观与排版', icon: <Palette className="size-3.5" /> },
+            { value: 'editor', label: '编辑器手感', icon: <Sliders className="size-3.5" /> },
+            { value: 'shortcuts', label: '快捷键与重置', icon: <Keyboard className="size-3.5" /> },
+          ]}
+        />
       </div>
 
       {/* Group 1: 外观与排版 */}
       {tab === 'appearance' && (
         <div className="space-y-4">
-          <SettingRow label="主题模式" desc="浅色 / 深色 / 自动跟随 Windows 系统">
-            <SegmentPills<ThemeMode>
+          <SettingRow label="主题模式" desc="浅色（默认） / 深色 / 自动跟随 Windows 系统">
+            <AdaptiveGlassTabs<ThemeMode>
+              glassEnabled={glassEnabled}
+              aria-label="主题模式"
+              size="sm"
               value={config.appearance.theme}
-              onChange={(v) => updateAppearance('theme', v)}
+              onValueChange={(v) => updateAppearance('theme', v)}
               options={[
                 { value: 'light', label: '浅色' },
                 { value: 'dark', label: '深色' },
@@ -242,35 +241,27 @@ export function SettingsDialog({
             />
           </SettingRow>
 
-          <SettingRow label="正文字体" desc="已自动枚举本机系统字体">
-            <select
+          {/* Official Liquid GlassSelect for system body & code fonts */}
+          <div className="grid grid-cols-1 gap-3.5 rounded-2xl border border-black/8 bg-[#f4f6fa]/85 p-4 sm:grid-cols-2 dark:border-white/10 dark:bg-[#1c202a]/85">
+            <AdaptiveGlassSelect
+              glassEnabled={glassEnabled}
+              label="正文字体（已枚举本机系统字体）"
               value={config.appearance.font_family}
-              onChange={(e) => updateAppearance('font_family', e.target.value)}
-              className="h-8 w-52 rounded-lg border border-[var(--nb-border)] bg-[var(--nb-bg)] px-2.5 text-xs text-[var(--nb-text)] outline-none focus:border-[var(--nb-accent)]"
-            >
-              {fontOptions.map((f) => (
-                <option key={f} value={f} style={{ fontFamily: f }}>
-                  {f === 'system-ui' ? '系统默认 (system-ui)' : f}
-                </option>
-              ))}
-            </select>
-          </SettingRow>
-
-          <SettingRow label="等宽代码字体" desc="用于代码块与行内代码片段">
-            <select
+              onValueChange={(v) => v && updateAppearance('font_family', v)}
+              options={fontSelectOptions}
+              className="w-full"
+            />
+            <AdaptiveGlassSelect
+              glassEnabled={glassEnabled}
+              label="等宽代码字体"
               value={config.appearance.code_font_family}
-              onChange={(e) => updateAppearance('code_font_family', e.target.value)}
-              className="h-8 w-52 rounded-lg border border-[var(--nb-border)] bg-[var(--nb-bg)] px-2.5 text-xs text-[var(--nb-text)] outline-none focus:border-[var(--nb-accent)]"
-            >
-              {monoFontOptions.map((f) => (
-                <option key={f} value={f} style={{ fontFamily: f }}>
-                  {f}
-                </option>
-              ))}
-            </select>
-          </SettingRow>
+              onValueChange={(v) => v && updateAppearance('code_font_family', v)}
+              options={monoFontSelectOptions}
+              className="w-full"
+            />
+          </div>
 
-          <div className="rounded-xl border border-black/8 bg-black/[0.02] p-3.5 dark:border-white/10 dark:bg-white/[0.03]">
+          <div className="rounded-2xl border border-black/8 bg-[#f4f6fa]/85 p-3.5 dark:border-white/10 dark:bg-[#1c202a]/85">
             <SettingSlider
               glassEnabled={glassEnabled}
               theme={resolvedTheme}
@@ -281,7 +272,7 @@ export function SettingsDialog({
               value={Math.round(config.appearance.math_scale * 100)}
               onChange={(v) => updateAppearance('math_scale', Number((v / 100).toFixed(2)))}
             />
-            <div className="mt-2.5 flex items-center gap-2 rounded-lg bg-[var(--nb-bg)]/85 px-3 py-2 text-sm text-[var(--nb-text)]">
+            <div className="mt-2.5 flex items-center gap-2 rounded-xl bg-[var(--nb-bg)]/85 px-3 py-2 text-sm text-[var(--nb-text)]">
               <span className="text-xs text-[var(--nb-muted)]">混排预览：</span>
               <span>高斯积分</span>
               <span
@@ -293,7 +284,7 @@ export function SettingsDialog({
           </div>
 
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-            <div className="rounded-xl border border-black/8 bg-black/[0.02] p-3 dark:border-white/10 dark:bg-white/[0.03]">
+            <div className="rounded-2xl border border-black/8 bg-[#f4f6fa]/85 p-3 dark:border-white/10 dark:bg-[#1c202a]/85">
               <SettingSlider
                 glassEnabled={glassEnabled}
                 theme={resolvedTheme}
@@ -305,7 +296,7 @@ export function SettingsDialog({
                 onChange={(v) => updateAppearance('font_size', v)}
               />
             </div>
-            <div className="rounded-xl border border-black/8 bg-black/[0.02] p-3 dark:border-white/10 dark:bg-white/[0.03]">
+            <div className="rounded-2xl border border-black/8 bg-[#f4f6fa]/85 p-3 dark:border-white/10 dark:bg-[#1c202a]/85">
               <SettingSlider
                 glassEnabled={glassEnabled}
                 theme={resolvedTheme}
@@ -320,9 +311,12 @@ export function SettingsDialog({
           </div>
 
           <SettingRow label="行高与段落密度" desc="调节长公式与长文本的阅读节奏">
-            <SegmentPills<LineHeightDensity>
+            <AdaptiveGlassTabs<LineHeightDensity>
+              glassEnabled={glassEnabled}
+              aria-label="行高与段落密度"
+              size="sm"
               value={config.appearance.line_height_density}
-              onChange={(v) => updateAppearance('line_height_density', v)}
+              onValueChange={(v) => updateAppearance('line_height_density', v)}
               options={[
                 { value: 'compact', label: '紧凑' },
                 { value: 'standard', label: '标准' },
@@ -331,7 +325,7 @@ export function SettingsDialog({
             />
           </SettingRow>
 
-          <div className="rounded-xl border border-black/8 bg-black/[0.02] p-3 dark:border-white/10 dark:bg-white/[0.03]">
+          <div className="rounded-2xl border border-black/8 bg-[#f4f6fa]/85 p-3 dark:border-white/10 dark:bg-[#1c202a]/85">
             <SettingSlider
               glassEnabled={glassEnabled}
               theme={resolvedTheme}
@@ -357,9 +351,13 @@ export function SettingsDialog({
             glassEnabled={glassEnabled}
             theme={resolvedTheme}
             label="Liquid Glass 液态玻璃效果"
-            desc="仅作用于弹窗、搜索框与悬浮控件；关闭后降级为纯 CSS 轻量毛玻璃"
+            desc="仅作用于弹窗、搜索框与外围控件；关闭后降级为纯 CSS 轻量界面（零 WebGL）"
             checked={config.appearance.liquid_glass_enabled}
-            onChange={(v) => updateAppearance('liquid_glass_enabled', v)}
+            onChange={(v) => {
+              // Defer mode swap past the current pointerup->click turn so Liquid Glass Switch
+              // stays mounted long enough to cancel its own trailing click event.
+              window.setTimeout(() => updateAppearance('liquid_glass_enabled', v), 0)
+            }}
           />
 
           <SettingToggleRow
@@ -386,7 +384,7 @@ export function SettingsDialog({
           />
 
           {config.editor.smooth_caret_enabled && (
-            <div className="space-y-3 rounded-xl border border-black/8 bg-black/[0.02] p-3.5 dark:border-white/10 dark:bg-white/[0.03]">
+            <div className="space-y-3 rounded-2xl border border-black/8 bg-[#f4f6fa]/85 p-3.5 dark:border-white/10 dark:bg-[#1c202a]/85">
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                 <SettingSlider
                   glassEnabled={glassEnabled}
@@ -410,9 +408,12 @@ export function SettingsDialog({
                 />
               </div>
               <SettingRow label="光标闪烁样式" desc="调节虚拟光标在静止时的呼吸节律" compact>
-                <SegmentPills<CaretBlinkStyle>
+                <AdaptiveGlassTabs<CaretBlinkStyle>
+                  glassEnabled={glassEnabled}
+                  aria-label="光标闪烁样式"
+                  size="sm"
                   value={config.editor.smooth_caret_blink}
-                  onChange={(v) => updateEditor('smooth_caret_blink', v)}
+                  onValueChange={(v) => updateEditor('smooth_caret_blink', v)}
                   options={[
                     { value: 'smooth', label: '柔和呼吸' },
                     { value: 'phase', label: '经典闪烁' },
@@ -432,24 +433,24 @@ export function SettingsDialog({
             onChange={(v) => updateEditor('auto_pair_math', v)}
           />
 
-          <SettingRow label="代码块默认语言" desc="插入新代码块时默认选中的语法高亮语言">
-            <select
+          <div className="rounded-2xl border border-black/8 bg-[#f4f6fa]/85 p-4 dark:border-white/10 dark:bg-[#1c202a]/85">
+            <AdaptiveGlassSelect
+              glassEnabled={glassEnabled}
+              label="代码块默认语法高亮语言"
               value={config.editor.default_code_language}
-              onChange={(e) => updateEditor('default_code_language', e.target.value)}
-              className="h-8 w-44 rounded-lg border border-[var(--nb-border)] bg-[var(--nb-bg)] px-2.5 font-mono text-xs text-[var(--nb-text)] outline-none focus:border-[var(--nb-accent)]"
-            >
-              {CODE_LANGUAGES.map((lang) => (
-                <option key={lang} value={lang}>
-                  {lang}
-                </option>
-              ))}
-            </select>
-          </SettingRow>
+              onValueChange={(v) => v && updateEditor('default_code_language', v)}
+              options={codeLanguageOptions}
+              className="w-full"
+            />
+          </div>
 
           <SettingRow label="Tab 缩进宽度" desc="代码块与嵌套结构使用的空格缩进宽度">
-            <SegmentPills<'2' | '4'>
+            <AdaptiveGlassTabs<'2' | '4'>
+              glassEnabled={glassEnabled}
+              aria-label="Tab 缩进宽度"
+              size="sm"
               value={String(config.editor.tab_size) as '2' | '4'}
-              onChange={(v) => updateEditor('tab_size', v === '4' ? 4 : 2)}
+              onValueChange={(v) => updateEditor('tab_size', v === '4' ? 4 : 2)}
               options={[
                 { value: '2', label: '2 空格' },
                 { value: '4', label: '4 空格' },
@@ -495,10 +496,10 @@ export function SettingsDialog({
         </div>
       )}
 
-      {/* Group 3: 快捷键与重置 */}
+      {/* Group 3: 快捷键与重置 (strictly 3 groups total) */}
       {tab === 'shortcuts' && (
         <div className="space-y-4">
-          <div className="divide-y divide-black/8 overflow-hidden rounded-xl border border-black/8 dark:divide-white/10 dark:border-white/10">
+          <div className="divide-y divide-black/8 overflow-hidden rounded-2xl border border-black/8 dark:divide-white/10 dark:border-white/10">
             {SHORTCUT_ITEMS.map((item) => {
               const isRecording = recordingKey === item.key
               const current = config.shortcuts[item.key]
@@ -551,7 +552,8 @@ export function SettingsDialog({
             })}
           </div>
 
-          <div className="flex items-center justify-between rounded-xl border border-red-500/20 bg-red-500/[0.04] px-4 py-3">
+          {/* Official Liquid GlassSlideToConfirm for destructive Reset Defaults */}
+          <div className="space-y-3 rounded-2xl border border-red-500/20 bg-red-500/[0.04] px-4 py-3.5">
             <div>
               <div className="text-[13px] font-medium text-[var(--nb-text)]">
                 一键恢复全部默认设置
@@ -560,39 +562,22 @@ export function SettingsDialog({
                 仅重置界面偏好与快捷键，绝不会影响任何笔记与附件数据
               </div>
             </div>
-            {confirmReset ? (
-              <div className="flex items-center gap-1.5">
-                <AdaptiveActionButton
-                  glassEnabled={glassEnabled}
-                  variant="danger"
-                  onClick={async () => {
-                    await onResetConfig()
-                    setConfirmReset(false)
-                  }}
-                >
-                  确认重置
-                </AdaptiveActionButton>
-                <AdaptiveActionButton
-                  glassEnabled={glassEnabled}
-                  onClick={() => setConfirmReset(false)}
-                >
-                  取消
-                </AdaptiveActionButton>
-              </div>
-            ) : (
-              <AdaptiveActionButton
-                glassEnabled={glassEnabled}
-                variant="danger"
-                onClick={() => setConfirmReset(true)}
-              >
-                <RotateCcw className="size-3.5" />
-                <span>恢复默认</span>
-              </AdaptiveActionButton>
-            )}
+            <AdaptiveGlassSlideToConfirm
+              glassEnabled={glassEnabled}
+              size="sm"
+              fillClassName="bg-red-500 text-white"
+              pendingLabel="正在重置默认设置…"
+              successLabel="已恢复默认设置"
+              resetAfter={1800}
+              onConfirm={onResetConfig}
+              className="w-full"
+            >
+              滑动以恢复全部默认设置
+            </AdaptiveGlassSlideToConfirm>
           </div>
 
-          {/* Compact Version & Auto-Update section inside Group 3 */}
-          <div className="rounded-xl border border-black/8 bg-black/[0.02] px-4 py-3 dark:border-white/10 dark:bg-white/[0.03]">
+          {/* Compact Version & Auto-Update section with authentic GlassActionButton gooey droplet */}
+          <div className="rounded-2xl border border-black/8 bg-[#f4f6fa]/85 px-4 py-3.5 dark:border-white/10 dark:bg-[#1c202a]/85">
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div className="min-w-0">
                 <div className="flex items-center gap-2">
@@ -612,46 +597,47 @@ export function SettingsDialog({
                 </div>
               </div>
 
-              <div className="flex shrink-0 items-center gap-2">
-                <AdaptiveActionButton
+              <div className="flex shrink-0 flex-wrap items-center gap-2.5">
+                <AdaptiveGlassActionButton
                   glassEnabled={glassEnabled}
+                  material="clear"
+                  size="sm"
+                  icon={<RefreshCw className="size-3.5" />}
+                  pendingLabel="检查中…"
+                  successLabel="检查完成"
+                  errorLabel="检查失败"
+                  resetAfter={2200}
                   disabled={updateChecking || updateInstalling}
-                  onClick={() => void onCheckForUpdates()}
+                  onAction={onCheckForUpdates}
                 >
-                  {updateChecking ? (
-                    <Loader2 className="size-3.5 animate-spin" />
-                  ) : (
-                    <RefreshCw className="size-3.5" />
-                  )}
-                  <span>{updateChecking ? '检查中…' : '检查更新'}</span>
-                </AdaptiveActionButton>
+                  检查更新
+                </AdaptiveGlassActionButton>
 
                 {updateInfo?.available && (
-                  <AdaptiveActionButton
+                  <AdaptiveGlassActionButton
                     glassEnabled={glassEnabled}
-                    variant="primary"
+                    material="tinted"
+                    size="sm"
+                    icon={<Download className="size-3.5" />}
+                    pendingLabel="正在更新…"
+                    successLabel="即将重启"
+                    errorLabel="重试更新"
                     disabled={updateInstalling}
-                    onClick={() => void onInstallUpdate()}
+                    onAction={onInstallUpdate}
+                    className="bg-blue-600 text-white"
                   >
-                    {updateInstalling ? (
-                      <Loader2 className="size-3.5 animate-spin" />
-                    ) : (
-                      <Download className="size-3.5" />
-                    )}
-                    <span>{updateInstalling ? '更新中…' : '立即更新并重启'}</span>
-                  </AdaptiveActionButton>
+                    立即更新并重启
+                  </AdaptiveGlassActionButton>
                 )}
               </div>
             </div>
 
-            {/* Release notes when update available */}
             {updateInfo?.available && updateInfo.body && (
-              <div className="nb-scroll mt-2.5 max-h-28 overflow-y-auto whitespace-pre-wrap rounded-lg bg-[var(--nb-bg)]/80 px-3 py-2 text-xs leading-relaxed text-[var(--nb-text-secondary)]">
+              <div className="nb-scroll mt-2.5 max-h-28 overflow-y-auto whitespace-pre-wrap rounded-xl bg-[var(--nb-bg)]/80 px-3 py-2 text-xs leading-relaxed text-[var(--nb-text-secondary)]">
                 {updateInfo.body}
               </div>
             )}
 
-            {/* Download / install progress */}
             {(updateInstalling || (updateProgress && updateProgress.stage !== 'idle')) && (
               <div className="mt-2.5 space-y-1.5">
                 <div className="flex items-center justify-between text-[11.5px] text-[var(--nb-text-secondary)]">
@@ -688,7 +674,6 @@ export function SettingsDialog({
               </div>
             )}
 
-            {/* Up-to-date or offline hint after manual check */}
             {!updateInstalling && !updateChecking && updateCheckedManually && updateInfo && !updateInfo.available && (
               <div
                 title={updateInfo.error ?? undefined}
@@ -739,9 +724,9 @@ function SettingRow({
   return (
     <div
       className={cn(
-        'flex items-center justify-between gap-4',
+        'flex flex-wrap items-center justify-between gap-4',
         !compact &&
-          'rounded-xl border border-black/8 bg-black/[0.02] px-3.5 py-2.5 dark:border-white/10 dark:bg-white/[0.03]'
+          'rounded-2xl border border-black/8 bg-[#f4f6fa]/85 px-3.5 py-2.5 dark:border-white/10 dark:bg-[#1c202a]/85'
       )}
     >
       <div className="min-w-0">
@@ -768,6 +753,7 @@ function SettingToggleRow({
   checked: boolean
   onChange: (next: boolean) => void
 }) {
+  const pointerDownRef = useRef(false)
   return (
     <SettingRow label={label} desc={desc}>
       {glassEnabled ? (
@@ -778,7 +764,14 @@ function SettingToggleRow({
           role="switch"
           aria-checked={checked}
           aria-label={label}
-          onClick={() => onChange(!checked)}
+          onPointerDown={() => {
+            pointerDownRef.current = true
+          }}
+          onClick={(e) => {
+            if (e.detail > 0 && !pointerDownRef.current) return
+            pointerDownRef.current = false
+            onChange(!checked)
+          }}
           className={cn(
             'relative inline-flex h-6 w-11 shrink-0 cursor-pointer items-center rounded-full transition-colors',
             checked ? 'bg-[var(--nb-accent)]' : 'bg-black/15 dark:bg-white/20'
@@ -843,38 +836,5 @@ function SettingSlider({
         className="w-full cursor-pointer accent-[var(--nb-accent)]"
       />
     </label>
-  )
-}
-
-function SegmentPills<T extends string>({
-  value,
-  onChange,
-  options,
-}: {
-  value: T
-  onChange: (next: T) => void
-  options: Array<{ value: T; label: string }>
-}) {
-  return (
-    <div className="inline-flex rounded-full bg-black/6 p-0.5 dark:bg-white/10">
-      {options.map((o) => {
-        const active = o.value === value
-        return (
-          <button
-            key={o.value}
-            type="button"
-            onClick={() => onChange(o.value)}
-            className={cn(
-              'h-7 cursor-pointer rounded-full px-3 text-xs font-medium transition-colors',
-              active
-                ? 'bg-[var(--nb-bg)] text-[var(--nb-text)] shadow-xs'
-                : 'text-[var(--nb-muted)] hover:text-[var(--nb-text)]'
-            )}
-          >
-            {o.label}
-          </button>
-        )
-      })}
-    </div>
   )
 }

@@ -57,7 +57,7 @@ pub struct SubDbOverride {
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
-    /// Show compact workspace hierarchy (groups + pages: id, name, path, pinned)
+    /// Show compact workspace hierarchy (groups + pages: id, name, path)
     Tree(TreeArgs),
 
     /// List root pages (by group) or direct child pages under a parent page/group
@@ -103,10 +103,6 @@ pub struct TreeArgs {
     /// Filter output to a specific group (by id or name)
     #[arg(long)]
     pub group: Option<String>,
-
-    /// Show only pinned pages
-    #[arg(long)]
-    pub pinned_only: bool,
 
     #[command(flatten)]
     pub db_override: SubDbOverride,
@@ -245,10 +241,6 @@ pub enum PageAction {
         #[arg(long)]
         icon: Option<String>,
 
-        /// Pin the newly created page to the sidebar
-        #[arg(long)]
-        pin: bool,
-
         /// Enable full-width reading layout
         #[arg(long)]
         full_width: bool,
@@ -262,7 +254,7 @@ pub enum PageAction {
         markdown: Option<String>,
     },
 
-    /// Update page metadata (name, icon, pin state, width mode)
+    /// Update page metadata (name, icon, width mode)
     Update {
         /// Page identifier (`id`, `name`, or path)
         target: String,
@@ -276,12 +268,6 @@ pub enum PageAction {
         /// Clear existing page icon
         #[arg(long, conflicts_with = "icon")]
         clear_icon: bool,
-
-        #[arg(long, conflicts_with = "unpin")]
-        pin: bool,
-
-        #[arg(long, conflicts_with = "pin")]
-        unpin: bool,
 
         #[arg(long, conflicts_with = "standard_width")]
         full_width: bool,

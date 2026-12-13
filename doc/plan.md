@@ -70,7 +70,7 @@
 | 表名 | 核心职责 | 关键字段与索引要点 |
 | --- | --- | --- |
 | `groups` | 左侧库内分组 | `id` (PK), `name`, `sort_order` (REAL 浮点排序，拖拽改单行), `collapsed`, `created_at`, `updated_at` |
-| `pages` | 页面元数据与无限层级树 | `id` (PK 短 ID), `name` (页面标题), `group_id` (FK), `parent_id` (FK 树形嵌套), `sort_order` (REAL), `icon`, `pinned` (是否侧边栏置顶), `full_width` (标准宽/宽幅), `version` (乐观锁防并发互踩), `deleted_at` (NULL 正常 / 非 NULL 回收站), `created_at`, `updated_at`；索引 `(parent_id, sort_order)`、`(name)` |
+| `pages` | 页面元数据与无限层级树 | `id` (PK 短 ID), `name` (页面标题), `group_id` (FK), `parent_id` (FK 树形嵌套), `sort_order` (REAL), `icon`, `full_width` (标准宽/宽幅), `version` (乐观锁防并发互踩), `deleted_at` (NULL 正常 / 非 NULL 回收站), `created_at`, `updated_at`（SQLite 表中保留 `pinned DEFAULT 0` 历史列以向下兼容 `v0.1.0` `.nb` 文件）；索引 `(parent_id, sort_order)`、`(name)` |
 | `blocks` | 结构化块树（核心表） | `id` (PK 短 ID), `page_id` (FK), `parent_block_id` (FK 支持折叠标题/Toggle/Callout 嵌套), `type`, `sort_order` (REAL), `props_json` (级数/折叠态/底色/语言/表格配置/图片 hash/HTML 尺寸与源码等), `content_json` (行内富文本与 LaTeX JSON), `plain_text` (提取纯文本供检索与 CLI 预览), `updated_at`；索引 `(page_id, parent_block_id, sort_order)` |
 | `asset_blobs` | 图片与二进制附件去重表 | `hash` (PK SHA-256 内容去重), `mime`, `filename`, `size_bytes`, `data` (BLOB，与正文表物理隔离不拖慢查询), `created_at` |
 | `page_snapshots` | 页面级历史快照表 | `id` (PK), `page_id` (FK), `source` (`cli`/`manual`/`auto`), `note`, `blocks_zstd` (BLOB，`zstd` 压缩全页块树), `created_at`；每页写入时滚动清理超 20 条旧记录 |
@@ -148,7 +148,7 @@
 ## 7. 页面导航、检索与导入导出
 
 ### 7.1 导航与阅读体验
-- **左侧栏**：库内分组 + **常用页置顶收藏** + 无限层级页面树（支持拖拽排序与嵌套）。
+- **左侧栏**：库内分组 + 无限层级页面树（支持拖拽排序与嵌套）。
 - **右侧自动目录大纲（TOC）**：自动提取当前页 `H1`–`H4`（含折叠标题），点击直达并自动展开所在折叠层级。
 - **快捷切换与版面调节**：
   - 浏览器式**前进 / 后退历史跳转（`Alt+←/→` 及鼠标侧键）**；
@@ -175,7 +175,7 @@
 
 ### 8.1 界面可见设置分组
 1. **外观与排版**
-   - **主题模式**：浅色 / 深色 / 跟随系统。
+   - **主题模式**：浅色（默认） / 深色 / 跟随系统。
    - **字体设置（调用 Rust 枚举本机已安装系统字体）**：正文字体、等宽代码字体独立可选；**LaTeX 公式相对缩放比例**（如 `90% ~ 130%`，方便中英公式视觉对齐）。
    - **字号与版面**：正文字号、代码字号、行高与段落密度（紧凑 / 标准 / 宽松）、默认正文栏宽（标准居中宽像素上限 / 新建页面默认是否宽幅）。
    - **动效偏好**：Liquid Glass 玻璃效果降级开关 / 减弱动效。
@@ -199,7 +199,7 @@
 ### M1 · 架构底座与核心写作闭环
 - 初始化 Cargo Workspace（`notebook-core` / `notebook-desktop` / `notebook-cli`）与 `Tauri 2 + React 19 + Tailwind CSS v4 + Liquid Glass UI` 前端工程，接入单实例锁，并将 `data/` 与 WebView2 `cache/webview/` 显式收口至程序同目录（零 C 盘 `AppData` 残留）。
 - 落地 7 张 SQLite `STRICT` 表（含 `WAL`、退出/空闲自动 `checkpoint`）与 `data/config.json` 配置读写。
-- 完成三栏纯 DOM 骨架：左侧分组/置顶/无限层级页面树 + 中间 `TipTap (ProseMirror)` 编辑器 + 右侧自动目录大纲（TOC）+ 前进/后退历史跳转 + 单页标准宽/宽幅与亮/暗主题。
+- 完成三栏纯 DOM 骨架：左侧分组/无限层级页面树 + 中间 `TipTap (ProseMirror)` 编辑器 + 右侧自动目录大纲（TOC）+ 前进/后退历史跳转 + 单页标准宽/宽幅与亮/暗主题。
 - 完成极简三分组设置页（外观与排版含系统字体读取与公式缩放 / 编辑器手感含平滑光标调参 / 快捷键与重置）。
 - 实现核心块与写作体验：段落、`H1`–`H4` 标题及**可折叠标题**（含一键全部展开/折叠）、普通折叠块、**折叠块懒渲染**、列表/底色引用/分割线、Callout、代码块高亮、**LaTeX（行内 + 块级 + KaTeX 温和容错）**、完整行内格式、Markdown 快捷输入、`/` 菜单、块拖拽与类型互转、**自定义平滑光标（Smooth Caret）**。
 - **验收标准**：日常编写含大量公式与多层折叠标题的长笔记秒开流畅、打字平滑无卡顿，数据与缓存全部落在同目录不写 C 盘。

@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
+import { createPortal } from 'react-dom'
 import type { Editor } from '@tiptap/core'
 import type { Node as ProseMirrorNode } from '@tiptap/pm/model'
 import { TextSelection } from '@tiptap/pm/state'
@@ -319,18 +320,18 @@ export function BlockGutterControls({ editor, surfaceRef }: BlockGutterControlsP
           ref={gutterRef}
           style={{
             position: 'absolute',
-            top: `${Math.max(0, hovered.top + 2)}px`,
-            left: `${Math.max(-46, hovered.left - 46)}px`,
+            top: `${Math.max(0, hovered.top + 1)}px`,
+            left: `${Math.max(-52, hovered.left - 50)}px`,
             zIndex: 25,
           }}
-          className="flex items-center gap-0.5 select-none"
+          className="inline-flex items-center gap-0.5 rounded-full border border-[var(--nb-border)] bg-[var(--nb-bg)]/90 p-0.5 shadow-xs backdrop-blur-sm select-none"
         >
           <button
             type="button"
             title="在下方插入新块（呼出 / 菜单）"
             onMouseDown={(e) => e.preventDefault()}
             onClick={handleInsertBelow}
-            className="flex h-6 w-5 items-center justify-center rounded-md text-neutral-400 transition-colors hover:bg-black/6 hover:text-neutral-800 dark:hover:bg-white/10 dark:hover:text-neutral-100"
+            className="nb-glass-micro flex h-6 w-5 cursor-pointer items-center justify-center rounded-full text-[var(--nb-muted)] hover:text-[var(--nb-text)]"
           >
             <Plus className="h-3.5 w-3.5" />
           </button>
@@ -364,7 +365,7 @@ export function BlockGutterControls({ editor, surfaceRef }: BlockGutterControlsP
             }}
             onClick={openBlockMenu}
             onContextMenu={openBlockMenu}
-            className="flex h-6 w-5 cursor-grab items-center justify-center rounded-md text-neutral-400 transition-colors hover:bg-black/6 hover:text-neutral-800 active:cursor-grabbing dark:hover:bg-white/10 dark:hover:text-neutral-100"
+            className="nb-glass-micro flex h-6 w-5 cursor-grab items-center justify-center rounded-full text-[var(--nb-muted)] hover:text-[var(--nb-text)] active:cursor-grabbing"
           >
             <GripVertical className="h-3.5 w-3.5" />
           </button>
@@ -385,129 +386,132 @@ export function BlockGutterControls({ editor, surfaceRef }: BlockGutterControlsP
         />
       )}
 
-      {/* Liquid Glass Block Action & Type Conversion Menu */}
-      {menuOpen && activeNode && activePos >= 0 && (
-        <div
-          ref={menuRef}
-          style={{ position: 'fixed', left: `${menuCoords.x}px`, top: `${menuCoords.y}px`, zIndex: 65 }}
-          onMouseDown={(e) => e.stopPropagation()}
-        >
-          <FloatingGlassSurface
-            enabled={ctx.config.appearance.liquid_glass_enabled}
-            blur={10}
-            tint={0.9}
-            className="w-60 overflow-hidden p-1.5 text-xs"
+      {/* Official Liquid Glass Block Action & Type Conversion Menu (portaled outside .nb-editor-canvas) */}
+      {menuOpen &&
+        activeNode &&
+        activePos >= 0 &&
+        createPortal(
+          <div
+            ref={menuRef}
+            style={{ position: 'fixed', left: `${menuCoords.x}px`, top: `${menuCoords.y}px`, zIndex: 65 }}
+            onMouseDown={(e) => e.stopPropagation()}
           >
-            {quickToggleSwap && (
-              <button
-                type="button"
-                onClick={() => {
-                  convertBlockAtPos(editor, activePos, quickToggleSwap.target)
-                  setMenuOpen(false)
-                }}
-                className="mb-1 flex w-full items-center gap-2 rounded-xl bg-blue-500/12 px-2.5 py-2 text-left font-medium text-blue-700 hover:bg-blue-500/20 dark:text-blue-300"
-              >
-                <RefreshCw className="h-3.5 w-3.5" />
-                <span>{quickToggleSwap.label}</span>
-              </button>
-            )}
-
-            <div className="px-2 py-1 text-[10px] font-semibold uppercase tracking-wider text-neutral-400">
-              转换为其他块类型
-            </div>
-            <div className="grid max-h-48 grid-cols-2 gap-0.5 overflow-y-auto px-0.5 pb-1">
-              {MENU_CONVERSIONS.map((item) => (
+            <FloatingGlassSurface
+              enabled={ctx.config.appearance.liquid_glass_enabled}
+              blur={4}
+              className="w-60 overflow-hidden p-2 text-xs"
+            >
+              {quickToggleSwap && (
                 <button
-                  key={item.label}
                   type="button"
                   onClick={() => {
-                    convertBlockAtPos(editor, activePos, item.target)
+                    convertBlockAtPos(editor, activePos, quickToggleSwap.target)
                     setMenuOpen(false)
                   }}
-                  className="flex items-center gap-1 rounded-lg px-2 py-1.5 text-left text-[11px] hover:bg-black/6 dark:hover:bg-white/10"
+                  className="nb-glass-active mb-1.5 flex w-full cursor-pointer items-center gap-2 rounded-xl px-2.5 py-2 text-left font-medium text-[#1d4ed8] transition-colors hover:brightness-105 dark:text-[#bfdbfe]"
                 >
-                  <ChevronRight className="h-2.5 w-2.5 shrink-0 opacity-40" />
-                  <span className="truncate">{item.label}</span>
+                  <RefreshCw className="h-3.5 w-3.5" />
+                  <span>{quickToggleSwap.label}</span>
                 </button>
-              ))}
-            </div>
+              )}
 
-            {canSetBg && (
-              <div className="border-t border-black/8 px-2 py-2 dark:border-white/10">
-                <div className="mb-1.5 text-[10px] font-semibold uppercase tracking-wider text-neutral-400">
-                  块背景底色
-                </div>
-                <div className="flex flex-wrap gap-1.5">
-                  {BLOCK_BG_COLORS.map((c) => (
-                    <button
-                      key={c.value}
-                      type="button"
-                      title={c.label}
-                      onClick={() => {
-                        setBlockBgColorAtPos(editor, activePos, c.value)
-                        setMenuOpen(false)
-                      }}
-                      className={`h-5 w-5 rounded-full border transition-transform hover:scale-110 ${c.swatchClass} ${
-                        activeNode.attrs.bgColor === c.value
-                          ? 'ring-2 ring-blue-500 ring-offset-1 dark:ring-offset-neutral-900'
-                          : ''
-                      }`}
-                    />
-                  ))}
-                </div>
+              <div className="px-2 py-1 text-[10px] font-semibold uppercase tracking-wider opacity-55">
+                转换为其他块类型
               </div>
-            )}
+              <div className="nb-scroll grid max-h-48 grid-cols-2 gap-0.5 overflow-y-auto px-0.5 pb-1">
+                {MENU_CONVERSIONS.map((item) => (
+                  <button
+                    key={item.label}
+                    type="button"
+                    onClick={() => {
+                      convertBlockAtPos(editor, activePos, item.target)
+                      setMenuOpen(false)
+                    }}
+                    className="nb-glass-micro flex cursor-pointer items-center gap-1 rounded-lg px-2 py-1.5 text-left text-[11px]"
+                  >
+                    <ChevronRight className="h-2.5 w-2.5 shrink-0 opacity-45" />
+                    <span className="truncate">{item.label}</span>
+                  </button>
+                ))}
+              </div>
 
-            <div className="mt-1 space-y-0.5 border-t border-black/8 pt-1 dark:border-white/10">
-              <button
-                type="button"
-                onClick={() => {
-                  moveBlockSibling(editor, activePos, 'up')
-                  setMenuOpen(false)
-                }}
-                className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 hover:bg-black/6 dark:hover:bg-white/10"
-              >
-                <ArrowUp className="h-3.5 w-3.5 opacity-70" />
-                <span>上移一层</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  moveBlockSibling(editor, activePos, 'down')
-                  setMenuOpen(false)
-                }}
-                className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 hover:bg-black/6 dark:hover:bg-white/10"
-              >
-                <ArrowDown className="h-3.5 w-3.5 opacity-70" />
-                <span>下移一层</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  duplicateBlockAtPos(editor, activePos)
-                  setMenuOpen(false)
-                }}
-                className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 hover:bg-black/6 dark:hover:bg-white/10"
-              >
-                <Copy className="h-3.5 w-3.5 opacity-70" />
-                <span>复制该块</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  deleteBlockAtPos(editor, activePos)
-                  setMenuOpen(false)
-                  setHovered(null)
-                }}
-                className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-rose-600 hover:bg-rose-500/10 dark:text-rose-400"
-              >
-                <Trash2 className="h-3.5 w-3.5" />
-                <span>删除块</span>
-              </button>
-            </div>
-          </FloatingGlassSurface>
-        </div>
-      )}
+              {canSetBg && (
+                <div className="border-t border-current/10 px-2 py-2">
+                  <div className="mb-1.5 text-[10px] font-semibold uppercase tracking-wider opacity-55">
+                    块背景底色
+                  </div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {BLOCK_BG_COLORS.map((c) => (
+                      <button
+                        key={c.value}
+                        type="button"
+                        title={c.label}
+                        onClick={() => {
+                          setBlockBgColorAtPos(editor, activePos, c.value)
+                          setMenuOpen(false)
+                        }}
+                        className={`h-5 w-5 cursor-pointer rounded-full border transition-transform hover:scale-110 ${c.swatchClass} ${
+                          activeNode.attrs.bgColor === c.value
+                            ? 'ring-2 ring-blue-500 ring-offset-1 dark:ring-offset-neutral-900'
+                            : ''
+                        }`}
+                      />
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              <div className="mt-1 space-y-0.5 border-t border-current/10 pt-1">
+                <button
+                  type="button"
+                  onClick={() => {
+                    moveBlockSibling(editor, activePos, 'up')
+                    setMenuOpen(false)
+                  }}
+                  className="nb-glass-micro flex w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 py-1.5"
+                >
+                  <ArrowUp className="h-3.5 w-3.5 opacity-75" />
+                  <span>上移一层</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    moveBlockSibling(editor, activePos, 'down')
+                    setMenuOpen(false)
+                  }}
+                  className="nb-glass-micro flex w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 py-1.5"
+                >
+                  <ArrowDown className="h-3.5 w-3.5 opacity-75" />
+                  <span>下移一层</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    duplicateBlockAtPos(editor, activePos)
+                    setMenuOpen(false)
+                  }}
+                  className="nb-glass-micro flex w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 py-1.5"
+                >
+                  <Copy className="h-3.5 w-3.5 opacity-75" />
+                  <span>复制该块</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    deleteBlockAtPos(editor, activePos)
+                    setMenuOpen(false)
+                    setHovered(null)
+                  }}
+                  className="flex w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 py-1.5 text-red-600 hover:bg-red-500/12 dark:text-red-400"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                  <span>删除块</span>
+                </button>
+              </div>
+            </FloatingGlassSurface>
+          </div>,
+          document.body
+        )}
     </>
   )
 }

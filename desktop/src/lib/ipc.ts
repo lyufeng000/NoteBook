@@ -103,7 +103,6 @@ const mockDeletedPages: Record<string, Page> = {
     parent_id: null,
     sort_order: 9000,
     icon: '✎',
-    pinned: false,
     full_width: false,
     version: 1,
     deleted_at: Date.now() - 86400_000 * 2,
@@ -386,7 +385,6 @@ export const notebookApi = {
       parent_id: params.parent_id ?? null,
       sort_order: maxOrder + 1000,
       icon: params.icon ?? null,
-      pinned: false,
       full_width: params.full_width ?? mockConfig.appearance.default_full_width,
       version: 1,
       deleted_at: null,
@@ -435,7 +433,6 @@ export const notebookApi = {
     parent_id?: string | null
     sort_order?: number
     icon?: string | null
-    pinned?: boolean
     full_width?: boolean
   }): Promise<Page> {
     if (isTauriEnv()) {
@@ -448,7 +445,6 @@ export const notebookApi = {
     if (params.parent_id !== undefined) p.parent_id = params.parent_id
     if (params.sort_order !== undefined) p.sort_order = params.sort_order
     if (params.icon !== undefined) p.icon = params.icon
-    if (params.pinned !== undefined) p.pinned = params.pinned
     if (params.full_width !== undefined) p.full_width = params.full_width
     p.updated_at = Date.now()
     return cloneDeep(p)
@@ -862,7 +858,7 @@ export const notebookApi = {
 
   async getAppInfo(): Promise<AppInfo> {
     const fallbackInfo: AppInfo = {
-      version: '0.1.0',
+      version: '0.1.1',
       update_endpoint:
         'https://github.com/lyufeng000/NoteBook/releases/latest/download/latest.json',
       repo_url: 'https://github.com/lyufeng000/NoteBook',
@@ -881,8 +877,8 @@ export const notebookApi = {
     if (!isTauriEnv()) {
       return {
         available: false,
-        current_version: '0.1.0',
-        latest_version: '0.1.0',
+        current_version: '0.1.1',
+        latest_version: '0.1.1',
         body: null,
         date: null,
       }
@@ -892,7 +888,7 @@ export const notebookApi = {
     } catch (err) {
       return {
         available: false,
-        current_version: '0.1.0',
+        current_version: '0.1.1',
         latest_version: null,
         body: null,
         date: null,

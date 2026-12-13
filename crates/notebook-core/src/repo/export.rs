@@ -159,9 +159,9 @@ pub fn export_subtree(
     for p in &ordered_pages {
         sc.execute(
             "INSERT INTO pages (
-                id, name, group_id, parent_id, sort_order, icon, pinned, full_width,
+                id, name, group_id, parent_id, sort_order, icon, full_width,
                 version, deleted_at, created_at, updated_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL, ?10, ?11)",
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL, ?9, ?10)",
             params![
                 p.id,
                 p.name,
@@ -169,7 +169,6 @@ pub fn export_subtree(
                 p.parent_id,
                 p.sort_order,
                 p.icon,
-                if p.pinned { 1_i64 } else { 0_i64 },
                 if p.full_width { 1_i64 } else { 0_i64 },
                 p.version,
                 p.created_at,

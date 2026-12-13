@@ -33,7 +33,6 @@ pub struct Page {
     pub parent_id: Option<String>,
     pub sort_order: f64,
     pub icon: Option<String>,
-    pub pinned: bool,
     pub full_width: bool,
     pub version: i64,
     pub deleted_at: Option<i64>,
@@ -58,7 +57,6 @@ pub struct GroupTree {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct WorkspaceTree {
     pub groups: Vec<GroupTree>,
-    pub pinned_pages: Vec<Page>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -87,7 +85,6 @@ pub struct CreatePageInput {
     pub parent_id: Option<String>,
     pub sort_order: Option<f64>,
     pub icon: Option<String>,
-    pub pinned: Option<bool>,
     pub full_width: Option<bool>,
 }
 
@@ -97,7 +94,6 @@ pub struct UpdatePageInput {
     /// Use `Some(Some(icon))` to set icon, `Some(None)` to clear icon, `None` to leave unchanged.
     #[serde(default)]
     pub icon: Option<Option<String>>,
-    pub pinned: Option<bool>,
     pub full_width: Option<bool>,
     pub sort_order: Option<f64>,
     /// Optional optimistic lock check when updating page metadata.

@@ -196,7 +196,6 @@ impl NotebookStore {
                 parent_id: None,
                 sort_order: Some(1000.0),
                 icon: Some("📓".to_string()),
-                pinned: Some(true),
                 full_width: Some(self.config.appearance.default_full_width),
             })?;
             let _ = self.save_page_blocks(SavePageBlocksInput {
@@ -260,10 +259,6 @@ impl NotebookStore {
 
     pub fn list_pages(&self, include_deleted: bool) -> CoreResult<Vec<Page>> {
         repo::pages::list_pages(self.db.conn(), include_deleted)
-    }
-
-    pub fn list_pinned_pages(&self) -> CoreResult<Vec<Page>> {
-        repo::pages::list_pinned_pages(self.db.conn())
     }
 
     pub fn get_page(&self, id: &str) -> CoreResult<Page> {

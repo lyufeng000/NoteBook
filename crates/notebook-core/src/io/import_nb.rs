@@ -191,7 +191,6 @@ pub fn import_notebook_file(
             parent_id: dest_parent_id.clone(),
             sort_order: None,
             icon: src_page.icon.clone(),
-            pinned: Some(false),
             full_width: Some(src_page.full_width),
         })?;
         if dest_parent_id == root_parent_id {

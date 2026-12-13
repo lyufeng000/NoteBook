@@ -5,6 +5,12 @@ import { Plugin, PluginKey } from '@tiptap/pm/state'
 import { common, createLowlight } from 'lowlight'
 import { Check, Copy, Hash, WrapText } from 'lucide-react'
 import { useEditorContext } from '../EditorContext'
+import {
+  AdaptiveGlassButtonGroup,
+  AdaptiveGlassButtonGroupItem,
+  AdaptiveGlassButtonGroupSeparator,
+  AdaptiveGlassSelect,
+} from '../FloatingGlassSurface'
 
 export const nbLowlight = createLowlight(common)
 const codeBlockDefaultsPluginKey = new PluginKey('nbCodeBlockDefaults')
@@ -65,6 +71,8 @@ function CodeBlockNodeView({ node, updateAttributes, editor }: NodeViewProps) {
     }
   }
 
+  const glassEnabled = ctx.config.appearance.liquid_glass_enabled
+
   return (
     <NodeViewWrapper
       as="div"
@@ -73,60 +81,60 @@ function CodeBlockNodeView({ node, updateAttributes, editor }: NodeViewProps) {
       className={`nb-code-block ${wrap ? 'is-wrapped' : ''}`}
     >
       <div className="nb-code-block-header" contentEditable={false}>
-        <select
-          aria-label="代码语言"
+        <AdaptiveGlassSelect
+          glassEnabled={glassEnabled}
+          label=""
           value={language}
           disabled={!editor.isEditable}
-          onChange={(e) => updateAttributes({ language: e.target.value })}
-          className="nb-code-lang-select"
-        >
-          {CODE_LANGUAGES.map((lang) => (
-            <option key={lang.value} value={lang.value}>
-              {lang.label}
-            </option>
-          ))}
-        </select>
+          onValueChange={(val) => val && updateAttributes({ language: val })}
+          options={CODE_LANGUAGES as unknown as Array<{ value: string; label: string }>}
+          tempo="quick"
+          className="nb-code-glass-select !w-40 !gap-0"
+        />
 
-        <div className="flex items-center gap-1">
-          <button
-            type="button"
+        <AdaptiveGlassButtonGroup
+          glassEnabled={glassEnabled}
+          material="clear"
+          size="sm"
+          aria-label="代码块控制"
+        >
+          <AdaptiveGlassButtonGroupItem
+            active={showLineNumbers}
             title={showLineNumbers ? '隐藏行号' : '显示行号'}
             onClick={() => updateAttributes({ showLineNumbers: !showLineNumbers })}
-            className={`nb-code-tool-btn ${showLineNumbers ? 'is-active' : ''}`}
           >
             <Hash className="h-3.5 w-3.5" />
             <span>行号</span>
-          </button>
+          </AdaptiveGlassButtonGroupItem>
 
-          <button
-            type="button"
+          <AdaptiveGlassButtonGroupItem
+            active={wrap}
             title={wrap ? '取消自动换行' : '开启自动换行'}
             onClick={() => updateAttributes({ wrap: !wrap })}
-            className={`nb-code-tool-btn ${wrap ? 'is-active' : ''}`}
           >
             <WrapText className="h-3.5 w-3.5" />
             <span>换行</span>
-          </button>
+          </AdaptiveGlassButtonGroupItem>
 
-          <button
-            type="button"
+          <AdaptiveGlassButtonGroupSeparator />
+
+          <AdaptiveGlassButtonGroupItem
             title="一键复制代码"
             onClick={handleCopy}
-            className="nb-code-tool-btn"
           >
             {copied ? (
-              <>
-                <Check className="h-3.5 w-3.5 text-emerald-500" />
-                <span className="text-emerald-600 dark:text-emerald-400">已复制</span>
-              </>
+              <span key="copied" className="inline-flex items-center gap-1 text-emerald-600 dark:text-emerald-400">
+                <Check className="h-3.5 w-3.5" />
+                <span>已复制</span>
+              </span>
             ) : (
-              <>
+              <span key="copy" className="inline-flex items-center gap-1">
                 <Copy className="h-3.5 w-3.5" />
                 <span>复制</span>
-              </>
+              </span>
             )}
-          </button>
-        </div>
+          </AdaptiveGlassButtonGroupItem>
+        </AdaptiveGlassButtonGroup>
       </div>
 
       <div className="nb-code-block-body">

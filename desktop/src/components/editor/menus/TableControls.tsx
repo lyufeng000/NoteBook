@@ -11,16 +11,20 @@ import {
   Trash2,
 } from 'lucide-react'
 import { useEditorContext } from '../EditorContext'
-import { FloatingGlassSurface } from '../FloatingGlassSurface'
+import {
+  AdaptiveGlassButtonGroup,
+  AdaptiveGlassButtonGroupItem,
+  AdaptiveGlassButtonGroupSeparator,
+} from '../FloatingGlassSurface'
 
 export interface TableControlsProps {
   editor: Editor
 }
 
 /**
- * Contextual floating toolbar shown above the active table when the caret
- * is inside a table cell. Supports adding/deleting rows & columns, toggling
- * the header row, and deleting the table.
+ * Contextual floating official Liquid Glass `GlassButtonGroup` shown above the
+ * active table when the caret is actively focused inside a table cell.
+ * Automatically hides when focus leaves the editor or enters an inner input/textarea.
  */
 export function TableControls({ editor }: TableControlsProps) {
   const ctx = useEditorContext()
@@ -77,9 +81,6 @@ export function TableControls({ editor }: TableControlsProps) {
 
   if (!barPos.visible) return null
 
-  const btnCls =
-    'inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-medium text-neutral-700 hover:bg-black/6 dark:text-neutral-200 dark:hover:bg-white/10'
-
   return (
     <div
       style={{
@@ -91,87 +92,85 @@ export function TableControls({ editor }: TableControlsProps) {
       }}
       onMouseDown={(e) => e.preventDefault()}
     >
-      <FloatingGlassSurface
-        enabled={ctx.config.appearance.liquid_glass_enabled}
-        blur={8}
-        tint={0.88}
-        className="flex items-center gap-0.5 rounded-2xl px-1.5 py-1"
+      <AdaptiveGlassButtonGroup
+        glassEnabled={ctx.config.appearance.liquid_glass_enabled}
+        material="clear"
+        size="sm"
+        aria-label="表格操作工具栏"
       >
-        <button
-          type="button"
+        <AdaptiveGlassButtonGroupItem
+          reveal="表头"
           title="切换表头行"
           onClick={() => editor.chain().focus().toggleHeaderRow().run()}
-          className={btnCls}
         >
           <TableProperties className="h-3.5 w-3.5" />
-          <span>表头</span>
-        </button>
+        </AdaptiveGlassButtonGroupItem>
 
-        <span className="mx-0.5 h-3.5 w-px bg-black/10 dark:bg-white/15" />
+        <AdaptiveGlassButtonGroupSeparator />
 
-        <button
-          type="button"
+        <AdaptiveGlassButtonGroupItem
           title="在上方插入行"
+          aria-label="上方插行"
           onClick={() => editor.chain().focus().addRowBefore().run()}
-          className={btnCls}
+          className="px-0"
         >
           <ArrowUpToLine className="h-3.5 w-3.5" />
-        </button>
-        <button
-          type="button"
+        </AdaptiveGlassButtonGroupItem>
+        <AdaptiveGlassButtonGroupItem
           title="在下方插入行"
+          aria-label="下方插行"
           onClick={() => editor.chain().focus().addRowAfter().run()}
-          className={btnCls}
+          className="px-0"
         >
           <ArrowDownToLine className="h-3.5 w-3.5" />
-        </button>
-        <button
-          type="button"
+        </AdaptiveGlassButtonGroupItem>
+        <AdaptiveGlassButtonGroupItem
           title="删除当前行"
+          aria-label="删除当前行"
           onClick={() => editor.chain().focus().deleteRow().run()}
-          className={btnCls}
+          className="px-0 text-red-600 dark:text-red-400"
         >
-          <Rows3 className="h-3.5 w-3.5 text-rose-500" />
-        </button>
+          <Rows3 className="h-3.5 w-3.5" />
+        </AdaptiveGlassButtonGroupItem>
 
-        <span className="mx-0.5 h-3.5 w-px bg-black/10 dark:bg-white/15" />
+        <AdaptiveGlassButtonGroupSeparator />
 
-        <button
-          type="button"
+        <AdaptiveGlassButtonGroupItem
           title="在左侧插入列"
+          aria-label="左侧插列"
           onClick={() => editor.chain().focus().addColumnBefore().run()}
-          className={btnCls}
+          className="px-0"
         >
           <ArrowLeftToLine className="h-3.5 w-3.5" />
-        </button>
-        <button
-          type="button"
+        </AdaptiveGlassButtonGroupItem>
+        <AdaptiveGlassButtonGroupItem
           title="在右侧插入列"
+          aria-label="右侧插列"
           onClick={() => editor.chain().focus().addColumnAfter().run()}
-          className={btnCls}
+          className="px-0"
         >
           <ArrowRightToLine className="h-3.5 w-3.5" />
-        </button>
-        <button
-          type="button"
+        </AdaptiveGlassButtonGroupItem>
+        <AdaptiveGlassButtonGroupItem
           title="删除当前列"
+          aria-label="删除当前列"
           onClick={() => editor.chain().focus().deleteColumn().run()}
-          className={btnCls}
+          className="px-0 text-red-600 dark:text-red-400"
         >
-          <Columns3 className="h-3.5 w-3.5 text-rose-500" />
-        </button>
+          <Columns3 className="h-3.5 w-3.5" />
+        </AdaptiveGlassButtonGroupItem>
 
-        <span className="mx-0.5 h-3.5 w-px bg-black/10 dark:bg-white/15" />
+        <AdaptiveGlassButtonGroupSeparator />
 
-        <button
-          type="button"
+        <AdaptiveGlassButtonGroupItem
+          reveal="删表"
           title="删除整个表格"
           onClick={() => editor.chain().focus().deleteTable().run()}
-          className="inline-flex items-center rounded-lg p-1 text-rose-500 hover:bg-rose-500/12"
+          className="text-red-600 dark:text-red-400"
         >
           <Trash2 className="h-3.5 w-3.5" />
-        </button>
-      </FloatingGlassSurface>
+        </AdaptiveGlassButtonGroupItem>
+      </AdaptiveGlassButtonGroup>
     </div>
   )
 }

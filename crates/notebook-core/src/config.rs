@@ -11,9 +11,9 @@ use crate::id::new_short_id;
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ThemeMode {
+    #[default]
     Light,
     Dark,
-    #[default]
     System,
 }
 
@@ -62,7 +62,7 @@ pub struct AppearanceConfig {
 impl Default for AppearanceConfig {
     fn default() -> Self {
         Self {
-            theme: ThemeMode::System,
+            theme: ThemeMode::Light,
             font_family: "system-ui".to_string(),
             code_font_family: "JetBrains Mono".to_string(),
             math_scale: 1.05,

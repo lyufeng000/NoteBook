@@ -33,7 +33,7 @@ pub fn soft_delete_page(
 
     for pid in &target_ids {
         tx.execute(
-            "UPDATE pages SET deleted_at = ?1, pinned = 0, updated_at = ?1 WHERE id = ?2",
+            "UPDATE pages SET deleted_at = ?1, updated_at = ?1 WHERE id = ?2",
             params![now, pid],
         )?;
         delete_page_fts(&tx, pid)?;
@@ -76,7 +76,7 @@ pub fn soft_delete_group(
 
     for pid in &active_page_ids {
         tx.execute(
-            "UPDATE pages SET deleted_at = ?1, pinned = 0, updated_at = ?1 WHERE id = ?2",
+            "UPDATE pages SET deleted_at = ?1, updated_at = ?1 WHERE id = ?2",
             params![now, pid],
         )?;
         delete_page_fts(&tx, pid)?;

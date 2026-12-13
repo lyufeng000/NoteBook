@@ -158,7 +158,6 @@ pub fn run_page(
             parent,
             group,
             icon,
-            pin,
             full_width,
             markdown_file,
             markdown,
@@ -196,7 +195,6 @@ pub fn run_page(
                 parent_id,
                 sort_order: None,
                 icon: icon.clone(),
-                pinned: Some(*pin),
                 full_width: Some(*full_width),
             })?;
 
@@ -273,8 +271,6 @@ pub fn run_page(
             name,
             icon,
             clear_icon,
-            pin,
-            unpin,
             full_width,
             standard_width,
             expected_version,
@@ -282,13 +278,11 @@ pub fn run_page(
             if name.is_none()
                 && icon.is_none()
                 && !clear_icon
-                && !pin
-                && !unpin
                 && !full_width
                 && !standard_width
             {
                 return Err(CliError::Validation(
-                    "Specify at least one field to update (--name, --icon, --clear-icon, --pin/--unpin, --full-width/--standard-width)".into(),
+                    "Specify at least one field to update (--name, --icon, --clear-icon, --full-width/--standard-width)".into(),
                 ));
             }
 
@@ -297,13 +291,6 @@ pub fn run_page(
                 Some(None)
             } else {
                 icon.as_ref().map(|v| Some(v.clone()))
-            };
-            let pinned_update = if *pin {
-                Some(true)
-            } else if *unpin {
-                Some(false)
-            } else {
-                None
             };
             let full_width_update = if *full_width {
                 Some(true)
@@ -318,7 +305,6 @@ pub fn run_page(
                 UpdatePageInput {
                     name: name.clone(),
                     icon: icon_update,
-                    pinned: pinned_update,
                     full_width: full_width_update,
                     sort_order: None,
                     expected_version: *expected_version,

@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { createPortal } from 'react-dom'
 import { InputRule, Node, mergeAttributes } from '@tiptap/core'
 import { NodeViewWrapper, ReactNodeViewRenderer, type NodeViewProps } from '@tiptap/react'
 import { Plugin, PluginKey, TextSelection } from '@tiptap/pm/state'
@@ -7,7 +8,14 @@ import { Check, Copy, Sigma, Trash2 } from 'lucide-react'
 import { matchesShortcut } from '@/lib/shortcuts'
 import { generateShortId } from '@/lib/utils'
 import { useEditorContext } from '../EditorContext'
-import { FloatingGlassSurface } from '../FloatingGlassSurface'
+import {
+  AdaptiveGlassButton,
+  AdaptiveGlassButtonGroup,
+  AdaptiveGlassButtonGroupItem,
+  AdaptiveGlassButtonGroupSeparator,
+  AdaptiveGlassInput,
+  FloatingGlassSurface,
+} from '../FloatingGlassSurface'
 
 // Shared mutable ref updated by NoteEditor so auto-pair & custom shortcut respond live to config changes
 export const mathEditorRuntimeConfig = {
@@ -48,10 +56,12 @@ const inlineMathPluginKey = new PluginKey('nbInlineMathAutoPair')
 
 function InlineMathNodeView({ node, updateAttributes, editor, getPos, selected, deleteNode }: NodeViewProps) {
   const ctx = useEditorContext()
+  const glassEnabled = ctx.config.appearance.liquid_glass_enabled
   const latex = String(node.attrs.latex ?? '')
   const [editing, setEditing] = useState(() => latex.length === 0)
   const [draft, setDraft] = useState(latex)
-  const inputRef = useRef<HTMLInputElement>(null)
+  const [popoverCoords, setPopoverCoords] = useState<{ x: number; y: number } | null>(null)
+  const popoverRef = useRef<HTMLDivElement>(null)
   const wrapRef = useRef<HTMLSpanElement>(null)
 
   useEffect(() => {
@@ -59,12 +69,22 @@ function InlineMathNodeView({ node, updateAttributes, editor, getPos, selected, 
   }, [latex])
 
   useEffect(() => {
-    if (editing) {
-      requestAnimationFrame(() => {
-        inputRef.current?.focus()
-        inputRef.current?.select()
-      })
+    if (!editing) {
+      setPopoverCoords(null)
+      return
     }
+    const updateCoords = () => {
+      const rect = wrapRef.current?.getBoundingClientRect()
+      if (!rect) return
+      const w = 336
+      const x = Math.max(12, Math.min(window.innerWidth - w - 12, rect.left))
+      const y = rect.bottom + 8 + 180 < window.innerHeight ? rect.bottom + 8 : Math.max(12, rect.top - 180)
+      setPopoverCoords({ x, y })
+    }
+    updateCoords()
+    requestAnimationFrame(() => {
+      popoverRef.current?.querySelector<HTMLInputElement>('input')?.focus()
+    })
   }, [editing])
 
   const commit = useCallback(
@@ -95,7 +115,12 @@ function InlineMathNodeView({ node, updateAttributes, editor, getPos, selected, 
   useEffect(() => {
     if (!editing) return
     const handleOutside = (e: MouseEvent) => {
-      if (wrapRef.current && !wrapRef.current.contains(e.target as globalThis.Node)) {
+      const target = e.target as globalThis.Node
+      if (
+        wrapRef.current &&
+        !wrapRef.current.contains(target) &&
+        (!popoverRef.current || !popoverRef.current.contains(target))
+      ) {
         commit(draft, false)
       }
     }
@@ -138,70 +163,73 @@ function InlineMathNodeView({ node, updateAttributes, editor, getPos, selected, 
         )}
       </span>
 
-      {editing && (
-        <div
-          className="absolute left-0 top-full z-50 mt-1.5"
-          onMouseDown={(e) => e.stopPropagation()}
-        >
-          <FloatingGlassSurface
-            enabled={ctx.config.appearance.liquid_glass_enabled}
-            className="w-80 p-2.5"
+      {editing &&
+        popoverCoords &&
+        createPortal(
+          <div
+            ref={popoverRef}
+            style={{ position: 'fixed', left: `${popoverCoords.x}px`, top: `${popoverCoords.y}px`, zIndex: 70 }}
+            onMouseDown={(e) => e.stopPropagation()}
           >
-            <div className="mb-1.5 flex items-center justify-between text-[11px] text-neutral-500 dark:text-neutral-400">
-              <span className="inline-flex items-center gap-1 font-medium">
-                <Sigma className="h-3.5 w-3.5" /> 行内 LaTeX 公式
-              </span>
-              <span>Enter 确认 · Esc 取消</span>
-            </div>
-            <input
-              ref={inputRef}
-              type="text"
-              value={draft}
-              onChange={(e) => {
-                setDraft(e.target.value)
-                updateAttributes({ latex: e.target.value })
-              }}
-              onKeyDown={(e) => {
-                e.stopPropagation()
-                if (e.key === 'Enter') {
-                  e.preventDefault()
-                  commit(draft, true)
-                } else if (e.key === 'Escape') {
-                  e.preventDefault()
-                  commit(draft, true)
-                }
-              }}
-              placeholder="例如: x_0, \\frac{a}{b}, \\alpha + \\beta"
-              className="w-full rounded-lg border border-neutral-300/80 bg-white/80 px-2.5 py-1.5 font-mono text-xs text-neutral-900 outline-none focus:border-blue-500 dark:border-neutral-700 dark:bg-neutral-900/90 dark:text-neutral-100"
-            />
-            <div className="mt-2 flex min-h-8 items-center justify-between rounded-lg bg-black/[0.03] px-2.5 py-1.5 dark:bg-white/[0.05]">
-              <div className="min-w-0 flex-1 overflow-x-auto text-sm">
-                {rendered.html ? (
-                  <span dangerouslySetInnerHTML={{ __html: rendered.html }} />
-                ) : (
-                  <span className="text-xs text-neutral-400">实时预览</span>
-                )}
+            <FloatingGlassSurface
+              enabled={glassEnabled}
+              blur={4}
+              className="w-[336px] p-3"
+            >
+              <div className="mb-2 flex items-center justify-between text-[11px] opacity-75">
+                <span className="inline-flex items-center gap-1 font-medium">
+                  <Sigma className="h-3.5 w-3.5 text-[var(--nb-accent)]" /> 行内 LaTeX 公式
+                </span>
+                <span className="nb-glass-chip rounded-md px-1.5 py-0.5 text-[10px]">Enter · Esc</span>
               </div>
-              <button
-                type="button"
-                title="删除公式"
-                onClick={() => {
-                  setEditing(false)
-                  deleteNode()
+              <AdaptiveGlassInput
+                glassEnabled={glassEnabled}
+                size="sm"
+                value={draft}
+                onValueChange={(v) => {
+                  setDraft(v)
+                  updateAttributes({ latex: v })
                 }}
-                className="ml-2 rounded p-1 text-neutral-400 hover:bg-rose-500/10 hover:text-rose-500"
-              >
-                <Trash2 className="h-3.5 w-3.5" />
-              </button>
-            </div>
-            {rendered.hasError && (
-              <div className="mt-1 text-[11px] text-rose-500">
-                LaTeX 语法未完成或有误，已启用温和容错预览
+                onKeyDown={(e) => {
+                  e.stopPropagation()
+                  if (e.key === 'Enter' || e.key === 'Escape') {
+                    e.preventDefault()
+                    commit(draft, true)
+                  }
+                }}
+                placeholder="例如: x_0, \frac{a}{b}, \alpha + \beta"
+                className="w-full"
+                inputClassName="font-mono text-xs"
+              />
+              <div className="mt-2.5 flex min-h-8 items-center justify-between rounded-xl border border-current/10 bg-black/[0.03] px-2.5 py-1.5 dark:bg-white/[0.06]">
+                <div className="min-w-0 flex-1 overflow-x-auto text-sm">
+                  {rendered.html ? (
+                    <span dangerouslySetInnerHTML={{ __html: rendered.html }} />
+                  ) : (
+                    <span className="text-xs opacity-60">实时预览</span>
+                  )}
+                </div>
+                <button
+                  type="button"
+                  title="删除公式"
+                  onClick={() => {
+                    setEditing(false)
+                    deleteNode()
+                  }}
+                  className="ml-2 cursor-pointer rounded-full p-1 opacity-65 transition-colors hover:bg-red-500/12 hover:text-red-600 hover:opacity-100 dark:hover:text-red-400"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                </button>
               </div>
-            )}
-          </FloatingGlassSurface>
-        </div>
-      )}
+              {rendered.hasError && (
+                <div className="mt-1.5 text-[11px] text-red-600 dark:text-red-400">
+                  LaTeX 语法未完成或有误，已启用温和容错预览
+                </div>
+              )}
+            </FloatingGlassSurface>
+          </div>,
+          document.body
+        )}
     </NodeViewWrapper>
   )
 }
@@ -412,9 +440,11 @@ const MATH_SNIPPETS = [
 
 function MathBlockNodeView({ node, updateAttributes, editor, selected, deleteNode }: NodeViewProps) {
   const ctx = useEditorContext()
+  const glassEnabled = ctx.config.appearance.liquid_glass_enabled
   const latex = String(node.attrs.latex ?? '')
   const blockId = typeof node.attrs.blockId === 'string' ? node.attrs.blockId : undefined
   const [editing, setEditing] = useState(() => latex.trim().length === 0)
+  const [hovered, setHovered] = useState(false)
   const [draft, setDraft] = useState(latex)
   const [copied, setCopied] = useState(false)
   const textareaRef = useRef<HTMLTextAreaElement>(null)
@@ -469,6 +499,8 @@ function MathBlockNodeView({ node, updateAttributes, editor, selected, deleteNod
       data-type="math-block"
       data-block-id={blockId}
       data-latex={latex}
+      onMouseEnter={() => setHovered(true)}
+      onMouseLeave={() => setHovered(false)}
       className={`nb-math-block group ${selected ? 'is-selected' : ''} ${editing ? 'is-editing' : ''} ${rendered.hasError ? 'has-error' : ''}`}
       contentEditable={false}
     >
@@ -497,65 +529,84 @@ function MathBlockNodeView({ node, updateAttributes, editor, selected, deleteNod
           </div>
         )}
 
-        <div className="nb-math-block-hover-actions" onClick={(e) => e.stopPropagation()}>
-          <button
-            type="button"
-            onClick={handleCopy}
-            title="复制 LaTeX 源码"
-            className="rounded-md px-1.5 py-1 text-[11px] text-neutral-500 hover:bg-black/6 hover:text-neutral-900 dark:text-neutral-400 dark:hover:bg-white/10 dark:hover:text-white"
+        {(hovered || editing) && (
+          <div
+            className="nb-math-block-hover-actions"
+            style={{ opacity: 1 }}
+            onClick={(e) => e.stopPropagation()}
           >
-            {copied ? <Check className="h-3.5 w-3.5 text-emerald-500" /> : <Copy className="h-3.5 w-3.5" />}
-          </button>
-          <button
-            type="button"
-            onClick={() => setEditing((v) => !v)}
-            className="rounded-md px-2 py-0.5 text-[11px] font-medium text-neutral-500 hover:bg-black/6 hover:text-neutral-900 dark:text-neutral-400 dark:hover:bg-white/10 dark:hover:text-white"
-          >
-            {editing ? '完成' : '编辑源码'}
-          </button>
-        </div>
+            <AdaptiveGlassButtonGroup
+              glassEnabled={glassEnabled}
+              material="clear"
+              size="sm"
+              aria-label="公式块操作"
+            >
+              <AdaptiveGlassButtonGroupItem
+                title="复制 LaTeX 源码"
+                aria-label="复制公式源码"
+                onClick={handleCopy}
+                className="px-0"
+              >
+                {copied ? (
+                  <Check key="ok" className="h-3.5 w-3.5 text-emerald-500" />
+                ) : (
+                  <Copy key="cp" className="h-3.5 w-3.5" />
+                )}
+              </AdaptiveGlassButtonGroupItem>
+              <AdaptiveGlassButtonGroupSeparator />
+              <AdaptiveGlassButtonGroupItem
+                active={editing}
+                onClick={() => setEditing((v) => !v)}
+              >
+                {editing ? '完成' : '编辑源码'}
+              </AdaptiveGlassButtonGroupItem>
+            </AdaptiveGlassButtonGroup>
+          </div>
+        )}
       </div>
 
       {rendered.hasError && (
-        <div className="px-3 pb-1.5 text-center text-[11px] text-rose-500">
+        <div className="px-3 pb-1.5 text-center text-[11px] text-[var(--nb-danger)]">
           公式语法存在未闭合或无法识别的命令，已使用温和容错标红显示（不会中断页面渲染）
         </div>
       )}
 
       {editing && (
         <div className="nb-math-editor-drawer" onMouseDown={(e) => e.stopPropagation()}>
-          <div className="mb-1.5 flex flex-wrap items-center justify-between gap-1.5">
-            <div className="flex flex-wrap items-center gap-1">
+          <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-1.5">
               {MATH_SNIPPETS.map((s) => (
                 <button
                   key={s.label}
                   type="button"
                   onClick={() => insertSnippet(s.code)}
-                  className="rounded-md border border-neutral-200/80 bg-white/70 px-1.5 py-0.5 text-[11px] text-neutral-600 transition-colors hover:border-blue-400 hover:text-blue-600 dark:border-neutral-700 dark:bg-neutral-800/80 dark:text-neutral-300 dark:hover:border-blue-500 dark:hover:text-blue-400"
+                  className="nb-glass-chip h-6 cursor-pointer rounded-full px-2.5 text-[11px] font-medium text-[var(--nb-text-secondary)] transition-colors hover:border-[var(--nb-accent)] hover:text-[var(--nb-accent)]"
                 >
                   {s.label}
                 </button>
               ))}
             </div>
-            <div className="flex items-center gap-1.5">
+            <div className="flex items-center gap-2">
               <button
                 type="button"
                 onClick={() => deleteNode()}
                 title="删除公式块"
-                className="rounded-md p-1 text-neutral-400 hover:bg-rose-500/10 hover:text-rose-500"
+                className="nb-glass-micro flex h-7 w-7 cursor-pointer items-center justify-center rounded-full text-[var(--nb-muted)] hover:bg-red-500/12 hover:text-red-600 dark:hover:text-red-400"
               >
                 <Trash2 className="h-3.5 w-3.5" />
               </button>
-              <button
-                type="button"
+              <AdaptiveGlassButton
+                glassEnabled={glassEnabled}
+                material="tinted"
+                size="sm"
                 onClick={() => {
                   setEditing(false)
                   editor.commands.focus()
                 }}
-                className="rounded-md bg-blue-600 px-2.5 py-0.5 text-xs font-medium text-white hover:bg-blue-500"
+                className="h-8 bg-blue-600 px-3.5 text-xs text-white"
               >
                 完成 (Ctrl+Enter)
-              </button>
+              </AdaptiveGlassButton>
             </div>
           </div>
 
@@ -580,7 +631,7 @@ function MathBlockNodeView({ node, updateAttributes, editor, selected, deleteNod
               }
             }}
             placeholder="输入 LaTeX 公式源码，例如：\sum_{n=1}^{\infty} \frac{1}{n^2} = \frac{\pi^2}{6}"
-            className="w-full resize-y rounded-lg border border-neutral-300/90 bg-white px-3 py-2 font-mono text-xs leading-relaxed text-neutral-900 outline-none focus:border-blue-500 dark:border-neutral-700 dark:bg-neutral-950 dark:text-neutral-100"
+            className="w-full resize-y rounded-xl border border-[var(--nb-border)] bg-[var(--nb-bg)] px-3 py-2 font-mono text-xs leading-relaxed text-[var(--nb-text)] outline-none focus:border-[var(--nb-accent)]"
           />
         </div>
       )}

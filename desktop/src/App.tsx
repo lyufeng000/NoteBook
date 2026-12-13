@@ -1,7 +1,9 @@
+import { Plus } from 'lucide-react'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { setGlassTempo } from '@/components/liquid-glass/engine'
 import { GlassToaster, toast } from '@/components/liquid-glass/glass-toast'
 import { EditorHost } from '@/components/layout/EditorHost'
+import { AdaptiveGlassButton } from '@/components/layout/GlassSurface'
 import { GlobalSearchModal } from '@/components/layout/GlobalSearchModal'
 import { PageFindBar } from '@/components/layout/PageFindBar'
 import { PageHeader, PageTitleBanner } from '@/components/layout/PageHeader'
@@ -41,10 +43,37 @@ interface FallbackToastItem {
 }
 
 const DEFAULT_APP_INFO: AppInfo = {
-  version: '0.1.0',
+  version: '0.1.1',
   update_endpoint:
     'https://github.com/lyufeng000/NoteBook/releases/latest/download/latest.json',
   repo_url: 'https://github.com/lyufeng000/NoteBook',
+}
+
+const LAYOUT_STORAGE_KEY = 'notebook_ui_layout_v1'
+
+interface PersistedLayout {
+  sidebarOpen: boolean
+  sidebarWidth: number
+  tocOpen: boolean
+}
+
+function loadPersistedLayout(): PersistedLayout {
+  const defaults: PersistedLayout = { sidebarOpen: true, sidebarWidth: 264, tocOpen: true }
+  try {
+    const raw = typeof localStorage !== 'undefined' ? localStorage.getItem(LAYOUT_STORAGE_KEY) : null
+    if (!raw) return defaults
+    const parsed = JSON.parse(raw) as Partial<PersistedLayout>
+    return {
+      sidebarOpen: typeof parsed.sidebarOpen === 'boolean' ? parsed.sidebarOpen : defaults.sidebarOpen,
+      sidebarWidth:
+        typeof parsed.sidebarWidth === 'number' && parsed.sidebarWidth >= 200 && parsed.sidebarWidth <= 380
+          ? parsed.sidebarWidth
+          : defaults.sidebarWidth,
+      tocOpen: typeof parsed.tocOpen === 'boolean' ? parsed.tocOpen : defaults.tocOpen,
+    }
+  } catch {
+    return defaults
+  }
 }
 
 function resolveSystemDark(): boolean {
@@ -61,10 +90,11 @@ export function App() {
   const [loadingPage, setLoadingPage] = useState(false)
   const [savingState, setSavingState] = useState<'idle' | 'saving' | 'saved' | 'error'>('idle')
 
-  // Layout state (pure DOM skeleton)
-  const [sidebarOpen, setSidebarOpen] = useState(true)
-  const [sidebarWidth, setSidebarWidth] = useState(264)
-  const [tocOpen, setTocOpen] = useState(true)
+  // Layout state (pure DOM skeleton, persisted across restarts)
+  const initialLayout = useMemo(loadPersistedLayout, [])
+  const [sidebarOpen, setSidebarOpen] = useState(initialLayout.sidebarOpen)
+  const [sidebarWidth, setSidebarWidth] = useState(initialLayout.sidebarWidth)
+  const [tocOpen, setTocOpen] = useState(initialLayout.tocOpen)
   const [tocItems, setTocItems] = useState<TocItem[]>([])
   const [activeTocBlockId, setActiveTocBlockId] = useState<string | null>(null)
   const [allExpandedHint, setAllExpandedHint] = useState(false)
@@ -119,24 +149,37 @@ export function App() {
   }, [config.appearance.theme, systemDark])
 
   const glassEnabled = config.appearance.liquid_glass_enabled
+  const glassEnabledRef = useRef(glassEnabled)
+  glassEnabledRef.current = glassEnabled
 
-  const notify = useCallback(
-    (message: string, variant: NotifyVariant = 'info') => {
-      if (glassEnabled) {
-        if (variant === 'success') toast.success(message)
-        else if (variant === 'error') toast.error(message)
-        else if (variant === 'warning') toast.warning(message)
-        else toast.info(message)
-        return
+  const notify = useCallback((message: string, variant: NotifyVariant = 'info') => {
+    if (glassEnabledRef.current) {
+      if (variant === 'success') toast.success(message)
+      else if (variant === 'error') toast.error(message)
+      else if (variant === 'warning') toast.warning(message)
+      else toast.info(message)
+      return
+    }
+    const id = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`
+    setFallbackToasts((prev) => [...prev.slice(-3), { id, message, variant }])
+    window.setTimeout(() => {
+      setFallbackToasts((prev) => prev.filter((t) => t.id !== id))
+    }, 3200)
+  }, [])
+
+  // Persist sidebar & right TOC collapse state across reloads/restarts
+  useEffect(() => {
+    try {
+      if (typeof localStorage !== 'undefined') {
+        localStorage.setItem(
+          LAYOUT_STORAGE_KEY,
+          JSON.stringify({ sidebarOpen, sidebarWidth, tocOpen })
+        )
       }
-      const id = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`
-      setFallbackToasts((prev) => [...prev.slice(-3), { id, message, variant }])
-      window.setTimeout(() => {
-        setFallbackToasts((prev) => prev.filter((t) => t.id !== id))
-      }, 3200)
-    },
-    [glassEnabled]
-  )
+    } catch {
+      // ignore storage errors
+    }
+  }, [sidebarOpen, sidebarWidth, tocOpen])
 
   // Listen to OS dark mode changes
   useEffect(() => {
@@ -147,11 +190,12 @@ export function App() {
     return () => mq.removeEventListener('change', onChange)
   }, [])
 
-  // Sync theme, reduced motion & CSS variables onto document root
+  // Sync theme, glass toggle, reduced motion & CSS variables onto document root
   useEffect(() => {
     const root = document.documentElement
     root.classList.toggle('dark', resolvedTheme === 'dark')
     root.classList.toggle('nb-reduced-motion', config.appearance.reduced_motion)
+    root.dataset.nbGlass = config.appearance.liquid_glass_enabled ? 'on' : 'off'
     setGlassTempo(config.appearance.reduced_motion ? 'quick' : 'default')
 
     const lineHeight =
@@ -331,8 +375,11 @@ export function App() {
     }
   }, [updateInstalling, notify])
 
-  // Initial bootstrap: load config + app info + workspace tree + open first page
+  // Initial bootstrap: runs strictly once on mount
+  const bootstrappedRef = useRef(false)
   useEffect(() => {
+    if (bootstrappedRef.current) return
+    bootstrappedRef.current = true
     let alive = true
     void (async () => {
       try {
@@ -344,7 +391,7 @@ export function App() {
         if (!alive) return
         setConfig(cfg)
         setAppInfo(info)
-        const firstPage = tree.pages.find((p) => p.pinned) ?? tree.pages[0]
+        const firstPage = tree.pages[0]
         if (firstPage) {
           setActivePageId(firstPage.id)
           setHistory([firstPage.id])
@@ -525,6 +572,14 @@ export function App() {
     }
   }, [config.shortcuts, settingsOpen, goBack, goForward, allExpandedHint])
 
+  // Clear TOC immediately whenever no page is open (e.g. after deleting last page/group)
+  useEffect(() => {
+    if (!activePageDetail) {
+      setTocItems([])
+      setActiveTocBlockId(null)
+    }
+  }, [activePageDetail])
+
   // Lightweight TOC scroll spy on center reading container
   useEffect(() => {
     const scroller = mainScrollRef.current
@@ -679,6 +734,8 @@ export function App() {
       else {
         setActivePageId(null)
         setActivePageDetail(null)
+        setTocItems([])
+        setActiveTocBlockId(null)
       }
     }
     notify('分组已移入回收站（30 天内可恢复）', 'info')
@@ -721,12 +778,6 @@ export function App() {
     setActivePageDetail((prev) => (prev ? { ...prev, page: updated } : prev))
   }
 
-  const handleTogglePinPage = async (id: string, pinned: boolean) => {
-    const updated = await notebookApi.updatePage({ id, pinned })
-    setPages((prev) => prev.map((p) => (p.id === id ? updated : p)))
-    setActivePageDetail((prev) => (prev && prev.page.id === id ? { ...prev, page: updated } : prev))
-  }
-
   const handleToggleFullWidth = async () => {
     if (!activePageDetail) return
     const next = !activePageDetail.page.full_width
@@ -747,6 +798,8 @@ export function App() {
       else {
         setActivePageId(null)
         setActivePageDetail(null)
+        setTocItems([])
+        setActiveTocBlockId(null)
       }
     }
     notify('页面已移入回收站（30 天内可恢复）', 'info')
@@ -864,6 +917,7 @@ export function App() {
         <>
           <Sidebar
             width={sidebarWidth}
+            glassEnabled={glassEnabled}
             groups={groups}
             pages={pages}
             activePageId={activePageId}
@@ -878,7 +932,6 @@ export function App() {
               await handleCreatePage(groupId, parentId ?? null)
             }}
             onRenamePage={handleRenamePage}
-            onTogglePinPage={handleTogglePinPage}
             onDeletePage={handleDeletePage}
             onMovePage={handleMovePage}
             onOpenSearch={() => setSearchOpen(true)}
@@ -904,8 +957,10 @@ export function App() {
           page={activePageDetail?.page ?? null}
           group={activeGroup}
           breadcrumbs={activeBreadcrumbs}
+          glassEnabled={glassEnabled}
           sidebarOpen={sidebarOpen}
           tocOpen={tocOpen}
+          tocShortcutLabel={formatShortcutDisplay(config.shortcuts.toggle_toc)}
           canGoBack={canGoBack}
           canGoForward={canGoForward}
           savingState={savingState}
@@ -914,10 +969,6 @@ export function App() {
           onGoBack={goBack}
           onGoForward={goForward}
           onNavigatePage={(id) => void navigateToPage(id)}
-          onTogglePin={() =>
-            activePageDetail &&
-            void handleTogglePinPage(activePageDetail.page.id, !activePageDetail.page.pinned)
-          }
           onToggleFullWidth={() => void handleToggleFullWidth()}
           onExpandAll={() => {
             editorRef.current?.expandAll()
@@ -932,6 +983,7 @@ export function App() {
             setFindFocusSignal((n) => n + 1)
           }}
           onOpenSnapshots={() => setSnapshotsOpen(true)}
+          onOpenTransfer={() => setTransferOpen(true)}
         />
 
         {/* Floating In-page Find Bar (Liquid Glass) */}
@@ -968,6 +1020,7 @@ export function App() {
             >
               <PageTitleBanner
                 page={activePageDetail.page}
+                glassEnabled={glassEnabled}
                 onRename={(name) => handleRenamePage(activePageDetail.page.id, name)}
                 onChangeIcon={handleChangePageIcon}
                 onFocusEditor={() => editorRef.current?.focus('start')}
@@ -994,30 +1047,41 @@ export function App() {
               />
             </div>
           ) : (
-            <div className="flex h-full flex-col items-center justify-center gap-3 text-center">
-              <p className="text-sm text-[var(--nb-muted)]">当前尚无打开的页面</p>
+            <div className="nb-empty-ambient flex h-full flex-col items-center justify-center gap-4 text-center">
+              <div className="space-y-1">
+                <p className="text-[15px] font-medium text-[var(--nb-text)]">当前尚无打开的页面</p>
+                <p className="text-xs text-[var(--nb-muted)]">
+                  纯本地单文件存储 · 支持 LaTeX 公式、多层折叠标题与自定义 HTML 挂载
+                </p>
+              </div>
               {groups[0] && (
-                <button
-                  type="button"
+                <AdaptiveGlassButton
+                  glassEnabled={glassEnabled}
+                  material="tinted"
+                  size="md"
+                  pull={true}
+                  icon={<Plus className="size-4" />}
+                  iconPosition="start"
                   onClick={() => void handleCreatePage(groups[0].id, null)}
-                  className="cursor-pointer rounded-full bg-[var(--nb-accent)] px-4 py-2 text-xs font-medium text-white hover:brightness-110"
+                  className="bg-blue-600 text-white hover:brightness-105"
                 >
-                  + 新建笔记页面
-                </button>
+                  新建笔记页面
+                </AdaptiveGlassButton>
               )}
             </div>
           )}
         </main>
       </div>
 
-      {/* Column 3: Right Pure DOM TOC Outline */}
-      {tocOpen && (
-        <TocSidebar
-          items={tocItems}
-          activeBlockId={activeTocBlockId}
-          onSelectHeading={(item) => void handleSelectTocHeading(item)}
-        />
-      )}
+      {/* Column 3: Right Pure DOM TOC Outline (collapsible & smoothly animated) */}
+      <TocSidebar
+        open={tocOpen}
+        glassEnabled={glassEnabled}
+        items={tocItems}
+        activeBlockId={activeTocBlockId}
+        onSelectHeading={(item) => void handleSelectTocHeading(item)}
+        onCollapse={() => setTocOpen(false)}
+      />
 
       {/* ==================================================================== */}
       {/* Liquid Glass Floating Overlays & Dialogs                             */}

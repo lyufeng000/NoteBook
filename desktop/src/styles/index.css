@@ -5,19 +5,36 @@
 
 :root {
   --nb-bg: #ffffff;
-  --nb-sidebar-bg: #f7f7f5;
-  --nb-surface: #f4f4f1;
-  --nb-surface-hover: #ecebe6;
-  --nb-surface-active: #e4e3dc;
-  --nb-text: #1b1d21;
-  --nb-text-secondary: #4b525e;
-  --nb-muted: #7a818f;
-  --nb-border: #e7e6e1;
+  --nb-sidebar-bg: #f4f6fa;
+  --nb-surface: #f2f4f8;
+  --nb-surface-hover: #e9ecf3;
+  --nb-surface-active: #dfe6f4;
+  --nb-text: #161922;
+  --nb-text-secondary: #434b5c;
+  --nb-muted: #677084;
+  --nb-border: rgba(22, 28, 45, 0.09);
   --nb-accent: #2563eb;
-  --nb-accent-soft: rgba(37, 99, 235, 0.1);
+  --nb-accent-soft: rgba(37, 99, 235, 0.12);
   --nb-danger: #dc2626;
   --nb-highlight-bg: rgba(250, 204, 21, 0.38);
   --nb-highlight-active: rgba(249, 115, 22, 0.45);
+
+  /* Chrome ambient aura (applied strictly to shell chrome so clear Liquid Glass refracts rich depth; never over note paper) */
+  --nb-chrome-sidebar-bg:
+    radial-gradient(ellipse 115% 32% at 15% 0%, rgba(59, 130, 246, 0.14), transparent 72%),
+    radial-gradient(ellipse 95% 28% at 85% 100%, rgba(139, 92, 246, 0.1), transparent 72%),
+    linear-gradient(180deg, #f1f5fc 0%, #f6f7fa 52%, #f0f3fa 100%);
+  --nb-chrome-header-bg:
+    radial-gradient(ellipse 42% 160% at 8% 0%, rgba(59, 130, 246, 0.1), transparent 75%),
+    radial-gradient(ellipse 38% 160% at 92% 0%, rgba(99, 102, 241, 0.09), transparent 75%),
+    linear-gradient(180deg, rgba(247, 250, 255, 0.96) 0%, rgba(255, 255, 255, 0.94) 100%);
+  --nb-chrome-toc-bg:
+    radial-gradient(ellipse 110% 30% at 85% 0%, rgba(99, 102, 241, 0.12), transparent 72%),
+    radial-gradient(ellipse 90% 25% at 20% 100%, rgba(14, 165, 233, 0.08), transparent 72%),
+    linear-gradient(180deg, #f5f7fc 0%, #f8f9fc 100%);
+  --nb-empty-ambient:
+    radial-gradient(ellipse 46% 36% at 50% 44%, rgba(59, 130, 246, 0.11), transparent 70%),
+    radial-gradient(ellipse 34% 28% at 62% 54%, rgba(139, 92, 246, 0.08), transparent 72%);
 
   --nb-font-body: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei UI", sans-serif;
   --nb-font-code: "JetBrains Mono", "Cascadia Code", Consolas, monospace;
@@ -45,20 +62,37 @@
 }
 
 .dark {
-  --nb-bg: #18191c;
-  --nb-sidebar-bg: #121316;
-  --nb-surface: #202227;
-  --nb-surface-hover: #282b31;
-  --nb-surface-active: #30343c;
-  --nb-text: #e8eaed;
-  --nb-text-secondary: #b4bac5;
-  --nb-muted: #7e8594;
-  --nb-border: #272a30;
+  --nb-bg: #181a1f;
+  --nb-sidebar-bg: #12141a;
+  --nb-surface: #20232b;
+  --nb-surface-hover: #282c36;
+  --nb-surface-active: #2e3442;
+  --nb-text: #eef1f7;
+  --nb-text-secondary: #c2c8d6;
+  --nb-muted: #8c94a6;
+  --nb-border: rgba(255, 255, 255, 0.09);
   --nb-accent: #60a5fa;
-  --nb-accent-soft: rgba(96, 165, 250, 0.14);
+  --nb-accent-soft: rgba(96, 165, 250, 0.16);
   --nb-danger: #f87171;
   --nb-highlight-bg: rgba(234, 179, 8, 0.3);
   --nb-highlight-active: rgba(251, 146, 60, 0.5);
+
+  /* Restrained atmospheric luminance for dark chrome only (never over note reading paper) */
+  --nb-chrome-sidebar-bg:
+    radial-gradient(ellipse 125% 34% at 15% 0%, rgba(76, 138, 255, 0.22), transparent 72%),
+    radial-gradient(ellipse 100% 30% at 88% 100%, rgba(139, 92, 246, 0.16), transparent 72%),
+    linear-gradient(180deg, #151924 0%, #111319 52%, #141824 100%);
+  --nb-chrome-header-bg:
+    radial-gradient(ellipse 40% 170% at 10% 0%, rgba(76, 138, 255, 0.18), transparent 76%),
+    radial-gradient(ellipse 40% 170% at 90% 0%, rgba(129, 140, 248, 0.16), transparent 76%),
+    linear-gradient(180deg, rgba(25, 29, 39, 0.96) 0%, rgba(21, 23, 29, 0.95) 100%);
+  --nb-chrome-toc-bg:
+    radial-gradient(ellipse 120% 32% at 85% 0%, rgba(129, 140, 248, 0.18), transparent 72%),
+    radial-gradient(ellipse 95% 26% at 25% 100%, rgba(56, 189, 248, 0.12), transparent 72%),
+    linear-gradient(180deg, #151924 0%, #12141b 100%);
+  --nb-empty-ambient:
+    radial-gradient(ellipse 44% 34% at 50% 45%, rgba(76, 138, 255, 0.18), transparent 70%),
+    radial-gradient(ellipse 32% 28% at 60% 56%, rgba(139, 92, 246, 0.13), transparent 72%);
 
   --nb-tint-gray: #23262c;
   --nb-tint-brown: #2a2420;
@@ -73,22 +107,100 @@
   color-scheme: dark;
 }
 
-* {
-  box-sizing: border-box;
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+    margin: 0;
+    padding: 0;
+    overflow: hidden;
+    background-color: var(--nb-bg);
+    color: var(--nb-text);
+    font-family: var(--nb-font-body);
+    /* Preserve crisp DirectWrite horizontal strokes on Windows WebView2 (avoid thinning at 12-13px) */
+    -webkit-font-smoothing: auto;
+    text-rendering: optimizeLegibility;
+  }
 }
 
-html,
-body,
-#root {
-  height: 100%;
-  margin: 0;
-  padding: 0;
-  overflow: hidden;
-  background-color: var(--nb-bg);
-  color: var(--nb-text);
-  font-family: var(--nb-font-body);
-  -webkit-font-smoothing: antialiased;
-  -moz-osx-font-smoothing: grayscale;
+/* ============================================================================
+ * Shell Chrome Ambient Backdrops & Lightweight Pure-DOM List Helpers
+ * (Never override official `[data-glass-host]` WebGL2 components!)
+ * ============================================================================ */
+
+.nb-chrome-sidebar {
+  background: var(--nb-chrome-sidebar-bg);
+}
+
+.nb-chrome-header {
+  background: var(--nb-chrome-header-bg);
+}
+
+.nb-chrome-toc {
+  background: var(--nb-chrome-toc-bg);
+}
+
+.nb-empty-ambient {
+  background: var(--nb-empty-ambient);
+}
+
+html[data-nb-glass='off'] .nb-chrome-sidebar,
+html[data-nb-glass='off'] .nb-chrome-toc {
+  background: var(--nb-sidebar-bg);
+}
+
+html[data-nb-glass='off'] .nb-chrome-header {
+  background: var(--nb-bg);
+}
+
+html[data-nb-glass='off'] .nb-empty-ambient {
+  background: transparent;
+}
+
+/* Lightweight pure-DOM active highlight for sidebar pages & TOC headings */
+.nb-glass-active {
+  background: linear-gradient(180deg, rgba(59, 130, 246, 0.16) 0%, rgba(37, 99, 235, 0.1) 100%);
+  border: 1px solid rgba(37, 99, 235, 0.3);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.65);
+}
+
+.dark .nb-glass-active {
+  background: linear-gradient(180deg, rgba(96, 165, 250, 0.22) 0%, rgba(59, 130, 246, 0.12) 100%);
+  border: 1px solid rgba(147, 197, 253, 0.36);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.2);
+}
+
+/* Lightweight hover micro-icon & badge chip (no WebGL canvas overhead on list rows) */
+.nb-glass-chip {
+  background: rgba(15, 23, 42, 0.06);
+  border: 1px solid rgba(15, 23, 42, 0.1);
+}
+
+.dark .nb-glass-chip {
+  background: rgba(255, 255, 255, 0.1);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+}
+
+.nb-glass-micro {
+  border: 1px solid transparent;
+  transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
+}
+
+.nb-glass-micro:hover:not(:disabled) {
+  background: rgba(15, 23, 42, 0.07);
+  border-color: rgba(15, 23, 42, 0.1);
+}
+
+.dark .nb-glass-micro:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.11);
+  border-color: rgba(255, 255, 255, 0.16);
+}
+
+html[data-nb-glass='off'] .nb-glass-active {
+  background: var(--nb-accent-soft);
+  border-color: transparent;
+  box-shadow: none;
 }
 
 /* Reduced motion override from Settings */

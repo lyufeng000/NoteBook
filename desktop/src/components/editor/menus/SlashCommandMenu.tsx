@@ -578,18 +578,19 @@ export function SlashCommandMenu({ editor }: SlashCommandMenuProps) {
     >
       <FloatingGlassSurface
         enabled={ctx.config.appearance.liquid_glass_enabled}
-        blur={10}
-        tint={0.88}
-        className="w-[300px] overflow-hidden p-1.5"
+        blur={4}
+        className="w-[316px] overflow-hidden p-2"
       >
-        <div className="flex items-center justify-between border-b border-black/6 px-2.5 pb-1.5 pt-1 text-[11px] text-neutral-500 dark:border-white/10 dark:text-neutral-400">
-          <span>插入块 {slash.query ? `· "${slash.query}"` : ''}</span>
-          <span>↑↓ 选择 · Enter 确认</span>
+        <div className="flex items-center justify-between border-b border-current/10 px-2.5 pb-1.5 pt-0.5 text-[11px] opacity-80">
+          <span className="font-medium">
+            插入块 {slash.query ? `· "${slash.query}"` : ''}
+          </span>
+          <span className="nb-glass-chip rounded-md px-1.5 py-0.5 text-[10px]">↑↓ · Enter</span>
         </div>
 
-        <div ref={listRef} className="mt-1 max-h-[300px] overflow-y-auto pr-0.5">
+        <div ref={listRef} className="nb-scroll mt-1 max-h-[310px] overflow-y-auto pr-0.5">
           {filtered.length === 0 ? (
-            <div className="px-3 py-5 text-center text-xs text-neutral-400">没有匹配的块类型</div>
+            <div className="px-3 py-5 text-center text-xs opacity-60">没有匹配的块类型</div>
           ) : (
             filtered.map((item, idx) => {
               const showCat = idx === 0 || filtered[idx - 1].category !== item.category
@@ -597,7 +598,7 @@ export function SlashCommandMenu({ editor }: SlashCommandMenuProps) {
               return (
                 <div key={item.id}>
                   {showCat && (
-                    <div className="px-2.5 pb-0.5 pt-2 text-[10px] font-semibold uppercase tracking-wider text-neutral-400">
+                    <div className="px-2.5 pb-0.5 pt-2 text-[10px] font-semibold uppercase tracking-wider opacity-55">
                       {item.category}
                     </div>
                   )}
@@ -606,18 +607,18 @@ export function SlashCommandMenu({ editor }: SlashCommandMenuProps) {
                     data-slash-idx={idx}
                     onMouseEnter={() => setSelectedIndex(idx)}
                     onClick={() => executeItem(item)}
-                    className={`flex w-full items-center gap-2.5 rounded-xl px-2.5 py-1.5 text-left transition-colors ${
+                    className={`flex w-full cursor-pointer items-center gap-2.5 rounded-xl px-2.5 py-1.5 text-left transition-colors ${
                       isSelected
-                        ? 'bg-blue-500/14 text-blue-700 dark:bg-blue-400/20 dark:text-blue-200'
-                        : 'hover:bg-black/5 dark:hover:bg-white/8'
+                        ? 'nb-glass-active text-[#1d4ed8] dark:text-[#bfdbfe]'
+                        : 'nb-glass-micro'
                     }`}
                   >
-                    <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-black/8 bg-white/70 dark:border-white/12 dark:bg-white/6">
+                    <span className="nb-glass-chip flex h-7 w-7 shrink-0 items-center justify-center rounded-lg">
                       {item.icon}
                     </span>
                     <span className="min-w-0 flex-1">
                       <span className="block truncate text-xs font-medium">{item.label}</span>
-                      <span className="block truncate text-[11px] text-neutral-500 dark:text-neutral-400">
+                      <span className="block truncate text-[11px] opacity-65">
                         {item.description}
                       </span>
                     </span>

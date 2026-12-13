@@ -344,7 +344,7 @@ function ToggleSummaryView({ editor, getPos, node }: NodeViewProps) {
         onClick={handleToggle}
         aria-expanded={!collapsed}
         aria-label={collapsed ? '展开折叠块' : '收起折叠块'}
-        className={`nb-toggle-chevron ${collapsed ? '' : 'is-open'}`}
+        className={`nb-toggle-chevron nb-glass-micro ${collapsed ? '' : 'is-open'}`}
       >
         {isLoading ? (
           <Loader2 className="h-3.5 w-3.5 animate-spin text-blue-500" />
@@ -369,7 +369,7 @@ function ToggleSummaryView({ editor, getPos, node }: NodeViewProps) {
           onMouseDown={(e) => e.preventDefault()}
           onClick={handleToggle}
           title="点击展开隐藏子块"
-          className="nb-toggle-collapsed-badge"
+          className="nb-toggle-collapsed-badge nb-glass-chip"
         >
           {isLoading ? '加载中…' : `${hiddenCount > 0 ? hiddenCount : '…'} 个子块`}
         </button>

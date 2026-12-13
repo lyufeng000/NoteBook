@@ -15,7 +15,6 @@ import {
   Trash2,
   Unlock,
 } from 'lucide-react'
-import { GlassTabs } from '@/components/liquid-glass'
 import type {
   HtmlEmbedProps,
   HtmlEmbedViewMode,
@@ -23,7 +22,19 @@ import type {
   HtmlWidthMode,
 } from '@/lib/types'
 import { useEditorContext } from '../EditorContext'
-import { FloatingGlassSurface } from '../FloatingGlassSurface'
+import {
+  AdaptiveGlassActionButton,
+  AdaptiveGlassButtonGroup,
+  AdaptiveGlassButtonGroupItem,
+  AdaptiveGlassButtonGroupSeparator,
+  AdaptiveGlassInput,
+  AdaptiveGlassSelect,
+  AdaptiveGlassTabs,
+  FloatingGlassSurface,
+  GlassPopover,
+  GlassPopoverContent,
+  GlassPopoverTrigger,
+} from '../FloatingGlassSurface'
 import { createDefaultHtmlEmbedProps } from '../serializer'
 
 const ASPECT_PRESETS = ['16:9', '4:3', '1:1', '21:9']
@@ -450,6 +461,184 @@ function HtmlEmbedNodeView({ node, updateAttributes, editor, selected, deleteNod
     []
   )
 
+  const glassEnabled = ctx.config.appearance.liquid_glass_enabled
+
+  const heightModeOptions = useMemo(
+    () => [
+      { value: 'aspect_ratio', label: '宽高比（等比缩放）' },
+      { value: 'viewport_pct', label: '编辑区视口高度 %' },
+      { value: 'auto_height', label: '内容自动撑高' },
+    ],
+    []
+  )
+
+  const scopePanelBody = (
+    <div className="space-y-3 text-xs" onMouseDown={(e) => e.stopPropagation()}>
+      <div className="flex items-center justify-between gap-2">
+        <span className="font-semibold">划定挂载范围（响应式）</span>
+        <button
+          type="button"
+          onClick={() => {
+            const nextLock = !embed.lock_fixed_px
+            const rect = frameRef.current?.getBoundingClientRect()
+            patchEmbed({
+              lock_fixed_px: nextLock,
+              ...(nextLock && rect
+                ? {
+                    width_mode: 'fixed_px',
+                    height_mode: 'fixed_px',
+                    width_px: Math.round(rect.width),
+                    height_px: Math.round(rect.height),
+                  }
+                : {
+                    width_mode: 'content_pct',
+                    height_mode: 'aspect_ratio',
+                  }),
+            })
+          }}
+          className={`inline-flex cursor-pointer items-center gap-1 rounded-full px-2.5 py-0.5 text-[11px] font-medium transition-colors ${
+            embed.lock_fixed_px
+              ? 'bg-amber-500/18 text-amber-700 dark:text-amber-300'
+              : 'nb-glass-chip opacity-80 hover:opacity-100'
+          }`}
+        >
+          {embed.lock_fixed_px ? <Lock className="h-3 w-3" /> : <Unlock className="h-3 w-3" />}
+          <span>{embed.lock_fixed_px ? '已锁像素' : '流式比例'}</span>
+        </button>
+      </div>
+
+      {/* Component title input */}
+      <AdaptiveGlassInput
+        glassEnabled={glassEnabled}
+        size="sm"
+        value={embed.title ?? ''}
+        disabled={!editor.isEditable}
+        onValueChange={(v) => patchEmbed({ title: v })}
+        onKeyDown={(e) => e.stopPropagation()}
+        placeholder="组件标题…"
+        className="w-full"
+      />
+
+      {/* Width presets */}
+      <div>
+        <div className="mb-1.5 text-[11px] opacity-65">宽度范围</div>
+        <div className="grid grid-cols-4 gap-1">
+          {(
+            [
+              { label: '正文 80%', mode: 'content_pct', pct: 80 },
+              { label: '正文 100%', mode: 'content_pct', pct: 100 },
+              { label: '视口 85%', mode: 'viewport_pct', pct: 85 },
+              { label: '视口 100%', mode: 'viewport_pct', pct: 100 },
+            ] as Array<{ label: string; mode: HtmlWidthMode; pct: number }>
+          ).map((preset) => {
+            const active =
+              !embed.lock_fixed_px &&
+              embed.width_mode === preset.mode &&
+              embed.width_pct === preset.pct
+            return (
+              <button
+                key={preset.label}
+                type="button"
+                onClick={() =>
+                  patchEmbed({
+                    lock_fixed_px: false,
+                    width_mode: preset.mode,
+                    width_pct: preset.pct,
+                  })
+                }
+                className={`cursor-pointer rounded-lg px-1.5 py-1 text-[11px] font-medium transition-colors ${
+                  active
+                    ? 'nb-glass-active text-[#1d4ed8] dark:text-[#bfdbfe]'
+                    : 'nb-glass-chip opacity-80 hover:opacity-100'
+                }`}
+              >
+                {preset.label}
+              </button>
+            )
+          })}
+        </div>
+      </div>
+
+      {/* Height mode */}
+      <div className="space-y-2">
+        <AdaptiveGlassSelect
+          glassEnabled={glassEnabled}
+          label="高度模式"
+          value={embed.height_mode === 'fixed_px' ? 'aspect_ratio' : embed.height_mode}
+          onValueChange={(v) => {
+            if (!v) return
+            patchEmbed({
+              lock_fixed_px: false,
+              height_mode: v as HtmlHeightMode,
+            })
+          }}
+          options={heightModeOptions}
+          tempo="quick"
+          className="nb-compact-select !w-full"
+        />
+
+        {!embed.lock_fixed_px && embed.height_mode === 'aspect_ratio' && (
+          <div className="flex items-center gap-1">
+            {ASPECT_PRESETS.map((r) => (
+              <button
+                key={r}
+                type="button"
+                onClick={() => patchEmbed({ aspect_ratio: r })}
+                className={`flex-1 cursor-pointer rounded-lg py-1 text-[11px] font-medium ${
+                  embed.aspect_ratio === r
+                    ? 'nb-glass-active text-[#1d4ed8] dark:text-[#bfdbfe]'
+                    : 'nb-glass-chip opacity-80 hover:opacity-100'
+                }`}
+              >
+                {r}
+              </button>
+            ))}
+          </div>
+        )}
+
+        {!embed.lock_fixed_px && embed.height_mode === 'viewport_pct' && (
+          <div className="flex items-center gap-1">
+            {VIEWPORT_HEIGHT_PRESETS.map((pct) => (
+              <button
+                key={pct}
+                type="button"
+                onClick={() => patchEmbed({ viewport_height_pct: pct })}
+                className={`flex-1 cursor-pointer rounded-lg py-1 text-[11px] font-medium ${
+                  (embed.viewport_height_pct ?? 65) === pct
+                    ? 'nb-glass-active text-[#1d4ed8] dark:text-[#bfdbfe]'
+                    : 'nb-glass-chip opacity-80 hover:opacity-100'
+                }`}
+              >
+                {pct}% vh
+              </button>
+            ))}
+          </div>
+        )}
+
+        {!embed.lock_fixed_px && embed.height_mode === 'auto_height' && (
+          <p className="text-[11px] opacity-65">
+            通过内部 ResizeObserver 自动上报内容高度，消除双滚动条。
+          </p>
+        )}
+      </div>
+
+      <div className="flex items-center justify-between border-t border-current/10 pt-2">
+        <label className="inline-flex cursor-pointer items-center gap-1.5 text-[11px] opacity-85">
+          <input
+            type="checkbox"
+            checked={allowCdn}
+            onChange={(e) => patchEmbed({ allow_external_cdn: e.target.checked })}
+            className="rounded"
+          />
+          <span>允许沙箱内访问外部 CDN</span>
+        </label>
+        <span className="nb-glass-chip rounded-md px-1.5 py-0.5 text-[10px] opacity-70">
+          沙箱隔离
+        </span>
+      </div>
+    </div>
+  )
+
   return (
     <NodeViewWrapper
       as="div"
@@ -459,283 +648,129 @@ function HtmlEmbedNodeView({ node, updateAttributes, editor, selected, deleteNod
       contentEditable={false}
     >
       <div style={outerStyle} className="nb-html-embed-shell">
-        {/* Liquid Glass Floating Control Bar */}
-        <div className="mb-2 flex justify-center">
-          <FloatingGlassSurface
-            enabled={ctx.config.appearance.liquid_glass_enabled}
-            blur={6}
-            tint={0.82}
-            className="flex w-full flex-wrap items-center gap-2 rounded-2xl px-2.5 py-1.5"
-          >
-            <input
-              type="text"
-              value={embed.title ?? ''}
-              disabled={!editor.isEditable}
-              onChange={(e) => patchEmbed({ title: e.target.value })}
-              onKeyDown={(e) => e.stopPropagation()}
-              placeholder="HTML 挂载标题…"
-              className="min-w-[110px] max-w-[200px] flex-1 bg-transparent text-xs font-semibold outline-none placeholder:text-neutral-400"
-            />
+        {/* Official Liquid Glass Floating Control Bar (≥ 8px spacing between distinct glass controls) */}
+        <div className="mb-2.5 flex flex-wrap items-center gap-2.5 rounded-2xl border border-[var(--nb-border)] bg-[var(--nb-surface)]/65 px-3 py-2">
+          <input
+            type="text"
+            value={embed.title ?? ''}
+            disabled={!editor.isEditable}
+            onChange={(e) => patchEmbed({ title: e.target.value })}
+            onKeyDown={(e) => e.stopPropagation()}
+            placeholder="HTML 挂载标题…"
+            className="min-w-[110px] max-w-[190px] flex-1 bg-transparent text-xs font-semibold text-[var(--nb-text)] outline-none placeholder:text-[var(--nb-muted)]"
+          />
 
-            {/* View mode tabs: Preview / Split / Code */}
-            {ctx.config.appearance.liquid_glass_enabled ? (
-              <GlassTabs<HtmlEmbedViewMode>
-                aria-label="HTML 视图模式"
-                size="sm"
-                value={viewMode}
-                onValueChange={handleViewModeChange}
-                options={tabOptions}
-              />
-            ) : (
-              <div className="inline-flex items-center rounded-full bg-black/[0.06] p-0.5 dark:bg-white/[0.08]">
-                {tabOptions.map((opt) => (
-                  <button
-                    key={opt.value}
-                    type="button"
-                    onClick={() => handleViewModeChange(opt.value)}
-                    className={`inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-xs font-medium transition-colors ${
-                      viewMode === opt.value
-                        ? 'bg-white text-neutral-900 shadow-xs dark:bg-neutral-700 dark:text-white'
-                        : 'text-neutral-500 hover:text-neutral-900 dark:text-neutral-400 dark:hover:text-white'
-                    }`}
-                  >
-                    {opt.icon}
-                    <span>{opt.label}</span>
-                  </button>
-                ))}
-              </div>
-            )}
+          {/* Official GlassTabs with sliding GlassLens */}
+          <AdaptiveGlassTabs<HtmlEmbedViewMode>
+            glassEnabled={glassEnabled}
+            aria-label="HTML 视图模式"
+            size="sm"
+            value={viewMode}
+            onValueChange={handleViewModeChange}
+            options={tabOptions}
+          />
 
-            {/* Scope & Dimension Popover Trigger */}
+          {/* Scope & Dimension Popover (Official GlassPopover with morph opening when glassEnabled) */}
+          {glassEnabled ? (
+            <GlassPopover open={scopeOpen} onOpenChange={setScopeOpen} from="top" tempo="quick">
+              <GlassPopoverTrigger className="!h-8 !px-3 !text-[12px] !font-medium">
+                <SlidersHorizontal className="!size-3.5" />
+                <span>{scopeBadgeText}</span>
+              </GlassPopoverTrigger>
+              <GlassPopoverContent
+                over="edge"
+                side="bottom"
+                align="end"
+                className="z-[70] !w-80 !p-4"
+              >
+                {scopePanelBody}
+              </GlassPopoverContent>
+            </GlassPopover>
+          ) : (
             <div className="relative" ref={scopePopoverRef}>
               <button
                 type="button"
                 onClick={() => setScopeOpen((v) => !v)}
-                className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] font-medium transition-colors ${
+                className={`inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-full border px-3 text-xs font-medium transition-colors ${
                   scopeOpen
-                    ? 'border-blue-500 bg-blue-500/12 text-blue-600 dark:text-blue-400'
-                    : 'border-black/10 bg-black/[0.03] text-neutral-700 hover:bg-black/[0.07] dark:border-white/12 dark:bg-white/[0.06] dark:text-neutral-200'
+                    ? 'border-[var(--nb-accent)] bg-[var(--nb-accent-soft)] text-[var(--nb-accent)]'
+                    : 'border-[var(--nb-border)] bg-[var(--nb-bg)] text-[var(--nb-text-secondary)] hover:bg-[var(--nb-surface-hover)]'
                 }`}
               >
-                <SlidersHorizontal className="h-3 w-3" />
+                <SlidersHorizontal className="h-3.5 w-3.5" />
                 <span>{scopeBadgeText}</span>
               </button>
-
               {scopeOpen && (
-                <div className="absolute right-0 top-full z-50 mt-2 w-80" onMouseDown={(e) => e.stopPropagation()}>
-                  <FloatingGlassSurface
-                    enabled={ctx.config.appearance.liquid_glass_enabled}
-                    className="space-y-3 p-3.5 text-xs"
-                  >
-                    <div className="flex items-center justify-between">
-                      <span className="font-semibold">划定挂载范围（响应式）</span>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          const nextLock = !embed.lock_fixed_px
-                          const rect = frameRef.current?.getBoundingClientRect()
-                          patchEmbed({
-                            lock_fixed_px: nextLock,
-                            ...(nextLock && rect
-                              ? {
-                                  width_mode: 'fixed_px',
-                                  height_mode: 'fixed_px',
-                                  width_px: Math.round(rect.width),
-                                  height_px: Math.round(rect.height),
-                                }
-                              : {
-                                  width_mode: 'content_pct',
-                                  height_mode: 'aspect_ratio',
-                                }),
-                          })
-                        }}
-                        className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] transition-colors ${
-                          embed.lock_fixed_px
-                            ? 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
-                            : 'bg-black/5 text-neutral-500 hover:text-neutral-900 dark:bg-white/10 dark:text-neutral-300'
-                        }`}
-                      >
-                        {embed.lock_fixed_px ? <Lock className="h-3 w-3" /> : <Unlock className="h-3 w-3" />}
-                        <span>{embed.lock_fixed_px ? '已锁像素' : '流式比例'}</span>
-                      </button>
-                    </div>
-
-                    {/* Width presets */}
-                    <div>
-                      <div className="mb-1 text-[11px] text-neutral-500 dark:text-neutral-400">宽度范围</div>
-                      <div className="grid grid-cols-4 gap-1">
-                        {(
-                          [
-                            { label: '正文 80%', mode: 'content_pct', pct: 80 },
-                            { label: '正文 100%', mode: 'content_pct', pct: 100 },
-                            { label: '视口 85%', mode: 'viewport_pct', pct: 85 },
-                            { label: '视口 100%', mode: 'viewport_pct', pct: 100 },
-                          ] as Array<{ label: string; mode: HtmlWidthMode; pct: number }>
-                        ).map((preset) => {
-                          const active =
-                            !embed.lock_fixed_px &&
-                            embed.width_mode === preset.mode &&
-                            embed.width_pct === preset.pct
-                          return (
-                            <button
-                              key={preset.label}
-                              type="button"
-                              onClick={() =>
-                                patchEmbed({
-                                  lock_fixed_px: false,
-                                  width_mode: preset.mode,
-                                  width_pct: preset.pct,
-                                })
-                              }
-                              className={`rounded-lg border px-1.5 py-1 text-[11px] font-medium transition-colors ${
-                                active
-                                  ? 'border-blue-500 bg-blue-500/15 text-blue-600 dark:text-blue-400'
-                                  : 'border-black/10 hover:bg-black/5 dark:border-white/12 dark:hover:bg-white/8'
-                              }`}
-                            >
-                              {preset.label}
-                            </button>
-                          )
-                        })}
-                      </div>
-                    </div>
-
-                    {/* Height mode */}
-                    <div>
-                      <div className="mb-1 text-[11px] text-neutral-500 dark:text-neutral-400">高度模式</div>
-                      <div className="mb-2 grid grid-cols-3 gap-1">
-                        {(
-                          [
-                            { value: 'aspect_ratio', label: '宽高比' },
-                            { value: 'viewport_pct', label: '视口高度%' },
-                            { value: 'auto_height', label: '自动撑高' },
-                          ] as Array<{ value: HtmlHeightMode; label: string }>
-                        ).map((hm) => (
-                          <button
-                            key={hm.value}
-                            type="button"
-                            onClick={() =>
-                              patchEmbed({
-                                lock_fixed_px: false,
-                                height_mode: hm.value,
-                              })
-                            }
-                            className={`rounded-lg border px-2 py-1 text-[11px] font-medium transition-colors ${
-                              !embed.lock_fixed_px && embed.height_mode === hm.value
-                                ? 'border-blue-500 bg-blue-500/15 text-blue-600 dark:text-blue-400'
-                                : 'border-black/10 hover:bg-black/5 dark:border-white/12 dark:hover:bg-white/8'
-                            }`}
-                          >
-                            {hm.label}
-                          </button>
-                        ))}
-                      </div>
-
-                      {!embed.lock_fixed_px && embed.height_mode === 'aspect_ratio' && (
-                        <div className="flex items-center gap-1">
-                          {ASPECT_PRESETS.map((r) => (
-                            <button
-                              key={r}
-                              type="button"
-                              onClick={() => patchEmbed({ aspect_ratio: r })}
-                              className={`flex-1 rounded-md border py-1 text-[11px] ${
-                                embed.aspect_ratio === r
-                                  ? 'border-blue-500 bg-blue-500/12 text-blue-600 dark:text-blue-400'
-                                  : 'border-black/10 hover:bg-black/5 dark:border-white/12'
-                              }`}
-                            >
-                              {r}
-                            </button>
-                          ))}
-                        </div>
-                      )}
-
-                      {!embed.lock_fixed_px && embed.height_mode === 'viewport_pct' && (
-                        <div className="flex items-center gap-1">
-                          {VIEWPORT_HEIGHT_PRESETS.map((pct) => (
-                            <button
-                              key={pct}
-                              type="button"
-                              onClick={() => patchEmbed({ viewport_height_pct: pct })}
-                              className={`flex-1 rounded-md border py-1 text-[11px] ${
-                                (embed.viewport_height_pct ?? 65) === pct
-                                  ? 'border-blue-500 bg-blue-500/12 text-blue-600 dark:text-blue-400'
-                                  : 'border-black/10 hover:bg-black/5 dark:border-white/12'
-                              }`}
-                            >
-                              {pct}% vh
-                            </button>
-                          ))}
-                        </div>
-                      )}
-
-                      {!embed.lock_fixed_px && embed.height_mode === 'auto_height' && (
-                        <p className="text-[11px] text-neutral-500 dark:text-neutral-400">
-                          通过内部 ResizeObserver 自动上报内容高度，消除双滚动条。
-                        </p>
-                      )}
-                    </div>
-
-                    <div className="flex items-center justify-between border-t border-black/8 pt-2 dark:border-white/10">
-                      <label className="inline-flex cursor-pointer items-center gap-1.5 text-[11px] text-neutral-600 dark:text-neutral-300">
-                        <input
-                          type="checkbox"
-                          checked={allowCdn}
-                          onChange={(e) => patchEmbed({ allow_external_cdn: e.target.checked })}
-                          className="rounded"
-                        />
-                        <span>允许沙箱内访问外部 CDN</span>
-                      </label>
-                      <span className="text-[10px] text-neutral-400">沙箱隔离</span>
-                    </div>
+                <div className="absolute right-0 top-full z-50 mt-2 w-80">
+                  <FloatingGlassSurface enabled={false} className="p-3.5">
+                    {scopePanelBody}
                   </FloatingGlassSurface>
                 </div>
               )}
             </div>
+          )}
 
-            {/* One-click Responsive Template Generator */}
-            {editor.isEditable && (
-              <button
-                type="button"
-                disabled={generating}
-                onClick={handleGenerateTemplate}
-                title="按当前范围一键生成响应式单文件 HTML 模板"
-                className="inline-flex items-center gap-1 rounded-full bg-blue-600 px-2.5 py-1 text-[11px] font-medium text-white shadow-xs transition-colors hover:bg-blue-500 disabled:opacity-50"
-              >
-                <Sparkles className="h-3 w-3" />
-                <span>{generating ? '生成中…' : '生成模板'}</span>
-              </button>
-            )}
+          {/* Official GlassActionButton with signature gooey droplet melt on template generation */}
+          {editor.isEditable && (
+            <AdaptiveGlassActionButton
+              glassEnabled={glassEnabled}
+              material="tinted"
+              size="sm"
+              pendingLabel="生成中"
+              successLabel="已生成"
+              errorLabel="重试"
+              resetAfter={1800}
+              icon={<Sparkles className="h-3.5 w-3.5" />}
+              onAction={handleGenerateTemplate}
+              title="按当前范围一键生成响应式单文件 HTML 模板"
+              className="bg-blue-600 text-white"
+            >
+              生成模板
+            </AdaptiveGlassActionButton>
+          )}
 
-            <div className="ml-auto flex items-center gap-0.5">
-              <button
-                type="button"
+          {/* Official GlassButtonGroup for utility actions (Copy / Reload / Delete) */}
+          <div className="ml-auto">
+            <AdaptiveGlassButtonGroup
+              glassEnabled={glassEnabled}
+              material="clear"
+              size="sm"
+              aria-label="HTML 沙箱工具"
+            >
+              <AdaptiveGlassButtonGroupItem
                 title="复制 HTML 源码"
+                aria-label="复制源码"
                 onClick={handleCopyHtml}
-                className="rounded-lg p-1.5 text-neutral-500 hover:bg-black/6 hover:text-neutral-900 dark:text-neutral-400 dark:hover:bg-white/10 dark:hover:text-white"
+                className="px-0"
               >
-                {copied ? <Check className="h-3.5 w-3.5 text-emerald-500" /> : <Copy className="h-3.5 w-3.5" />}
-              </button>
-              <button
-                type="button"
+                {copied ? (
+                  <Check key="ok" className="h-3.5 w-3.5 text-emerald-500" />
+                ) : (
+                  <Copy key="cp" className="h-3.5 w-3.5" />
+                )}
+              </AdaptiveGlassButtonGroupItem>
+              <AdaptiveGlassButtonGroupItem
+                reveal="刷新"
                 title="重新加载沙箱"
                 onClick={() => setReloadNonce((n) => n + 1)}
-                className="rounded-lg p-1.5 text-neutral-500 hover:bg-black/6 hover:text-neutral-900 dark:text-neutral-400 dark:hover:bg-white/10 dark:hover:text-white"
               >
                 <RefreshCw className="h-3.5 w-3.5" />
-              </button>
+              </AdaptiveGlassButtonGroupItem>
               {editor.isEditable && (
-                <button
-                  type="button"
-                  title="删除 HTML 挂载块"
-                  onClick={() => deleteNode()}
-                  className="rounded-lg p-1.5 text-neutral-400 hover:bg-rose-500/10 hover:text-rose-500"
-                >
-                  <Trash2 className="h-3.5 w-3.5" />
-                </button>
+                <>
+                  <AdaptiveGlassButtonGroupSeparator />
+                  <AdaptiveGlassButtonGroupItem
+                    title="删除 HTML 挂载块"
+                    aria-label="删除"
+                    onClick={() => deleteNode()}
+                    className="px-0 text-red-600 dark:text-red-400"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                  </AdaptiveGlassButtonGroupItem>
+                </>
               )}
-            </div>
-          </FloatingGlassSurface>
+            </AdaptiveGlassButtonGroup>
+          </div>
         </div>
 
         {/* Sandboxed Viewport / Source / Split Body */}
@@ -745,7 +780,7 @@ function HtmlEmbedNodeView({ node, updateAttributes, editor, selected, deleteNod
           style={viewMode === 'preview' ? previewStageStyle : undefined}
         >
           {dragPreview && (
-            <div className="pointer-events-none absolute left-1/2 top-3 z-30 -translate-x-1/2 rounded-full bg-neutral-950/85 px-3 py-1 text-xs font-medium text-white shadow-md backdrop-blur-sm">
+            <div className="pointer-events-none absolute left-1/2 top-3 z-30 -translate-x-1/2 rounded-full border border-white/20 bg-neutral-900/80 px-3.5 py-1 text-xs font-medium text-white shadow-lg backdrop-blur-md">
               {dragPreview.label}
             </div>
           )}

@@ -251,16 +251,9 @@
   justify-content: center;
   width: 1.75rem;
   height: 1.75rem;
-  border-radius: 8px;
+  border-radius: 9999px;
   font-size: 1rem;
   cursor: pointer;
-  background: transparent;
-  border: 0;
-  transition: background-color 0.15s ease;
-}
-
-.nb-callout-icon-btn:hover {
-  background-color: rgba(128, 128, 128, 0.14);
 }
 
 .nb-callout-content {
@@ -304,12 +297,9 @@
   height: 1.5rem;
   margin-top: 0.15em;
   flex-shrink: 0;
-  border: 0;
-  border-radius: 6px;
-  background: transparent;
+  border-radius: 9999px;
   color: var(--nb-muted);
   cursor: pointer;
-  transition: background-color 0.15s ease, color 0.15s ease;
 }
 
 .nb-toggle-level-1 .nb-toggle-chevron {
@@ -323,7 +313,6 @@
 }
 
 .nb-toggle-chevron:hover {
-  background-color: var(--nb-surface-hover);
   color: var(--nb-text);
 }
 
@@ -335,19 +324,16 @@
   flex-shrink: 0;
   align-self: center;
   margin-left: 0.5rem;
-  padding: 0.1rem 0.45rem;
+  padding: 0.14rem 0.58rem;
   border-radius: 9999px;
-  border: 1px solid var(--nb-border);
-  background-color: var(--nb-surface);
-  color: var(--nb-muted);
+  color: var(--nb-text-secondary);
   font-size: 11px;
+  font-weight: 500;
   line-height: 1.4;
   cursor: pointer;
-  transition: border-color 0.15s ease, color 0.15s ease;
 }
 
 .nb-toggle-collapsed-badge:hover {
-  border-color: var(--nb-accent);
   color: var(--nb-accent);
 }
 
@@ -441,12 +427,13 @@
 }
 
 .nb-math-block-hover-actions {
-  position: absolute;
+  position: absolute !important;
   top: 0.45rem;
   right: 0.55rem;
+  z-index: 15;
   display: flex;
   align-items: center;
-  gap: 0.2rem;
+  gap: 0.15rem;
   opacity: 0;
   transition: opacity 0.15s ease;
 }
@@ -474,50 +461,39 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 0.5rem;
-  padding: 0.4rem 0.75rem;
+  gap: 0.75rem;
+  padding: 0.45rem 0.75rem;
   border-bottom: 1px solid var(--nb-border);
-  background-color: color-mix(in srgb, var(--nb-surface-hover) 55%, var(--nb-surface));
+  background: var(--nb-chrome-header-bg, var(--nb-surface));
   font-size: 12px;
 }
 
-.nb-code-lang-select {
-  border: 0;
-  background: transparent;
-  color: var(--nb-text-secondary);
-  font-size: 12px;
-  font-weight: 500;
-  outline: none;
-  cursor: pointer;
+html[data-nb-glass='off'] .nb-code-block-header {
+  background: color-mix(in srgb, var(--nb-surface-hover) 55%, var(--nb-surface));
 }
 
-.nb-code-lang-select option {
-  background-color: var(--nb-bg);
-  color: var(--nb-text);
+/* Compact inline sizing for official GlassSelect inside CodeBlock header & HTML scope popover */
+.nb-code-glass-select > :first-child:not(select):not([data-glass-host]) {
+  display: none;
 }
 
-.nb-code-tool-btn {
-  display: inline-flex;
-  align-items: center;
-  gap: 0.25rem;
-  padding: 0.2rem 0.45rem;
-  border-radius: 6px;
-  border: 0;
-  background: transparent;
-  color: var(--nb-muted);
-  font-size: 11px;
-  cursor: pointer;
-  transition: background-color 0.12s ease, color 0.12s ease;
+.nb-code-glass-select [data-glass-host] {
+  height: 2rem !important;
+  padding-left: 0.75rem !important;
+  padding-right: 0.65rem !important;
+  font-size: 12.5px !important;
 }
 
-.nb-code-tool-btn:hover {
-  background-color: var(--nb-surface-hover);
-  color: var(--nb-text);
+.nb-code-glass-select select {
+  height: 2rem;
+  border-radius: 9999px;
 }
 
-.nb-code-tool-btn.is-active {
-  color: var(--nb-accent);
-  background-color: var(--nb-accent-soft);
+.nb-compact-select [data-glass-host] {
+  height: 2.25rem !important;
+  padding-left: 0.85rem !important;
+  padding-right: 0.75rem !important;
+  font-size: 13px !important;
 }
 
 .nb-code-block-body {
@@ -673,16 +649,13 @@
 }
 
 .nb-image-hover-bar {
-  position: absolute;
+  position: absolute !important;
   top: 8px;
   right: 8px;
+  z-index: 15;
   display: flex;
   align-items: center;
   gap: 2px;
-  padding: 3px 5px;
-  border-radius: 10px;
-  background-color: rgba(15, 23, 42, 0.75);
-  backdrop-filter: blur(8px);
   opacity: 0;
   transition: opacity 0.15s ease;
 }
@@ -736,10 +709,7 @@
   justify-content: center;
   width: 2rem;
   height: 2rem;
-  border-radius: 8px;
-  border: 1px solid var(--nb-border);
-  background-color: var(--nb-surface);
-  color: var(--nb-muted);
+  color: var(--nb-text-secondary);
   cursor: pointer;
   opacity: 0;
   transition: opacity 0.15s ease, color 0.15s ease;

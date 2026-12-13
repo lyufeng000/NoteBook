@@ -244,7 +244,6 @@ mod tests {
                 parent_id: None,
                 sort_order: None,
                 icon: None,
-                pinned: None,
                 full_width: None,
             })
             .unwrap();

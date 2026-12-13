@@ -19,7 +19,6 @@ pub(crate) fn row_to_page(row: &rusqlite::Row<'_>) -> rusqlite::Result<Page> {
         parent_id: row.get("parent_id")?,
         sort_order: row.get("sort_order")?,
         icon: row.get("icon")?,
-        pinned: row.get::<_, i64>("pinned")? != 0,
         full_width: row.get::<_, i64>("full_width")? != 0,
         version: row.get("version")?,
         deleted_at: row.get("deleted_at")?,
@@ -30,7 +29,7 @@ pub(crate) fn row_to_page(row: &rusqlite::Row<'_>) -> rusqlite::Result<Page> {
 
 pub fn get_page_by_id(conn: &Connection, id: &str) -> CoreResult<Page> {
     conn.query_row(
-        "SELECT id, name, group_id, parent_id, sort_order, icon, pinned, full_width,
+        "SELECT id, name, group_id, parent_id, sort_order, icon, full_width,
                 version, deleted_at, created_at, updated_at
          FROM pages WHERE id = ?1",
         [id],
@@ -44,11 +43,11 @@ pub fn get_page_by_id(conn: &Connection, id: &str) -> CoreResult<Page> {
 
 pub fn list_pages(conn: &Connection, include_deleted: bool) -> CoreResult<Vec<Page>> {
     let sql = if include_deleted {
-        "SELECT id, name, group_id, parent_id, sort_order, icon, pinned, full_width,
+        "SELECT id, name, group_id, parent_id, sort_order, icon, full_width,
                 version, deleted_at, created_at, updated_at
          FROM pages ORDER BY sort_order ASC, created_at ASC"
     } else {
-        "SELECT p.id, p.name, p.group_id, p.parent_id, p.sort_order, p.icon, p.pinned, p.full_width,
+        "SELECT p.id, p.name, p.group_id, p.parent_id, p.sort_order, p.icon, p.full_width,
                 p.version, p.deleted_at, p.created_at, p.updated_at
          FROM pages p
          JOIN groups g ON g.id = p.group_id
@@ -62,26 +61,10 @@ pub fn list_pages(conn: &Connection, include_deleted: bool) -> CoreResult<Vec<Pa
     Ok(pages)
 }
 
-pub fn list_pinned_pages(conn: &Connection) -> CoreResult<Vec<Page>> {
-    let mut stmt = conn.prepare(
-        "SELECT p.id, p.name, p.group_id, p.parent_id, p.sort_order, p.icon, p.pinned, p.full_width,
-                p.version, p.deleted_at, p.created_at, p.updated_at
-         FROM pages p
-         JOIN groups g ON g.id = p.group_id
-         WHERE p.deleted_at IS NULL AND g.deleted_at IS NULL AND p.pinned = 1
-         ORDER BY p.updated_at DESC, p.sort_order ASC",
-    )?;
-    let pages = stmt
-        .query_map([], row_to_page)?
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(pages)
-}
-
-/// Build the full sidebar workspace tree (active groups + nested page trees + pinned pages).
+/// Build the full sidebar workspace tree (active groups + nested page trees).
 pub fn get_workspace_tree(conn: &Connection) -> CoreResult<WorkspaceTree> {
     let groups = list_groups(conn, false)?;
     let pages = list_pages(conn, false)?;
-    let pinned_pages: Vec<Page> = pages.iter().filter(|p| p.pinned).cloned().collect();
 
     let mut by_group_and_parent: HashMap<(String, Option<String>), Vec<Page>> = HashMap::new();
     for page in pages {
@@ -118,7 +101,6 @@ pub fn get_workspace_tree(conn: &Connection) -> CoreResult<WorkspaceTree> {
 
     Ok(WorkspaceTree {
         groups: group_trees,
-        pinned_pages,
     })
 }
 
@@ -378,14 +360,13 @@ pub fn create_page(conn: &mut Connection, input: CreatePageInput) -> CoreResult<
 
     let now = now_ms();
     let id = new_page_id();
-    let pinned = if input.pinned.unwrap_or(false) { 1_i64 } else { 0_i64 };
     let full_width = if input.full_width.unwrap_or(false) { 1_i64 } else { 0_i64 };
 
     tx.execute(
         "INSERT INTO pages (
-            id, name, group_id, parent_id, sort_order, icon, pinned, full_width,
+            id, name, group_id, parent_id, sort_order, icon, full_width,
             version, deleted_at, created_at, updated_at
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1, NULL, ?9, ?9)",
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1, NULL, ?8, ?8)",
         params![
             id,
             name,
@@ -393,7 +374,6 @@ pub fn create_page(conn: &mut Connection, input: CreatePageInput) -> CoreResult<
             input.parent_id,
             sort_order,
             input.icon,
-            pinned,
             full_width,
             now
         ],
@@ -438,20 +418,18 @@ pub fn update_page(conn: &mut Connection, id: &str, input: UpdatePageInput) -> C
         Some(v) => v,
         None => existing.icon,
     };
-    let next_pinned = input.pinned.unwrap_or(existing.pinned);
     let next_full_width = input.full_width.unwrap_or(existing.full_width);
     let next_sort = input.sort_order.unwrap_or(existing.sort_order);
     let now = now_ms();
 
     tx.execute(
         "UPDATE pages
-         SET name = ?1, icon = ?2, pinned = ?3, full_width = ?4, sort_order = ?5,
-             version = version + 1, updated_at = ?6
-         WHERE id = ?7",
+         SET name = ?1, icon = ?2, full_width = ?3, sort_order = ?4,
+             version = version + 1, updated_at = ?5
+         WHERE id = ?6",
         params![
             next_name,
             next_icon,
-            if next_pinned { 1_i64 } else { 0_i64 },
             if next_full_width { 1_i64 } else { 0_i64 },
             next_sort,
             now,

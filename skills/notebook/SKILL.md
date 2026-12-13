@@ -15,7 +15,7 @@ description: 使用原生 `nb` CLI 读写、检索、整理本地 NoteBook（`.n
 
 ## 2. 轻量探路（先省 Token，再精读）
 
-1. **看全库目录**（仅含 `id`、`name`、`path`、`full_path`、`pinned`）：
+1. **看全库目录**（仅含 `id`、`name`、`path`、`full_path`）：
    ```bash
    nb tree --json
    nb ls [parent_or_group] --json
@@ -46,7 +46,7 @@ description: 使用原生 `nb` CLI 读写、检索、整理本地 NoteBook（`.n
 ### 页面 CRUD
 ```bash
 nb page create --name "<标题>" [--parent <target>] [--group "<分组>"] [--icon "📐"] [--markdown-file body.md | --markdown "..."] --json
-nb page update <target> [--name "..."] [--icon "..."] [--pin | --unpin] [--full-width | --standard-width] [--expected-version N] --json
+nb page update <target> [--name "..."] [--icon "..."] [--full-width | --standard-width] [--expected-version N] --json
 nb page move <target> [--parent <target> | --root] [--group "<分组>"] --json
 nb page delete <target> --json   # 软删入 30 天回收站，绝不直接硬删
 ```

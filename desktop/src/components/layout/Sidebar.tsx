@@ -7,8 +7,6 @@ import {
   FolderPlus,
   PanelLeftClose,
   Pencil,
-  Pin,
-  PinOff,
   Plus,
   Search,
   Settings,
@@ -17,6 +15,12 @@ import {
 import { useEffect, useMemo, useState, type DragEvent } from 'react'
 import type { Group, Page, PageTreeNode } from '@/lib/types'
 import { cn } from '@/lib/utils'
+import {
+  AdaptiveGlassButton,
+  AdaptiveGlassButtonGroup,
+  AdaptiveGlassButtonGroupItem,
+  AdaptiveGlassButtonGroupSeparator,
+} from './GlassSurface'
 
 type DropPosition = 'before' | 'inside' | 'after'
 
@@ -27,6 +31,7 @@ interface DragTargetState {
 
 export interface SidebarProps {
   width: number
+  glassEnabled: boolean
   groups: Group[]
   pages: Page[]
   activePageId: string | null
@@ -39,7 +44,6 @@ export interface SidebarProps {
   onDeleteGroup: (id: string) => Promise<void>
   onCreatePage: (groupId: string, parentId?: string | null) => Promise<void>
   onRenamePage: (id: string, name: string) => Promise<void>
-  onTogglePinPage: (id: string, pinned: boolean) => Promise<void>
   onDeletePage: (id: string) => Promise<void>
   onMovePage: (params: {
     id: string
@@ -90,6 +94,7 @@ function isDescendant(pages: Page[], candidateParentId: string, draggedId: strin
 
 export function Sidebar({
   width,
+  glassEnabled,
   groups,
   pages,
   activePageId,
@@ -102,7 +107,6 @@ export function Sidebar({
   onDeleteGroup,
   onCreatePage,
   onRenamePage,
-  onTogglePinPage,
   onDeletePage,
   onMovePage,
   onOpenSearch,
@@ -131,7 +135,6 @@ export function Sidebar({
   const [dropTarget, setDropTarget] = useState<DragTargetState | null>(null)
   const [dropGroupId, setDropGroupId] = useState<string | null>(null)
 
-  // Ensure ancestor chain of the active page is expanded in the sidebar tree
   useEffect(() => {
     if (!activePageId) return
     const byId = new Map(pages.map((p) => [p.id, p]))
@@ -158,14 +161,6 @@ export function Sidebar({
     }
   }, [activePageId, pages])
 
-  const pinnedPages = useMemo(
-    () =>
-      pages
-        .filter((p) => p.pinned && p.deleted_at === null)
-        .sort((a, b) => a.sort_order - b.sort_order),
-    [pages]
-  )
-
   const treesByGroup = useMemo(() => {
     const out: Record<string, PageTreeNode[]> = {}
     for (const g of groups) {
@@ -173,6 +168,14 @@ export function Sidebar({
     }
     return out
   }, [groups, pages])
+
+  const defaultGroupId = useMemo(() => {
+    if (activePageId) {
+      const active = pages.find((p) => p.id === activePageId)
+      if (active) return active.group_id
+    }
+    return groups[0]?.id ?? null
+  }, [activePageId, pages, groups])
 
   const toggleExpand = (pageId: string) => {
     setExpandedPages((prev) => ({ ...prev, [pageId]: !(prev[pageId] ?? true) }))
@@ -332,10 +335,10 @@ export function Sidebar({
           }}
           style={{ paddingLeft: `${8 + depth * 14}px` }}
           className={cn(
-            'group relative flex h-8 cursor-pointer items-center gap-1 rounded-md pr-1.5 text-[13.5px] transition-colors',
+            'group relative flex h-8 cursor-pointer items-center gap-1 rounded-xl border border-transparent pr-1.5 text-[13.5px] transition-all',
             isActive
-              ? 'bg-[var(--nb-surface-active)] font-medium text-[var(--nb-text)]'
-              : 'text-[var(--nb-text-secondary)] hover:bg-[var(--nb-surface-hover)] hover:text-[var(--nb-text)]',
+              ? 'nb-glass-active font-medium text-[var(--nb-text)]'
+              : 'text-[var(--nb-text-secondary)] hover:bg-black/[0.04] hover:text-[var(--nb-text)] dark:hover:bg-white/[0.07]',
             isDropHere && dropTarget?.position === 'inside' && 'ring-2 ring-[var(--nb-accent)]/70',
             draggedPageId === node.id && 'opacity-45'
           )}
@@ -354,7 +357,7 @@ export function Sidebar({
               if (hasKids) toggleExpand(node.id)
             }}
             className={cn(
-              'flex h-5 w-5 shrink-0 items-center justify-center rounded text-[var(--nb-muted)] hover:bg-black/6 dark:hover:bg-white/10',
+              'nb-glass-micro flex h-5 w-5 shrink-0 items-center justify-center rounded-md text-[var(--nb-muted)]',
               !hasKids && 'pointer-events-none opacity-0'
             )}
             aria-label={isExpanded ? '收起子页面' : '展开子页面'}
@@ -362,7 +365,7 @@ export function Sidebar({
             {isExpanded ? <ChevronDown className="size-3.5" /> : <ChevronRight className="size-3.5" />}
           </button>
 
-          <span className="flex w-4 shrink-0 items-center justify-center text-[13px] opacity-80">
+          <span className="flex w-4 shrink-0 items-center justify-center text-[13px] opacity-85">
             {node.icon ? node.icon : <FileText className="size-3.5 text-[var(--nb-muted)]" />}
           </span>
 
@@ -377,7 +380,7 @@ export function Sidebar({
                 if (e.key === 'Enter') commitPageRename(node.id)
                 if (e.key === 'Escape') setRenamingId(null)
               }}
-              className="min-w-0 flex-1 rounded bg-[var(--nb-bg)] px-1.5 py-0.5 text-[13px] text-[var(--nb-text)] outline-none ring-1 ring-[var(--nb-accent)]"
+              className="min-w-0 flex-1 rounded-md bg-[var(--nb-bg)] px-1.5 py-0.5 text-[13px] text-[var(--nb-text)] outline-none ring-1 ring-[var(--nb-accent)]"
             />
           ) : (
             <span className="min-w-0 flex-1 truncate">{node.name}</span>
@@ -393,20 +396,9 @@ export function Sidebar({
                   setExpandedPages((prev) => ({ ...prev, [node.id]: true }))
                   void onCreatePage(node.group_id, node.id)
                 }}
-                className="flex h-5 w-5 cursor-pointer items-center justify-center rounded text-[var(--nb-muted)] hover:bg-black/8 hover:text-[var(--nb-text)] dark:hover:bg-white/12"
+                className="nb-glass-micro flex h-5 w-5 cursor-pointer items-center justify-center rounded-md text-[var(--nb-muted)] hover:text-[var(--nb-text)]"
               >
                 <Plus className="size-3.5" />
-              </button>
-              <button
-                type="button"
-                title={node.pinned ? '取消置顶' : '置顶到常用页'}
-                onClick={(e) => {
-                  e.stopPropagation()
-                  void onTogglePinPage(node.id, !node.pinned)
-                }}
-                className="flex h-5 w-5 cursor-pointer items-center justify-center rounded text-[var(--nb-muted)] hover:bg-black/8 hover:text-[var(--nb-text)] dark:hover:bg-white/12"
-              >
-                {node.pinned ? <PinOff className="size-3" /> : <Pin className="size-3" />}
               </button>
               <button
                 type="button"
@@ -416,7 +408,7 @@ export function Sidebar({
                   setRenamingId(node.id)
                   setRenameDraft(node.name)
                 }}
-                className="flex h-5 w-5 cursor-pointer items-center justify-center rounded text-[var(--nb-muted)] hover:bg-black/8 hover:text-[var(--nb-text)] dark:hover:bg-white/12"
+                className="nb-glass-micro flex h-5 w-5 cursor-pointer items-center justify-center rounded-md text-[var(--nb-muted)] hover:text-[var(--nb-text)]"
               >
                 <Pencil className="size-3" />
               </button>
@@ -427,7 +419,7 @@ export function Sidebar({
                   e.stopPropagation()
                   void onDeletePage(node.id)
                 }}
-                className="flex h-5 w-5 cursor-pointer items-center justify-center rounded text-[var(--nb-muted)] hover:bg-red-500/15 hover:text-[var(--nb-danger)]"
+                className="nb-glass-micro flex h-5 w-5 cursor-pointer items-center justify-center rounded-md text-[var(--nb-muted)] hover:border-red-400/35 hover:bg-red-500/15 hover:text-[var(--nb-danger)]"
               >
                 <Trash2 className="size-3" />
               </button>
@@ -446,96 +438,77 @@ export function Sidebar({
     <aside
       aria-label="页面导航栏"
       style={{ width: `${width}px` }}
-      className="flex h-full shrink-0 flex-col border-r border-[var(--nb-border)] bg-[var(--nb-sidebar-bg)] text-[var(--nb-text)]"
+      className="nb-chrome-sidebar flex h-full shrink-0 flex-col border-r border-[var(--nb-border)] text-[var(--nb-text)]"
     >
-      {/* Top workspace brand + collapse */}
-      <div className="flex h-11 shrink-0 items-center justify-between px-3">
+      {/* Top workspace brand + authentic Liquid GlassButtonGroup */}
+      <div className="flex h-12 shrink-0 items-center justify-between gap-2 px-3">
         <div className="flex items-center gap-2 font-semibold tracking-tight">
-          <span className="flex h-6 w-6 items-center justify-center rounded-md bg-[var(--nb-text)] text-xs font-bold text-[var(--nb-bg)]">
+          <span className="flex h-6 w-6 items-center justify-center rounded-lg bg-blue-600 text-xs font-bold text-white shadow-xs">
             N
           </span>
           <span className="text-[14px]">NoteBook</span>
         </div>
-        <div className="flex items-center gap-1">
-          <button
-            type="button"
+
+        <AdaptiveGlassButtonGroup
+          glassEnabled={glassEnabled}
+          size="sm"
+          material="clear"
+          tempo="quick"
+          aria-label="侧栏操作"
+        >
+          {defaultGroupId && (
+            <AdaptiveGlassButtonGroupItem
+              title="新建页面"
+              aria-label="新建页面"
+              onClick={() => void onCreatePage(defaultGroupId, null)}
+              className="px-2"
+            >
+              <FilePlus className="size-3.5" />
+            </AdaptiveGlassButtonGroupItem>
+          )}
+          <AdaptiveGlassButtonGroupItem
             title="新建分组"
+            aria-label="新建分组"
             onClick={() => setCreatingGroup(true)}
-            className="flex h-7 w-7 cursor-pointer items-center justify-center rounded-md text-[var(--nb-muted)] hover:bg-[var(--nb-surface-hover)] hover:text-[var(--nb-text)]"
+            className="px-2"
           >
-            <FolderPlus className="size-4" />
-          </button>
-          <button
-            type="button"
+            <FolderPlus className="size-3.5" />
+          </AdaptiveGlassButtonGroupItem>
+          <AdaptiveGlassButtonGroupSeparator />
+          <AdaptiveGlassButtonGroupItem
             title="收起侧边栏"
+            aria-label="收起侧边栏"
             onClick={onCollapseSidebar}
-            className="flex h-7 w-7 cursor-pointer items-center justify-center rounded-md text-[var(--nb-muted)] hover:bg-[var(--nb-surface-hover)] hover:text-[var(--nb-text)]"
+            className="px-2"
           >
-            <PanelLeftClose className="size-4" />
-          </button>
-        </div>
+            <PanelLeftClose className="size-3.5" />
+          </AdaptiveGlassButtonGroupItem>
+        </AdaptiveGlassButtonGroup>
       </div>
 
-      {/* Quick Search trigger */}
-      <div className="px-2.5 pb-2">
-        <button
-          type="button"
+      {/* Authentic GlassButton Search trigger (native swell + gel pull + sharp DirectWrite text) */}
+      <div className="px-2.5 pb-3">
+        <AdaptiveGlassButton
+          glassEnabled={glassEnabled}
+          material="clear"
+          size="md"
+          pull={true}
           onClick={onOpenSearch}
-          className="flex h-8 w-full cursor-pointer items-center justify-between rounded-lg border border-[var(--nb-border)] bg-[var(--nb-bg)]/80 px-2.5 text-[13px] text-[var(--nb-muted)] transition-colors hover:border-[var(--nb-muted)]/40 hover:text-[var(--nb-text)]"
+          aria-label="全局搜索笔记与公式"
+          className="h-9 w-full justify-between px-3 text-[13px] font-medium"
         >
-          <span className="flex items-center gap-2">
-            <Search className="size-3.5" />
-            <span>搜索笔记与公式…</span>
+          <span className="flex min-w-0 items-center gap-2">
+            <Search className="size-3.5 shrink-0 opacity-75" />
+            <span className="truncate">搜索笔记与公式…</span>
           </span>
-          <kbd className="rounded bg-[var(--nb-surface)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--nb-muted)]">
+          <kbd className="nb-glass-chip shrink-0 rounded-full px-2 py-0.5 font-mono text-[11px] font-medium leading-none opacity-80">
             {searchShortcutLabel}
           </kbd>
-        </button>
+        </AdaptiveGlassButton>
       </div>
 
-      {/* Scrollable tree area */}
+      {/* Scrollable tree area (pure DOM semantics) */}
       <nav className="nb-scroll min-h-0 flex-1 overflow-y-auto px-2 pb-3">
-        {/* Pinned / Favorites */}
-        {pinnedPages.length > 0 && (
-          <section className="mb-3">
-            <div className="px-2 py-1 text-[11px] font-semibold tracking-wider text-[var(--nb-muted)] uppercase">
-              常用置顶
-            </div>
-            <ul className="space-y-0.5">
-              {pinnedPages.map((p) => (
-                <li key={`pin-${p.id}`}>
-                  <div
-                    onClick={() => onSelectPage(p.id)}
-                    className={cn(
-                      'group flex h-8 cursor-pointer items-center gap-2 rounded-md px-2 text-[13.5px] transition-colors',
-                      p.id === activePageId
-                        ? 'bg-[var(--nb-surface-active)] font-medium text-[var(--nb-text)]'
-                        : 'text-[var(--nb-text-secondary)] hover:bg-[var(--nb-surface-hover)] hover:text-[var(--nb-text)]'
-                    )}
-                  >
-                    <span className="flex w-4 shrink-0 items-center justify-center text-[13px]">
-                      {p.icon || <Pin className="size-3 text-[var(--nb-accent)]" />}
-                    </span>
-                    <span className="min-w-0 flex-1 truncate">{p.name}</span>
-                    <button
-                      type="button"
-                      title="取消置顶"
-                      onClick={(e) => {
-                        e.stopPropagation()
-                        void onTogglePinPage(p.id, false)
-                      }}
-                      className="hidden h-5 w-5 shrink-0 cursor-pointer items-center justify-center rounded text-[var(--nb-muted)] hover:bg-black/8 hover:text-[var(--nb-text)] group-hover:flex dark:hover:bg-white/10"
-                    >
-                      <PinOff className="size-3" />
-                    </button>
-                  </div>
-                </li>
-              ))}
-            </ul>
-          </section>
-        )}
-
-        {/* Inline new group input */}
         {creatingGroup && (
           <div className="mb-2 px-1">
             <input
@@ -551,12 +524,11 @@ export function Sidebar({
                   setNewGroupName('')
                 }
               }}
-              className="h-8 w-full rounded-md border border-[var(--nb-accent)] bg-[var(--nb-bg)] px-2 text-[13px] text-[var(--nb-text)] outline-none"
+              className="h-8 w-full rounded-xl border border-[var(--nb-accent)] bg-[var(--nb-bg)] px-2.5 text-[13px] text-[var(--nb-text)] outline-none"
             />
           </div>
         )}
 
-        {/* Groups & infinite hierarchy page trees */}
         <div className="space-y-3">
           {groups.map((group) => {
             const roots = treesByGroup[group.id] ?? []
@@ -574,7 +546,7 @@ export function Sidebar({
                 }}
                 onDrop={(e) => handleDropOnGroup(e, group.id)}
                 className={cn(
-                  'rounded-lg transition-colors',
+                  'rounded-xl transition-colors',
                   dropGroupId === group.id && 'bg-[var(--nb-accent-soft)]'
                 )}
               >
@@ -582,7 +554,7 @@ export function Sidebar({
                   <button
                     type="button"
                     onClick={() => void onToggleGroupCollapse(group.id, !group.collapsed)}
-                    className="flex h-5 w-5 shrink-0 cursor-pointer items-center justify-center rounded hover:bg-[var(--nb-surface-hover)] hover:text-[var(--nb-text)]"
+                    className="nb-glass-micro flex h-5 w-5 shrink-0 cursor-pointer items-center justify-center rounded-md hover:text-[var(--nb-text)]"
                     aria-label={group.collapsed ? '展开分组' : '折叠分组'}
                   >
                     {group.collapsed ? (
@@ -602,7 +574,7 @@ export function Sidebar({
                         if (e.key === 'Enter') void commitGroupRename(group.id)
                         if (e.key === 'Escape') setRenamingGroupId(null)
                       }}
-                      className="min-w-0 flex-1 rounded bg-[var(--nb-bg)] px-1 py-0.5 text-[12px] font-medium text-[var(--nb-text)] outline-none ring-1 ring-[var(--nb-accent)]"
+                      className="min-w-0 flex-1 rounded bg-[var(--nb-bg)] px-1.5 py-0.5 text-[12px] font-medium text-[var(--nb-text)] outline-none ring-1 ring-[var(--nb-accent)]"
                     />
                   ) : (
                     <span
@@ -623,7 +595,7 @@ export function Sidebar({
                         type="button"
                         title="在分组内新建页面"
                         onClick={() => void onCreatePage(group.id, null)}
-                        className="flex h-5 w-5 cursor-pointer items-center justify-center rounded hover:bg-[var(--nb-surface-hover)] hover:text-[var(--nb-text)]"
+                        className="nb-glass-micro flex h-5 w-5 cursor-pointer items-center justify-center rounded-md hover:text-[var(--nb-text)]"
                       >
                         <FilePlus className="size-3.5" />
                       </button>
@@ -634,7 +606,7 @@ export function Sidebar({
                           setRenamingGroupId(group.id)
                           setGroupDraft(group.name)
                         }}
-                        className="flex h-5 w-5 cursor-pointer items-center justify-center rounded hover:bg-[var(--nb-surface-hover)] hover:text-[var(--nb-text)]"
+                        className="nb-glass-micro flex h-5 w-5 cursor-pointer items-center justify-center rounded-md hover:text-[var(--nb-text)]"
                       >
                         <Pencil className="size-3" />
                       </button>
@@ -643,7 +615,7 @@ export function Sidebar({
                           type="button"
                           title="删除分组（移入回收站）"
                           onClick={() => void onDeleteGroup(group.id)}
-                          className="flex h-5 w-5 cursor-pointer items-center justify-center rounded hover:bg-red-500/15 hover:text-[var(--nb-danger)]"
+                          className="nb-glass-micro flex h-5 w-5 cursor-pointer items-center justify-center rounded-md hover:border-red-400/35 hover:bg-red-500/15 hover:text-[var(--nb-danger)]"
                         >
                           <Trash2 className="size-3" />
                         </button>
@@ -655,14 +627,19 @@ export function Sidebar({
                 {!group.collapsed && (
                   <ul className="mt-0.5 space-y-0.5">
                     {roots.length === 0 ? (
-                      <li className="px-6 py-1.5 text-xs text-[var(--nb-muted)]">
-                        <button
-                          type="button"
+                      <li className="px-3 py-1.5">
+                        <AdaptiveGlassButton
+                          glassEnabled={glassEnabled}
+                          material="clear"
+                          size="sm"
+                          pull={true}
+                          icon={<Plus className="size-3.5" />}
+                          iconPosition="start"
                           onClick={() => void onCreatePage(group.id, null)}
-                          className="cursor-pointer hover:text-[var(--nb-text)] hover:underline"
+                          className="h-8 px-3.5 text-xs font-medium"
                         >
-                          + 新建第一篇笔记
-                        </button>
+                          新建第一篇笔记
+                        </AdaptiveGlassButton>
                       </li>
                     ) : (
                       roots.map((node) => renderNode(node, 0))
@@ -675,53 +652,63 @@ export function Sidebar({
         </div>
       </nav>
 
-      {/* Bottom minimalist bar: Trash, Import/Export, Settings */}
-      <footer className="flex shrink-0 items-center justify-between border-t border-[var(--nb-border)] px-2 py-1.5 text-[12.5px] text-[var(--nb-muted)]">
-        <button
-          type="button"
-          onClick={onOpenTrash}
-          className="flex h-8 cursor-pointer items-center gap-1.5 rounded-md px-2 transition-colors hover:bg-[var(--nb-surface-hover)] hover:text-[var(--nb-text)]"
-          title="回收站（保留 30 天）"
+      {/* Bottom authentic Liquid GlassButtonGroup dock: Trash | Import/Export | Settings */}
+      <footer className="shrink-0 border-t border-[var(--nb-border)] px-2 py-2.5">
+        <AdaptiveGlassButtonGroup
+          glassEnabled={glassEnabled}
+          size="sm"
+          material="clear"
+          aria-label="底部功能栏"
+          className="w-full justify-between"
         >
-          <Trash2 className="size-3.5" />
-          <span>回收站</span>
-          {trashCount > 0 && (
-            <span className="rounded-full bg-[var(--nb-surface-active)] px-1.5 text-[11px] font-medium text-[var(--nb-text-secondary)]">
-              {trashCount}
-            </span>
-          )}
-        </button>
-
-        <div className="flex items-center gap-0.5">
-          <button
-            type="button"
-            onClick={onOpenTransfer}
-            className="flex h-8 cursor-pointer items-center gap-1 rounded-md px-2 transition-colors hover:bg-[var(--nb-surface-hover)] hover:text-[var(--nb-text)]"
-            title="导入与导出"
+          <AdaptiveGlassButtonGroupItem
+            onClick={onOpenTrash}
+            title="回收站（保留 30 天）"
+            className="min-w-0! flex-1 justify-center gap-1! px-1.5! text-[11.5px]! font-medium [&_svg]:size-3.5!"
           >
-            <ArrowDownUp className="size-3.5" />
-            <span className="hidden xl:inline">导入导出</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => (availableUpdateVersion && onOpenUpdate ? onOpenUpdate() : onOpenSettings())}
-            className="relative flex h-8 cursor-pointer items-center gap-1 rounded-md px-2 transition-colors hover:bg-[var(--nb-surface-hover)] hover:text-[var(--nb-text)]"
+            <Trash2 className="size-3.5 shrink-0" />
+            <span>回收站</span>
+            {trashCount > 0 && (
+              <span className="nb-glass-chip rounded-full px-1 py-0.5 font-mono text-[10px] leading-none">
+                {trashCount}
+              </span>
+            )}
+          </AdaptiveGlassButtonGroupItem>
+
+          <AdaptiveGlassButtonGroupSeparator className="mx-0!" />
+
+          <AdaptiveGlassButtonGroupItem
+            onClick={onOpenTransfer}
+            title="导入与导出"
+            className="min-w-0! flex-1 justify-center gap-1! px-1.5! text-[11.5px]! font-medium [&_svg]:size-3.5!"
+          >
+            <ArrowDownUp className="size-3.5 shrink-0" />
+            <span>导入导出</span>
+          </AdaptiveGlassButtonGroupItem>
+
+          <AdaptiveGlassButtonGroupSeparator className="mx-0!" />
+
+          <AdaptiveGlassButtonGroupItem
+            onClick={() =>
+              availableUpdateVersion && onOpenUpdate ? onOpenUpdate() : onOpenSettings()
+            }
             title={
               availableUpdateVersion
                 ? `发现新版本 v${availableUpdateVersion}（点击查看更新）`
                 : '偏好设置'
             }
+            className="min-w-0! flex-1 justify-center gap-1! px-1.5! text-[11.5px]! font-medium [&_svg]:size-3.5!"
           >
-            <Settings className="size-3.5" />
+            <Settings className="size-3.5 shrink-0" />
             <span>设置</span>
             {availableUpdateVersion && (
               <span
                 aria-label={`发现新版本 v${availableUpdateVersion}`}
-                className="h-1.5 w-1.5 rounded-full bg-[var(--nb-accent)]"
+                className="h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--nb-accent)]"
               />
             )}
-          </button>
-        </div>
+          </AdaptiveGlassButtonGroupItem>
+        </AdaptiveGlassButtonGroup>
       </footer>
     </aside>
   )

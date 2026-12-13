@@ -1,28 +1,41 @@
 import {
+  ArrowDownUp,
   ArrowLeft,
   ArrowRight,
   ChevronRight,
   ChevronsDownUp,
   ChevronsUpDown,
   History,
-  ListTree,
   Maximize2,
   Minimize2,
   PanelLeftOpen,
-  Pin,
-  PinOff,
+  PanelRightClose,
+  PanelRightOpen,
   Search,
 } from 'lucide-react'
 import { useEffect, useState } from 'react'
+import {
+  GlassPopover,
+  GlassPopoverContent,
+  GlassPopoverTrigger,
+} from '@/components/liquid-glass/glass-popover'
 import type { Group, Page, PageBreadcrumb } from '@/lib/types'
 import { cn } from '@/lib/utils'
+import {
+  AdaptiveGlassButton,
+  AdaptiveGlassButtonGroup,
+  AdaptiveGlassButtonGroupItem,
+  AdaptiveGlassButtonGroupSeparator,
+} from './GlassSurface'
 
 export interface PageHeaderProps {
   page: Page | null
   group: Group | null
   breadcrumbs: PageBreadcrumb[]
+  glassEnabled: boolean
   sidebarOpen: boolean
   tocOpen: boolean
+  tocShortcutLabel: string
   canGoBack: boolean
   canGoForward: boolean
   savingState: 'idle' | 'saving' | 'saved' | 'error'
@@ -31,20 +44,22 @@ export interface PageHeaderProps {
   onGoBack: () => void
   onGoForward: () => void
   onNavigatePage: (pageId: string) => void
-  onTogglePin: () => void
   onToggleFullWidth: () => void
   onExpandAll: () => void
   onCollapseAll: () => void
   onOpenPageFind: () => void
   onOpenSnapshots: () => void
+  onOpenTransfer: () => void
 }
 
 export function PageHeader({
   page,
   group,
   breadcrumbs,
+  glassEnabled,
   sidebarOpen,
   tocOpen,
+  tocShortcutLabel,
   canGoBack,
   canGoForward,
   savingState,
@@ -53,54 +68,63 @@ export function PageHeader({
   onGoBack,
   onGoForward,
   onNavigatePage,
-  onTogglePin,
   onToggleFullWidth,
   onExpandAll,
   onCollapseAll,
   onOpenPageFind,
   onOpenSnapshots,
+  onOpenTransfer,
 }: PageHeaderProps) {
   return (
-    <header className="flex h-11 shrink-0 items-center justify-between gap-2 border-b border-[var(--nb-border)] bg-[var(--nb-bg)] px-3 select-none">
-      {/* Left: sidebar toggle + history nav + breadcrumbs */}
-      <div className="flex min-w-0 flex-1 items-center gap-1">
+    <header className="nb-chrome-header flex h-12 shrink-0 items-center justify-between gap-2 border-b border-[var(--nb-border)] px-3 select-none">
+      {/* Left: sidebar expand + authentic GlassButtonGroup Back/Forward (with hover reveal) + breadcrumbs */}
+      <div className="flex min-w-0 flex-1 items-center gap-2.5">
         {!sidebarOpen && (
-          <button
-            type="button"
+          <AdaptiveGlassButton
+            glassEnabled={glassEnabled}
+            material="clear"
+            size="sm"
+            pull={true}
             onClick={onToggleSidebar}
             title="展开左侧栏"
-            className="flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-md text-[var(--nb-muted)] hover:bg-[var(--nb-surface-hover)] hover:text-[var(--nb-text)]"
+            aria-label="展开左侧栏"
+            className="h-8 w-8 px-0"
           >
             <PanelLeftOpen className="size-4" />
-          </button>
+          </AdaptiveGlassButton>
         )}
 
-        <div className="mr-1 flex shrink-0 items-center gap-0.5">
-          <button
-            type="button"
+        <AdaptiveGlassButtonGroup
+          glassEnabled={glassEnabled}
+          size="sm"
+          material="clear"
+          tempo="quick"
+          aria-label="浏览历史导航"
+        >
+          <AdaptiveGlassButtonGroupItem
+            reveal="后退"
             onClick={onGoBack}
             disabled={!canGoBack}
             title="后退 (Alt+← 或鼠标后退键)"
-            className="flex h-7 w-7 cursor-pointer items-center justify-center rounded-md text-[var(--nb-muted)] transition-colors hover:bg-[var(--nb-surface-hover)] hover:text-[var(--nb-text)] disabled:cursor-not-allowed disabled:opacity-30"
           >
-            <ArrowLeft className="size-4" />
-          </button>
-          <button
-            type="button"
+            <ArrowLeft className="size-3.5" />
+          </AdaptiveGlassButtonGroupItem>
+          <AdaptiveGlassButtonGroupSeparator />
+          <AdaptiveGlassButtonGroupItem
+            reveal="前进"
             onClick={onGoForward}
             disabled={!canGoForward}
             title="前进 (Alt+→ 或鼠标前进键)"
-            className="flex h-7 w-7 cursor-pointer items-center justify-center rounded-md text-[var(--nb-muted)] transition-colors hover:bg-[var(--nb-surface-hover)] hover:text-[var(--nb-text)] disabled:cursor-not-allowed disabled:opacity-30"
           >
-            <ArrowRight className="size-4" />
-          </button>
-        </div>
+            <ArrowRight className="size-3.5" />
+          </AdaptiveGlassButtonGroupItem>
+        </AdaptiveGlassButtonGroup>
 
         {/* Breadcrumbs */}
         <nav aria-label="页面路径" className="flex min-w-0 items-center gap-1 text-[13px]">
           {group && (
             <>
-              <span className="shrink-0 truncate max-w-[120px] text-[var(--nb-muted)]">
+              <span className="max-w-[120px] shrink-0 truncate text-[var(--nb-muted)]">
                 {group.name}
               </span>
               {breadcrumbs.length > 0 && (
@@ -119,10 +143,10 @@ export function PageHeader({
                   type="button"
                   onClick={() => !isLast && onNavigatePage(crumb.id)}
                   className={cn(
-                    'flex max-w-[200px] items-center gap-1 truncate rounded px-1.5 py-0.5 text-left transition-colors',
+                    'flex max-w-[200px] items-center gap-1 truncate rounded-full px-2 py-0.5 text-left transition-colors',
                     isLast
                       ? 'cursor-default font-medium text-[var(--nb-text)]'
-                      : 'cursor-pointer text-[var(--nb-muted)] hover:bg-[var(--nb-surface-hover)] hover:text-[var(--nb-text)]'
+                      : 'nb-glass-micro cursor-pointer text-[var(--nb-muted)] hover:text-[var(--nb-text)]'
                   )}
                 >
                   {crumb.icon && <span className="text-[12px]">{crumb.icon}</span>}
@@ -134,111 +158,124 @@ export function PageHeader({
         </nav>
       </div>
 
-      {/* Right: status + view & fold & snapshots & TOC controls */}
-      {page && (
-        <div className="flex shrink-0 items-center gap-0.5">
-          {savingState !== 'idle' && (
-            <span
-              className={cn(
-                'mr-2 text-[11.5px]',
-                savingState === 'error' ? 'text-[var(--nb-danger)]' : 'text-[var(--nb-muted)]'
-              )}
+      {/* Right: nested authentic GlassButtonGroups (smooth reveal glide + GlassSwap morph + ALWAYS-VISIBLE TOC) */}
+      <div className="flex shrink-0 items-center gap-2.5">
+        {page && savingState !== 'idle' && (
+          <span
+            className={cn(
+              'nb-glass-chip rounded-full px-2.5 py-0.5 text-[11.5px]',
+              savingState === 'error' ? 'text-[var(--nb-danger)]' : 'text-[var(--nb-text-secondary)]'
+            )}
+          >
+            {savingState === 'saving'
+              ? '保存中…'
+              : savingState === 'saved'
+                ? '已本地保存'
+                : '保存失败'}
+          </span>
+        )}
+
+        <AdaptiveGlassButtonGroup
+          glassEnabled={glassEnabled}
+          tempo="quick"
+          aria-label="页面操作工具栏"
+        >
+          {page && (
+            <AdaptiveGlassButtonGroup
+              glassEnabled={glassEnabled}
+              size="sm"
+              material="clear"
+              aria-label="页内查找与折叠"
             >
-              {savingState === 'saving'
-                ? '保存中…'
-                : savingState === 'saved'
-                  ? '已本地保存'
-                  : '保存失败'}
-            </span>
+              <AdaptiveGlassButtonGroupItem
+                reveal="查找"
+                onClick={onOpenPageFind}
+                title="页内查找（穿透折叠块，Ctrl+F）"
+              >
+                <Search className="size-3.5" />
+              </AdaptiveGlassButtonGroupItem>
+              <AdaptiveGlassButtonGroupSeparator />
+              <AdaptiveGlassButtonGroupItem
+                reveal="全展"
+                onClick={onExpandAll}
+                title="一键展开本页全部折叠块"
+              >
+                <ChevronsUpDown className="size-3.5" />
+              </AdaptiveGlassButtonGroupItem>
+              <AdaptiveGlassButtonGroupItem
+                reveal="全折"
+                onClick={onCollapseAll}
+                title="一键折叠本页全部折叠块"
+              >
+                <ChevronsDownUp className="size-3.5" />
+              </AdaptiveGlassButtonGroupItem>
+            </AdaptiveGlassButtonGroup>
           )}
 
-          <button
-            type="button"
-            onClick={onOpenPageFind}
-            title="页内查找（穿透折叠块，Ctrl+F）"
-            className="flex h-7 w-7 cursor-pointer items-center justify-center rounded-md text-[var(--nb-muted)] hover:bg-[var(--nb-surface-hover)] hover:text-[var(--nb-text)]"
-          >
-            <Search className="size-4" />
-          </button>
+          {page && (
+            <AdaptiveGlassButtonGroup
+              glassEnabled={glassEnabled}
+              size="sm"
+              material="clear"
+              aria-label="版面、快照与导出"
+            >
+              <AdaptiveGlassButtonGroupItem
+                active={page.full_width}
+                onClick={onToggleFullWidth}
+                title={page.full_width ? '切换为标准居中栏宽' : '切换为宽幅阅读'}
+                className="px-2.5"
+              >
+                {page.full_width ? (
+                  <Minimize2 className="size-3.5" />
+                ) : (
+                  <Maximize2 className="size-3.5" />
+                )}
+                {page.full_width ? '宽幅' : '标准宽'}
+              </AdaptiveGlassButtonGroupItem>
+              <AdaptiveGlassButtonGroupSeparator />
+              <AdaptiveGlassButtonGroupItem
+                reveal="历史"
+                onClick={onOpenSnapshots}
+                title="页面历史快照与一键回滚"
+              >
+                <History className="size-3.5" />
+              </AdaptiveGlassButtonGroupItem>
+              <AdaptiveGlassButtonGroupSeparator />
+              <AdaptiveGlassButtonGroupItem
+                reveal="导出"
+                onClick={onOpenTransfer}
+                title="导入与导出当前笔记"
+              >
+                <ArrowDownUp className="size-3.5" />
+              </AdaptiveGlassButtonGroupItem>
+            </AdaptiveGlassButtonGroup>
+          )}
 
-          <button
-            type="button"
-            onClick={onExpandAll}
-            title="一键展开本页全部折叠块"
-            className="flex h-7 w-7 cursor-pointer items-center justify-center rounded-md text-[var(--nb-muted)] hover:bg-[var(--nb-surface-hover)] hover:text-[var(--nb-text)]"
+          {/* Always-visible TOC toggle glass body (works on both active page and empty state) */}
+          <AdaptiveGlassButtonGroup
+            glassEnabled={glassEnabled}
+            size="sm"
+            material="clear"
+            aria-label="目录大纲切换"
           >
-            <ChevronsUpDown className="size-4" />
-          </button>
-
-          <button
-            type="button"
-            onClick={onCollapseAll}
-            title="一键折叠本页全部折叠块"
-            className="flex h-7 w-7 cursor-pointer items-center justify-center rounded-md text-[var(--nb-muted)] hover:bg-[var(--nb-surface-hover)] hover:text-[var(--nb-text)]"
-          >
-            <ChevronsDownUp className="size-4" />
-          </button>
-
-          <span className="mx-1 h-4 w-px bg-[var(--nb-border)]" />
-
-          <button
-            type="button"
-            onClick={onToggleFullWidth}
-            title={page.full_width ? '切换为标准居中栏宽' : '切换为宽幅阅读'}
-            className={cn(
-              'flex h-7 cursor-pointer items-center gap-1 rounded-md px-2 text-xs transition-colors',
-              page.full_width
-                ? 'bg-[var(--nb-accent-soft)] text-[var(--nb-accent)]'
-                : 'text-[var(--nb-muted)] hover:bg-[var(--nb-surface-hover)] hover:text-[var(--nb-text)]'
-            )}
-          >
-            {page.full_width ? (
-              <Minimize2 className="size-3.5" />
-            ) : (
-              <Maximize2 className="size-3.5" />
-            )}
-            <span className="hidden md:inline">{page.full_width ? '宽幅' : '标准宽'}</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={onTogglePin}
-            title={page.pinned ? '取消置顶' : '置顶到常用页'}
-            className={cn(
-              'flex h-7 w-7 cursor-pointer items-center justify-center rounded-md transition-colors',
-              page.pinned
-                ? 'text-[var(--nb-accent)] hover:bg-[var(--nb-surface-hover)]'
-                : 'text-[var(--nb-muted)] hover:bg-[var(--nb-surface-hover)] hover:text-[var(--nb-text)]'
-            )}
-          >
-            {page.pinned ? <PinOff className="size-4" /> : <Pin className="size-4" />}
-          </button>
-
-          <button
-            type="button"
-            onClick={onOpenSnapshots}
-            title="页面历史快照与一键回滚"
-            className="flex h-7 cursor-pointer items-center gap-1 rounded-md px-2 text-xs text-[var(--nb-muted)] transition-colors hover:bg-[var(--nb-surface-hover)] hover:text-[var(--nb-text)]"
-          >
-            <History className="size-3.5" />
-            <span className="hidden lg:inline">历史</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={onToggleToc}
-            title={tocOpen ? '隐藏目录大纲' : '显示目录大纲'}
-            className={cn(
-              'flex h-7 w-7 cursor-pointer items-center justify-center rounded-md transition-colors',
-              tocOpen
-                ? 'bg-[var(--nb-surface-active)] text-[var(--nb-text)]'
-                : 'text-[var(--nb-muted)] hover:bg-[var(--nb-surface-hover)] hover:text-[var(--nb-text)]'
-            )}
-          >
-            <ListTree className="size-4" />
-          </button>
-        </div>
-      )}
+            <AdaptiveGlassButtonGroupItem
+              active={tocOpen}
+              onClick={onToggleToc}
+              aria-expanded={tocOpen}
+              aria-label={tocOpen ? '收起目录大纲' : '展开目录大纲'}
+              title={`${tocOpen ? '收起目录大纲' : '展开目录大纲'} (${tocShortcutLabel})`}
+              className="px-3"
+            >
+              {tocOpen ? (
+                <PanelRightClose className="size-3.5" />
+              ) : (
+                <PanelRightOpen className="size-3.5" />
+              )}
+              {'大纲'}
+            </AdaptiveGlassButtonGroupItem>
+          </AdaptiveGlassButtonGroup>
+        </AdaptiveGlassButtonGroup>
+      </div>
     </header>
   )
 }
@@ -247,11 +284,13 @@ const PRESET_ICONS = ['∫', 'λ', '∑', '∂', '◈', '⌘', '✦', '✎', '�
 
 export function PageTitleBanner({
   page,
+  glassEnabled = true,
   onRename,
   onChangeIcon,
   onFocusEditor,
 }: {
   page: Page
+  glassEnabled?: boolean
   onRename: (name: string) => Promise<void>
   onChangeIcon: (icon: string | null) => Promise<void>
   onFocusEditor: () => void
@@ -275,41 +314,81 @@ export function PageTitleBanner({
   return (
     <div className="mb-5 pt-7">
       <div className="relative flex items-center gap-2.5">
-        <button
-          type="button"
-          onClick={() => setPickerOpen((v) => !v)}
-          title="点击更换页面图标"
-          className="flex h-10 w-10 shrink-0 cursor-pointer items-center justify-center rounded-xl text-2xl transition-colors hover:bg-[var(--nb-surface-hover)]"
-        >
-          {page.icon || '📄'}
-        </button>
-
-        {pickerOpen && (
-          <div className="absolute top-12 left-0 z-20 flex flex-wrap gap-1 rounded-xl border border-[var(--nb-border)] bg-[var(--nb-bg)] p-2 shadow-lg">
-            {PRESET_ICONS.map((ic) => (
-              <button
-                key={ic}
-                type="button"
-                onClick={() => {
-                  setPickerOpen(false)
-                  void onChangeIcon(ic)
-                }}
-                className="flex h-8 w-8 cursor-pointer items-center justify-center rounded-lg text-base hover:bg-[var(--nb-surface-hover)]"
-              >
-                {ic}
-              </button>
-            ))}
+        {glassEnabled ? (
+          <GlassPopover open={pickerOpen} onOpenChange={setPickerOpen} tempo="quick">
+            <GlassPopoverTrigger
+              aria-label="点击更换页面图标"
+              title="点击更换页面图标"
+              className="h-10 w-10 rounded-2xl px-0 text-2xl"
+            >
+              {page.icon || '📄'}
+            </GlassPopoverTrigger>
+            <GlassPopoverContent over="edge" side="bottom" align="start" className="w-60 p-3">
+              <div className="flex flex-wrap gap-1.5">
+                {PRESET_ICONS.map((ic) => (
+                  <button
+                    key={ic}
+                    type="button"
+                    onClick={() => {
+                      setPickerOpen(false)
+                      void onChangeIcon(ic)
+                    }}
+                    className="flex h-8 w-8 cursor-pointer items-center justify-center rounded-xl text-base transition-colors hover:bg-black/10 dark:hover:bg-white/15"
+                  >
+                    {ic}
+                  </button>
+                ))}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPickerOpen(false)
+                    void onChangeIcon(null)
+                  }}
+                  className="h-8 cursor-pointer rounded-xl px-2.5 text-xs font-medium opacity-75 hover:bg-black/10 hover:opacity-100 dark:hover:bg-white/15"
+                >
+                  清除
+                </button>
+              </div>
+            </GlassPopoverContent>
+          </GlassPopover>
+        ) : (
+          <>
             <button
               type="button"
-              onClick={() => {
-                setPickerOpen(false)
-                void onChangeIcon(null)
-              }}
-              className="h-8 cursor-pointer rounded-lg px-2 text-xs text-[var(--nb-muted)] hover:bg-[var(--nb-surface-hover)] hover:text-[var(--nb-text)]"
+              onClick={() => setPickerOpen((v) => !v)}
+              title="点击更换页面图标"
+              className="nb-glass-micro flex h-10 w-10 shrink-0 cursor-pointer items-center justify-center rounded-xl text-2xl"
             >
-              清除
+              {page.icon || '📄'}
             </button>
-          </div>
+            {pickerOpen && (
+              <div className="absolute top-12 left-0 z-20 flex flex-wrap gap-1 rounded-2xl border border-[var(--nb-border)] bg-[var(--nb-bg)] p-2 shadow-lg">
+                {PRESET_ICONS.map((ic) => (
+                  <button
+                    key={ic}
+                    type="button"
+                    onClick={() => {
+                      setPickerOpen(false)
+                      void onChangeIcon(ic)
+                    }}
+                    className="flex h-8 w-8 cursor-pointer items-center justify-center rounded-lg text-base hover:bg-[var(--nb-surface-hover)]"
+                  >
+                    {ic}
+                  </button>
+                ))}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPickerOpen(false)
+                    void onChangeIcon(null)
+                  }}
+                  className="h-8 cursor-pointer rounded-lg px-2 text-xs text-[var(--nb-muted)] hover:bg-[var(--nb-surface-hover)] hover:text-[var(--nb-text)]"
+                >
+                  清除
+                </button>
+              </div>
+            )}
+          </>
         )}
 
         <input

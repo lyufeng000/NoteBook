@@ -1,4 +1,26 @@
-import { useEffect, type CSSProperties, type HTMLAttributes, type ReactNode } from 'react'
+import {
+  Children,
+  createContext,
+  isValidElement,
+  useContext,
+  useEffect,
+  useRef,
+  useState,
+  type ButtonHTMLAttributes,
+  type CSSProperties,
+  type HTMLAttributes,
+  type ReactNode,
+} from 'react'
+import { GlassActionButton, type GlassActionButtonProps } from '@/components/liquid-glass/glass-action-button'
+import { GlassButton, type GlassButtonProps } from '@/components/liquid-glass/glass-button'
+import {
+  GlassButtonGroup,
+  GlassButtonGroupItem,
+  GlassButtonGroupSeparator,
+  GlassButtonGroupText,
+  type GlassButtonGroupItemProps,
+  type GlassButtonGroupProps,
+} from '@/components/liquid-glass/glass-button-group'
 import { GlassCard, type GlassCardProps } from '@/components/liquid-glass/glass-card'
 import {
   GlassDialog,
@@ -8,20 +30,665 @@ import {
   GlassDialogFooter,
   GlassDialogTitle,
 } from '@/components/liquid-glass/glass-dialog'
-import { GlassButton, type GlassButtonProps } from '@/components/liquid-glass/glass-button'
+import {
+  GlassDropdownMenu,
+  GlassDropdownMenuContent,
+  GlassDropdownMenuItem,
+  GlassDropdownMenuSeparator,
+  GlassDropdownMenuTrigger,
+} from '@/components/liquid-glass/glass-dropdown-menu'
+import { GlassInput, type GlassInputProps } from '@/components/liquid-glass/glass-input'
+import {
+  GlassPopover,
+  GlassPopoverClose,
+  GlassPopoverContent,
+  GlassPopoverDescription,
+  GlassPopoverTitle,
+  GlassPopoverTrigger,
+} from '@/components/liquid-glass/glass-popover'
+import { GlassSelect, type GlassSelectOption, type GlassSelectProps } from '@/components/liquid-glass/glass-select'
+import {
+  GlassSlideToConfirm,
+  type GlassSlideToConfirmProps,
+} from '@/components/liquid-glass/glass-slide-to-confirm'
+import { GlassTabs, type GlassTabOption, type GlassTabsProps } from '@/components/liquid-glass/glass-tabs'
 import { cn } from '@/lib/utils'
 
+// Re-export authentic Liquid Glass UI components so both shell & editor share one clean entry point
+export {
+  GlassActionButton,
+  GlassButton,
+  GlassButtonGroup,
+  GlassButtonGroupItem,
+  GlassButtonGroupSeparator,
+  GlassButtonGroupText,
+  GlassCard,
+  GlassDialog,
+  GlassDialogClose,
+  GlassDialogContent,
+  GlassDialogDescription,
+  GlassDialogFooter,
+  GlassDialogTitle,
+  GlassDropdownMenu,
+  GlassDropdownMenuContent,
+  GlassDropdownMenuItem,
+  GlassDropdownMenuSeparator,
+  GlassDropdownMenuTrigger,
+  GlassInput,
+  GlassPopover,
+  GlassPopoverClose,
+  GlassPopoverContent,
+  GlassPopoverDescription,
+  GlassPopoverTitle,
+  GlassPopoverTrigger,
+  GlassSelect,
+  GlassSlideToConfirm,
+  GlassTabs,
+  type GlassActionButtonProps,
+  type GlassButtonGroupItemProps,
+  type GlassButtonGroupProps,
+  type GlassButtonProps,
+  type GlassCardProps,
+  type GlassInputProps,
+  type GlassSelectOption,
+  type GlassSelectProps,
+  type GlassSlideToConfirmProps,
+  type GlassTabOption,
+  type GlassTabsProps,
+}
+
+// ============================================================================
+// Pointer vs Keyboard modality tracker for clean dialog close focus behavior
+// ============================================================================
+
+let lastInteractionWasPointer = false
+let modalityTrackerInstalled = false
+
+function ensureModalityTracker() {
+  if (modalityTrackerInstalled || typeof window === 'undefined') return
+  modalityTrackerInstalled = true
+  window.addEventListener(
+    'pointerdown',
+    () => {
+      lastInteractionWasPointer = true
+    },
+    true
+  )
+  window.addEventListener(
+    'keydown',
+    (e) => {
+      if (e.key === 'Tab' || e.key === 'Enter' || e.key === ' ' || e.key.startsWith('Arrow')) {
+        lastInteractionWasPointer = false
+      }
+    },
+    true
+  )
+}
+
+ensureModalityTracker()
+
+// ============================================================================
+// Authentic Liquid Glass Adaptive Wrappers
+// When `glassEnabled === true`: renders the UNMODIFIED official Liquid Glass UI
+// component with full native WebGL2 optics, spring `swell`, gel `pull`, `GlassSwap`,
+// `reveal`, gooey droplets, liquid neck stretch, and `GlassLens`.
+// When `glassEnabled === false`: renders zero-<canvas> pure CSS fallbacks.
+// ============================================================================
+
+const GroupGlassContext = createContext(true)
+
 /**
- * Floating surface that renders Liquid Glass when enabled,
- * and degrades cleanly to crisp pure CSS frosted surface when disabled in Settings.
+ * Official `GlassButtonGroup` when `glassEnabled`, crisp pure-CSS toolbar when degraded.
+ * Preserves full native `swell`, nested toolbar `followGlass`, `reveal` hover expansion & `GlassSwap`.
+ */
+export function AdaptiveGlassButtonGroup({
+  glassEnabled,
+  material = 'clear',
+  size = 'sm',
+  orientation = 'horizontal',
+  className = '',
+  children,
+  ...rest
+}: { glassEnabled: boolean } & GlassButtonGroupProps) {
+  const childArray = Children.toArray(children)
+  const hasNestedGroups = childArray.some(
+    (child) =>
+      isValidElement(child) &&
+      (child.type === GlassButtonGroup || child.type === AdaptiveGlassButtonGroup)
+  )
+
+  if (hasNestedGroups) {
+    if (!glassEnabled) {
+      return (
+        <GroupGlassContext.Provider value={false}>
+          <div
+            role="toolbar"
+            className={cn(
+              'inline-flex shrink-0 gap-2',
+              orientation === 'vertical' ? 'flex-col items-stretch' : 'items-center',
+              className
+            )}
+            {...rest}
+          >
+            {children}
+          </div>
+        </GroupGlassContext.Provider>
+      )
+    }
+
+    const unwrapped = Children.map(children, (child) => {
+      if (isValidElement(child) && child.type === AdaptiveGlassButtonGroup) {
+        const {
+          glassEnabled: _childGlass,
+          material: childMaterial = 'clear',
+          size: childSize = 'sm',
+          ...innerProps
+        } = child.props as { glassEnabled: boolean } & GlassButtonGroupProps
+        return <GlassButtonGroup material={childMaterial} size={childSize} {...innerProps} />
+      }
+      return child
+    })
+
+    return (
+      <GroupGlassContext.Provider value={true}>
+        <GlassButtonGroup
+          orientation={orientation}
+          className={className}
+          {...rest}
+        >
+          {unwrapped}
+        </GlassButtonGroup>
+      </GroupGlassContext.Provider>
+    )
+  }
+
+  if (!glassEnabled) {
+    return (
+      <GroupGlassContext.Provider value={false}>
+        <div
+          role="toolbar"
+          className={cn(
+            'inline-flex shrink-0 items-center gap-0.5 rounded-full border border-[var(--nb-border)] bg-[var(--nb-surface)] p-0.5 text-[var(--nb-text)]',
+            orientation === 'vertical' && 'flex-col items-stretch rounded-2xl',
+            className
+          )}
+          {...rest}
+        >
+          {children}
+        </div>
+      </GroupGlassContext.Provider>
+    )
+  }
+
+  return (
+    <GroupGlassContext.Provider value={true}>
+      <GlassButtonGroup
+        material={material}
+        size={size}
+        orientation={orientation}
+        className={className}
+        {...rest}
+      >
+        {children}
+      </GlassButtonGroup>
+    </GroupGlassContext.Provider>
+  )
+}
+
+/**
+ * Official `GlassButtonGroupItem` (with native `reveal` & `GlassSwap`) when inside glass group,
+ * clean native button when degraded. Uses concentric inset focus ring so keyboard focus never collides with rim.
+ */
+export function AdaptiveGlassButtonGroupItem({
+  active = false,
+  reveal,
+  className = '',
+  children,
+  ...rest
+}: { active?: boolean } & GlassButtonGroupItemProps) {
+  const glassEnabled = useContext(GroupGlassContext)
+  const focusCls =
+    'focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-[#3291FF]/80 focus-visible:bg-black/[0.06] dark:focus-visible:bg-white/[0.11]'
+  const activeCls = active
+    ? 'bg-blue-500/15 text-blue-600 dark:bg-blue-400/20 dark:text-blue-300'
+    : ''
+
+  if (!glassEnabled) {
+    return (
+      <button
+        type="button"
+        aria-label={rest['aria-label'] ?? reveal}
+        className={cn(
+          'inline-flex h-7 min-w-7 shrink-0 cursor-pointer items-center justify-center gap-1.5 rounded-full px-2.5 text-[12.5px] font-medium text-[var(--nb-text-secondary)] outline-none transition-colors hover:bg-[var(--nb-surface-hover)] hover:text-[var(--nb-text)] disabled:pointer-events-none disabled:opacity-40 [&_svg]:size-3.5 [&_svg]:shrink-0',
+          focusCls,
+          activeCls,
+          className
+        )}
+        {...rest}
+      >
+        {children}
+      </button>
+    )
+  }
+
+  return (
+    <GlassButtonGroupItem
+      reveal={reveal}
+      className={cn(focusCls, activeCls, className)}
+      {...rest}
+    >
+      {children}
+    </GlassButtonGroupItem>
+  )
+}
+
+export function AdaptiveGlassButtonGroupSeparator({ className = '' }: { className?: string }) {
+  const glassEnabled = useContext(GroupGlassContext)
+  if (!glassEnabled) {
+    return <span aria-hidden className={cn('mx-0.5 h-3.5 w-px shrink-0 bg-[var(--nb-border)]', className)} />
+  }
+  return <GlassButtonGroupSeparator className={className} />
+}
+
+/**
+ * Official `GlassButton` with full native `swell`, gel `pull`, and `GlassSwap` when `glassEnabled`,
+ * crisp native button when degraded.
+ */
+export function AdaptiveGlassButton({
+  glassEnabled,
+  material = 'clear',
+  size = 'sm',
+  pull = true,
+  className = '',
+  children,
+  icon,
+  iconPosition = 'start',
+  ...rest
+}: { glassEnabled: boolean } & GlassButtonProps) {
+  const focusCls =
+    'focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-[#3291FF]/80 focus-visible:ring-offset-0'
+
+  if (!glassEnabled) {
+    const sizeCls =
+      size === 'lg'
+        ? 'h-12 px-6 text-[15px]'
+        : size === 'md'
+          ? 'h-10 px-5 text-sm'
+          : 'h-8 px-4 text-[13px]'
+    return (
+      <button
+        type="button"
+        className={cn(
+          'inline-flex shrink-0 cursor-pointer items-center justify-center gap-1.5 rounded-full border border-[var(--nb-border)] bg-[var(--nb-surface)] font-semibold whitespace-nowrap text-[var(--nb-text)] outline-none transition-colors hover:bg-[var(--nb-surface-hover)] disabled:cursor-not-allowed disabled:opacity-45 [&_svg]:size-4 [&_svg]:shrink-0',
+          sizeCls,
+          focusCls,
+          className
+        )}
+        {...(rest as ButtonHTMLAttributes<HTMLButtonElement>)}
+      >
+        {icon && iconPosition === 'start' && icon}
+        {children}
+        {icon && iconPosition === 'end' && icon}
+      </button>
+    )
+  }
+
+  return (
+    <GlassButton
+      material={material}
+      size={size}
+      pull={pull}
+      icon={icon}
+      iconPosition={iconPosition}
+      className={cn(focusCls, className)}
+      {...rest}
+    >
+      {children}
+    </GlassButton>
+  )
+}
+
+/**
+ * Official `GlassActionButton` (signature gooey droplet melt + pulse swell on async actions)
+ * when `glassEnabled`, clean async button when degraded.
+ */
+export function AdaptiveGlassActionButton({
+  glassEnabled,
+  onAction,
+  onActionError,
+  pendingLabel,
+  successLabel,
+  errorLabel,
+  children,
+  className = '',
+  size = 'sm',
+  material = 'clear',
+  ...rest
+}: { glassEnabled: boolean } & GlassActionButtonProps) {
+  const [fallbackState, setFallbackState] = useState<'idle' | 'pending' | 'success' | 'error'>('idle')
+
+  if (!glassEnabled) {
+    const run = async () => {
+      if (fallbackState === 'pending') return
+      setFallbackState('pending')
+      try {
+        await onAction()
+        setFallbackState('success')
+        if (rest.resetAfter) {
+          window.setTimeout(() => setFallbackState('idle'), rest.resetAfter)
+        }
+      } catch (err) {
+        setFallbackState('error')
+        onActionError?.(err)
+      }
+    }
+    const label =
+      fallbackState === 'pending'
+        ? (pendingLabel ?? children)
+        : fallbackState === 'success'
+          ? (successLabel ?? children)
+          : fallbackState === 'error'
+            ? (errorLabel ?? children)
+            : children
+    return (
+      <button
+        type="button"
+        disabled={rest.disabled || fallbackState === 'pending'}
+        onClick={() => void run()}
+        className={cn(
+          'inline-flex h-8 shrink-0 cursor-pointer items-center justify-center gap-1.5 rounded-full border border-[var(--nb-border)] bg-[var(--nb-surface)] px-4 text-[13px] font-semibold text-[var(--nb-text)] transition-colors hover:bg-[var(--nb-surface-hover)] disabled:cursor-not-allowed disabled:opacity-45',
+          className
+        )}
+      >
+        {label}
+      </button>
+    )
+  }
+
+  return (
+    <GlassActionButton
+      onAction={onAction}
+      onActionError={onActionError}
+      pendingLabel={pendingLabel}
+      successLabel={successLabel}
+      errorLabel={errorLabel}
+      size={size}
+      material={material}
+      className={className}
+      {...rest}
+    >
+      {children}
+    </GlassActionButton>
+  )
+}
+
+/**
+ * Official `GlassSelect` (liquid neck stretch) when `glassEnabled`, native `<select>` when degraded.
+ */
+export function AdaptiveGlassSelect({
+  glassEnabled,
+  label,
+  options,
+  value,
+  onValueChange,
+  placeholder,
+  disabled,
+  className = '',
+  tempo = 'quick',
+}: { glassEnabled: boolean } & GlassSelectProps) {
+  if (!glassEnabled) {
+    return (
+      <label className={cn('flex flex-col gap-1.5', className)}>
+        {label && <span className="text-xs font-medium text-[var(--nb-text)]">{label}</span>}
+        <select
+          value={value ?? ''}
+          disabled={disabled}
+          onChange={(e) => onValueChange?.(e.target.value)}
+          className="h-9 w-full rounded-xl border border-[var(--nb-border)] bg-[var(--nb-bg)] px-3 text-xs text-[var(--nb-text)] outline-none focus:border-[var(--nb-accent)]"
+        >
+          {options.map((o) => (
+            <option key={o.value} value={o.value} disabled={o.disabled}>
+              {typeof o.label === 'string' ? o.label : o.value}
+            </option>
+          ))}
+        </select>
+      </label>
+    )
+  }
+
+  return (
+    <GlassSelect
+      label={label}
+      options={options}
+      value={value}
+      onValueChange={onValueChange}
+      placeholder={placeholder}
+      disabled={disabled}
+      tempo={tempo}
+      className={className}
+    />
+  )
+}
+
+/**
+ * Official `GlassInput` (gooey clear droplet) when `glassEnabled`, native `<input>` when degraded.
+ */
+export function AdaptiveGlassInput({
+  glassEnabled,
+  size = 'sm',
+  start,
+  end,
+  clearable = true,
+  clearLabel = '清空',
+  value,
+  onValueChange,
+  placeholder,
+  className = '',
+  inputClassName = '',
+  onKeyDown,
+  ...rest
+}: { glassEnabled: boolean } & GlassInputProps) {
+  if (!glassEnabled) {
+    return (
+      <div
+        className={cn(
+          'flex h-8 items-center gap-2 rounded-full border border-[var(--nb-border)] bg-[var(--nb-bg)] px-3 text-[13px] text-[var(--nb-text)]',
+          className
+        )}
+      >
+        {start && <span className="flex shrink-0 opacity-65">{start}</span>}
+        <input
+          value={value ?? ''}
+          placeholder={placeholder}
+          onChange={(e) =>
+            onValueChange?.(e.target.value, {
+              reason: 'input-change',
+              event: e.nativeEvent,
+              source: 'keyboard',
+              cancel: () => {},
+              canceled: false,
+            })
+          }
+          onKeyDown={onKeyDown}
+          className={cn(
+            'min-w-0 flex-1 bg-transparent text-[13px] text-[var(--nb-text)] outline-none placeholder:text-[var(--nb-muted)]',
+            inputClassName
+          )}
+        />
+        {clearable && Boolean(value) && (
+          <button
+            type="button"
+            aria-label={clearLabel}
+            onClick={(e) =>
+              onValueChange?.('', {
+                reason: 'clear-press',
+                event: e.nativeEvent,
+                source: 'mouse',
+                cancel: () => {},
+                canceled: false,
+              })
+            }
+            className="flex h-4 w-4 shrink-0 cursor-pointer items-center justify-center rounded-full text-[10px] text-[var(--nb-muted)] hover:bg-[var(--nb-surface-hover)] hover:text-[var(--nb-text)]"
+          >
+            ✕
+          </button>
+        )}
+        {end && <span className="flex shrink-0 opacity-65">{end}</span>}
+      </div>
+    )
+  }
+
+  return (
+    <GlassInput
+      size={size}
+      start={start}
+      end={end}
+      clearable={clearable}
+      clearLabel={clearLabel}
+      value={value}
+      onValueChange={onValueChange}
+      placeholder={placeholder}
+      className={className}
+      inputClassName={inputClassName}
+      onKeyDown={onKeyDown}
+      {...rest}
+    />
+  )
+}
+
+/**
+ * Official `GlassSlideToConfirm` (liquid thumb drag-to-confirm) when `glassEnabled`,
+ * two-step confirm button when degraded.
+ */
+export function AdaptiveGlassSlideToConfirm({
+  glassEnabled,
+  children,
+  onConfirm,
+  size = 'sm',
+  fillClassName = 'bg-red-500 text-white',
+  ...rest
+}: { glassEnabled: boolean } & GlassSlideToConfirmProps) {
+  const [armed, setArmed] = useState(false)
+  const [busy, setBusy] = useState(false)
+
+  if (!glassEnabled) {
+    return armed ? (
+      <div className="flex items-center gap-2">
+        <button
+          type="button"
+          disabled={busy}
+          onClick={async () => {
+            setBusy(true)
+            try {
+              await onConfirm()
+            } finally {
+              setBusy(false)
+              setArmed(false)
+            }
+          }}
+          className="h-8 cursor-pointer rounded-full bg-red-600 px-3.5 text-xs font-semibold text-white hover:brightness-110 disabled:opacity-50"
+        >
+          {busy ? (rest.pendingLabel ?? '处理中…') : '确认执行'}
+        </button>
+        <button
+          type="button"
+          onClick={() => setArmed(false)}
+          className="h-8 cursor-pointer rounded-full border border-[var(--nb-border)] px-3 text-xs text-[var(--nb-text)]"
+        >
+          取消
+        </button>
+      </div>
+    ) : (
+      <button
+        type="button"
+        disabled={rest.disabled}
+        onClick={() => setArmed(true)}
+        className="h-8 cursor-pointer rounded-full border border-red-500/35 bg-red-500/10 px-4 text-xs font-semibold text-[var(--nb-danger)] hover:bg-red-500/18 disabled:opacity-45"
+      >
+        {children}
+      </button>
+    )
+  }
+
+  return (
+    <GlassSlideToConfirm
+      size={size}
+      fillClassName={fillClassName}
+      onConfirm={onConfirm}
+      {...rest}
+    >
+      {children}
+    </GlassSlideToConfirm>
+  )
+}
+
+/**
+ * Official `GlassTabs` (sliding `GlassLens`) when `glassEnabled`, crisp segmented pills when degraded.
+ */
+export function AdaptiveGlassTabs<T extends string>({
+  glassEnabled,
+  options,
+  value,
+  onValueChange,
+  size = 'md',
+  className = '',
+  ...aria
+}: { glassEnabled: boolean } & GlassTabsProps<T>) {
+  if (!glassEnabled) {
+    return (
+      <div
+        role="radiogroup"
+        aria-label={aria['aria-label']}
+        className={cn('inline-flex rounded-full bg-[var(--nb-surface)] p-0.5', className)}
+      >
+        {options.map((o) => {
+          const active = o.value === value
+          return (
+            <button
+              key={o.value}
+              type="button"
+              onClick={() => onValueChange(o.value)}
+              className={cn(
+                'inline-flex cursor-pointer items-center gap-1.5 rounded-full font-medium transition-colors',
+                size === 'sm' ? 'h-7 px-3 text-xs' : 'h-8 px-3.5 text-[13px]',
+                active
+                  ? 'bg-[var(--nb-bg)] text-[var(--nb-text)] shadow-xs'
+                  : 'text-[var(--nb-muted)] hover:text-[var(--nb-text)]'
+              )}
+            >
+              {o.icon}
+              <span>{o.label}</span>
+            </button>
+          )
+        })}
+      </div>
+    )
+  }
+
+  return (
+    <GlassTabs
+      options={options}
+      value={value}
+      onValueChange={onValueChange}
+      size={size}
+      className={className}
+      {...aria}
+    />
+  )
+}
+
+/**
+ * Floating surface using official `GlassCard` (unmodified kit optics) when `glassEnabled`,
+ * and crisp pure CSS surface when degraded.
  */
 export function FloatingGlassPanel({
   glassEnabled,
   className,
   children,
-  tint = 0.78,
-  blur = 8,
+  tint,
+  blur,
   optics,
+  live,
   style,
   ...rest
 }: {
@@ -31,13 +698,14 @@ export function FloatingGlassPanel({
   tint?: number
   blur?: number
   optics?: GlassCardProps['optics']
+  live?: boolean
   style?: CSSProperties
 } & Omit<HTMLAttributes<HTMLDivElement>, 'className' | 'children' | 'style'>) {
   if (!glassEnabled) {
     return (
       <div
         className={cn(
-          'rounded-2xl border border-[var(--nb-border)] bg-[var(--nb-bg)]/95 text-[var(--nb-text)] shadow-[0_20px_50px_rgba(0,0,0,0.16)] backdrop-blur-md dark:shadow-[0_20px_50px_rgba(0,0,0,0.45)]',
+          'rounded-2xl border border-[var(--nb-border)] bg-[var(--nb-bg)]/96 text-[var(--nb-text)] shadow-[0_20px_50px_rgba(0,0,0,0.16)] backdrop-blur-md dark:shadow-[0_20px_50px_rgba(0,0,0,0.45)]',
           className
         )}
         style={style}
@@ -52,8 +720,9 @@ export function FloatingGlassPanel({
     <GlassCard
       tint={tint}
       blur={blur}
+      live={live}
       optics={optics}
-      className={cn('text-[var(--nb-text)]', className)}
+      className={className}
       style={style}
       {...rest}
     >
@@ -63,8 +732,8 @@ export function FloatingGlassPanel({
 }
 
 /**
- * Modal dialog wrapper that uses Liquid GlassDialog when glassEnabled is true,
- * and clean pure-CSS accessible dialog backdrop/pane when degraded.
+ * Modal dialog wrapper using official `GlassDialog` (unmodified pane optics + pointer-modality focus cleanup)
+ * when `glassEnabled`, and clean pure-CSS accessible dialog when degraded.
  */
 export function AdaptiveGlassDialog({
   open,
@@ -85,6 +754,42 @@ export function AdaptiveGlassDialog({
   children: ReactNode
   footer?: ReactNode
 }) {
+  const [openedByPointer, setOpenedByPointer] = useState(false)
+  const triggerElRef = useRef<HTMLElement | null>(null)
+  const wasOpenRef = useRef(false)
+
+  useEffect(() => {
+    ensureModalityTracker()
+  }, [])
+
+  useEffect(() => {
+    if (open && !wasOpenRef.current) {
+      wasOpenRef.current = true
+      const byPointer = lastInteractionWasPointer
+      setOpenedByPointer(byPointer)
+      triggerElRef.current =
+        document.activeElement instanceof HTMLElement ? document.activeElement : null
+    } else if (!open && wasOpenRef.current) {
+      wasOpenRef.current = false
+      const trigger = triggerElRef.current
+      triggerElRef.current = null
+      if (openedByPointer && trigger) {
+        const clearResidue = () => {
+          if (document.activeElement === trigger) {
+            trigger.blur()
+          }
+        }
+        clearResidue()
+        const raf = requestAnimationFrame(clearResidue)
+        const timer = window.setTimeout(clearResidue, 180)
+        return () => {
+          cancelAnimationFrame(raf)
+          window.clearTimeout(timer)
+        }
+      }
+    }
+  }, [open, openedByPointer])
+
   useEffect(() => {
     if (glassEnabled || !open) return
     const onKeyDown = (e: KeyboardEvent) => {
@@ -146,22 +851,21 @@ export function AdaptiveGlassDialog({
   return (
     <GlassDialog open={open} onOpenChange={onOpenChange}>
       <GlassDialogContent
+        finalFocus={openedByPointer ? 'none' : 'trigger'}
         dim={0.32}
-        tint={0.76}
-        blur={12}
         className={cn(
-          'z-50 max-h-[calc(100dvh-2.5rem)] rounded-[28px] p-0',
+          'z-50 max-h-[calc(100dvh-2.5rem)] rounded-[32px] p-0',
           maxWidthClass
         )}
       >
-        <div className="flex max-h-[calc(100dvh-2.5rem)] w-full flex-col overflow-hidden rounded-[28px]">
-          <div className="flex items-start justify-between gap-4 border-b border-black/8 px-6 py-4 dark:border-white/10">
+        <div className="flex max-h-[calc(100dvh-2.5rem)] w-full flex-col overflow-hidden rounded-[32px]">
+          <div className="flex items-start justify-between gap-4 border-b border-black/8 px-6 py-4 dark:border-white/12">
             <div className="min-w-0">
               <GlassDialogTitle className="text-[16px] font-semibold">
                 {title}
               </GlassDialogTitle>
               {description && (
-                <GlassDialogDescription className="mt-1 text-xs opacity-70">
+                <GlassDialogDescription className="mt-1 text-xs opacity-75">
                   {description}
                 </GlassDialogDescription>
               )}
@@ -180,7 +884,7 @@ export function AdaptiveGlassDialog({
           {footer && (
             <GlassDialogFooter
               stack={false}
-              className="mx-0 mt-0 flex-nowrap items-center justify-end gap-2 border-t border-black/8 px-6 py-3 *:grow-0 *:basis-auto dark:border-white/10"
+              className="mx-0 mt-0 flex-nowrap items-center justify-end gap-2 border-t border-black/8 px-6 py-3 *:grow-0 *:basis-auto dark:border-white/12"
             >
               {footer}
             </GlassDialogFooter>
@@ -192,7 +896,7 @@ export function AdaptiveGlassDialog({
 }
 
 /**
- * Action button using GlassButton when glassEnabled is true, clean native button when degraded.
+ * Backwards-compatible action button delegating to authentic `GlassButton` with full `swell` + `pull`.
  */
 export function AdaptiveActionButton({
   glassEnabled,
@@ -213,45 +917,23 @@ export function AdaptiveActionButton({
   disabled?: boolean
   title?: string
 }) {
-  const variantClasses =
-    variant === 'primary'
-      ? 'bg-[var(--nb-accent)] text-white hover:brightness-105'
-      : variant === 'danger'
-        ? 'text-[var(--nb-danger)] hover:bg-red-500/10'
-        : ''
-
-  if (!glassEnabled) {
-    return (
-      <button
-        type="button"
-        onClick={onClick}
-        disabled={disabled}
-        title={title}
-        className={cn(
-          'inline-flex h-8 cursor-pointer items-center justify-center gap-1.5 rounded-full border border-[var(--nb-border)] bg-[var(--nb-surface)] px-3.5 text-[13px] font-medium text-[var(--nb-text)] transition-colors hover:bg-[var(--nb-surface-hover)] disabled:cursor-not-allowed disabled:opacity-45',
-          variant === 'primary' &&
-            'border-transparent bg-[var(--nb-accent)] text-white hover:brightness-110',
-          variant === 'danger' &&
-            'border-red-500/30 bg-red-500/8 text-[var(--nb-danger)] hover:bg-red-500/15',
-          className
-        )}
-      >
-        {children}
-      </button>
-    )
-  }
-
   return (
-    <GlassButton
+    <AdaptiveGlassButton
+      glassEnabled={glassEnabled}
       size={size}
       material={variant === 'primary' ? 'tinted' : 'clear'}
-      pull={false}
+      pull={true}
       onClick={onClick}
       disabled={disabled}
       title={title}
-      className={cn(variantClasses, className)}
+      className={cn(
+        variant === 'primary' && 'bg-blue-600 text-white hover:brightness-105',
+        variant === 'danger' && 'text-red-600 dark:text-red-400',
+        className
+      )}
     >
       {children}
-    </GlassButton>
+    </AdaptiveGlassButton>
   )
 }
+

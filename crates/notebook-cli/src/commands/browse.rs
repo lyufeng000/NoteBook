@@ -8,7 +8,7 @@ use crate::cli::{LsArgs, SearchArgs, TreeArgs};
 use crate::commands::{open_store, resolve_group};
 use crate::error::CliResult;
 use crate::output::{
-    print_json, truncate_preview, PinnedPageView, TreeGroupView, TreeOutput, TreePageView,
+    print_json, truncate_preview, TreeGroupView, TreeOutput, TreePageView,
 };
 
 // ============================================================================
@@ -29,7 +29,6 @@ pub fn run_tree(
 
     let tree = store.get_workspace_tree()?;
     let mut group_views = Vec::new();
-    let mut pinned_views = Vec::new();
 
     for gt in &tree.groups {
         if let Some(ref gid) = filter_group_id {
@@ -37,21 +36,11 @@ pub fn run_tree(
                 continue;
             }
         }
-        let mut pages = Vec::new();
-        for node in &gt.pages {
-            if let Some(view) = project_tree_node(
-                node,
-                &gt.group.name,
-                "",
-                args.pinned_only,
-                &mut pinned_views,
-            ) {
-                pages.push(view);
-            }
-        }
-        if args.pinned_only && pages.is_empty() {
-            continue;
-        }
+        let pages: Vec<TreePageView> = gt
+            .pages
+            .iter()
+            .map(|node| project_tree_node(node, &gt.group.name, ""))
+            .collect();
         group_views.push(TreeGroupView {
             id: gt.group.id.clone(),
             name: gt.group.name.clone(),
@@ -60,7 +49,6 @@ pub fn run_tree(
     }
 
     let output = TreeOutput {
-        pinned: pinned_views,
         groups: group_views,
     };
 
@@ -69,16 +57,9 @@ pub fn run_tree(
         return Ok(());
     }
 
-    if output.groups.is_empty() && output.pinned.is_empty() {
+    if output.groups.is_empty() {
         println!("(empty workspace)");
         return Ok(());
-    }
-
-    if !output.pinned.is_empty() {
-        println!("[Pinned]");
-        for p in &output.pinned {
-            println!("  ★ {} ({}) [{}]", p.name, p.id, p.full_path);
-        }
     }
 
     for g in &output.groups {
@@ -99,9 +80,7 @@ fn project_tree_node(
     node: &PageTreeNode,
     group_name: &str,
     parent_path: &str,
-    pinned_only: bool,
-    pinned_out: &mut Vec<PinnedPageView>,
-) -> Option<TreePageView> {
+) -> TreePageView {
     let path = if parent_path.is_empty() {
         node.page.name.clone()
     } else {
@@ -113,40 +92,24 @@ fn project_tree_node(
         format!("{group_name}/{path}")
     };
 
-    if node.page.pinned {
-        pinned_out.push(PinnedPageView {
-            id: node.page.id.clone(),
-            name: node.page.name.clone(),
-            path: path.clone(),
-            full_path: full_path.clone(),
-        });
-    }
+    let children: Vec<TreePageView> = node
+        .children
+        .iter()
+        .map(|child| project_tree_node(child, group_name, &path))
+        .collect();
 
-    let mut children = Vec::new();
-    for child in &node.children {
-        if let Some(c) = project_tree_node(child, group_name, &path, pinned_only, pinned_out) {
-            children.push(c);
-        }
-    }
-
-    if pinned_only && !node.page.pinned && children.is_empty() {
-        return None;
-    }
-
-    Some(TreePageView {
+    TreePageView {
         id: node.page.id.clone(),
         name: node.page.name.clone(),
         path,
         full_path,
-        pinned: node.page.pinned,
         children,
-    })
+    }
 }
 
 fn print_tree_node_human(node: &TreePageView, depth: usize) {
     let indent = "  ".repeat(depth);
-    let pin = if node.pinned { " ★" } else { "" };
-    println!("{indent}- {} ({}) [{}]{pin}", node.name, node.id, node.path);
+    println!("{indent}- {} ({}) [{}]", node.name, node.id, node.path);
     for child in &node.children {
         print_tree_node_human(child, depth + 1);
     }
@@ -164,7 +127,6 @@ struct LsEntry {
     group_name: String,
     path: String,
     full_path: String,
-    pinned: bool,
     version: i64,
     child_count: usize,
 }
@@ -214,7 +176,6 @@ pub fn run_ls(
                                 group_name,
                                 path: path.clone(),
                                 full_path: full_path.clone(),
-                                pinned: child.page.pinned,
                                 version: child.page.version,
                                 child_count: child.children.len(),
                             });
@@ -268,7 +229,6 @@ pub fn run_ls(
                         group_name: gt.group.name.clone(),
                         path: path.clone(),
                         full_path: full_path.clone(),
-                        pinned: node.page.pinned,
                         version: node.page.version,
                         child_count: node.children.len(),
                     });
@@ -293,15 +253,14 @@ pub fn run_ls(
     }
 
     for item in &output.items {
-        let pin = if item.pinned { " ★" } else { "" };
         let kids = if item.child_count > 0 {
             format!(" ({} children)", item.child_count)
         } else {
             String::new()
         };
         println!(
-            "{}  {}  [{}] v{}{}{}",
-            item.id, item.name, item.full_path, item.version, pin, kids
+            "{}  {}  [{}] v{}{}",
+            item.id, item.name, item.full_path, item.version, kids
         );
     }
 
@@ -349,7 +308,6 @@ fn collect_group_root_entries(
                     group_name: gt.group.name.clone(),
                     path: path.clone(),
                     full_path: full_path.clone(),
-                    pinned: node.page.pinned,
                     version: node.page.version,
                     child_count: node.children.len(),
                 });

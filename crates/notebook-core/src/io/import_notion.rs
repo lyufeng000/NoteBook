@@ -194,7 +194,6 @@ pub fn import_notion(
             parent_id: parent_page_id.clone(),
             sort_order: None,
             icon: None,
-            pinned: Some(false),
             full_width: Some(store.config().appearance.default_full_width),
         })?;
         imported_pages += 1;

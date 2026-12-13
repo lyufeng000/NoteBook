@@ -37,7 +37,6 @@ pub struct TreePageView {
     pub name: String,
     pub path: String,
     pub full_path: String,
-    pub pinned: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub children: Vec<TreePageView>,
 }
@@ -50,20 +49,9 @@ pub struct TreeGroupView {
     pub pages: Vec<TreePageView>,
 }
 
-/// Lean pinned page entry for `nb tree`.
-#[derive(Debug, Clone, Serialize)]
-pub struct PinnedPageView {
-    pub id: String,
-    pub name: String,
-    pub path: String,
-    pub full_path: String,
-}
-
 /// Top-level JSON output of `nb tree`.
 #[derive(Debug, Clone, Serialize)]
 pub struct TreeOutput {
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub pinned: Vec<PinnedPageView>,
     pub groups: Vec<TreeGroupView>,
 }
 
@@ -75,7 +63,6 @@ pub struct PageSummaryView {
     pub group_id: String,
     pub parent_id: Option<String>,
     pub icon: Option<String>,
-    pub pinned: bool,
     pub full_width: bool,
     pub version: i64,
     pub path: String,
@@ -90,7 +77,6 @@ impl PageSummaryView {
             group_id: page.group_id.clone(),
             parent_id: page.parent_id.clone(),
             icon: page.icon.clone(),
-            pinned: page.pinned,
             full_width: page.full_width,
             version: page.version,
             path,

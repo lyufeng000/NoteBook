@@ -3,7 +3,12 @@ import { useEffect, useState } from 'react'
 import { notebookApi } from '@/lib/ipc'
 import type { TrashItem } from '@/lib/types'
 import { formatRelativeTime } from '@/lib/utils'
-import { AdaptiveActionButton, AdaptiveGlassDialog } from './GlassSurface'
+import {
+  AdaptiveGlassActionButton,
+  AdaptiveGlassButton,
+  AdaptiveGlassDialog,
+  AdaptiveGlassSlideToConfirm,
+} from './GlassSurface'
 
 export interface TrashDialogProps {
   open: boolean
@@ -22,7 +27,6 @@ export function TrashDialog({
 }: TrashDialogProps) {
   const [items, setItems] = useState<TrashItem[]>([])
   const [loading, setLoading] = useState(false)
-  const [confirmEmpty, setConfirmEmpty] = useState(false)
 
   const load = async () => {
     setLoading(true)
@@ -38,7 +42,6 @@ export function TrashDialog({
 
   useEffect(() => {
     if (open) {
-      setConfirmEmpty(false)
       void load()
     }
   }, [open])
@@ -51,6 +54,7 @@ export function TrashDialog({
       onNotify(`已恢复「${item.name}」`, 'success')
     } catch (err) {
       onNotify(`恢复失败：${String(err)}`, 'error')
+      throw err
     }
   }
 
@@ -68,12 +72,12 @@ export function TrashDialog({
   const handleEmptyTrash = async () => {
     try {
       const res = await notebookApi.emptyTrash()
-      setConfirmEmpty(false)
       await load()
       await onChanged()
       onNotify(`已清空回收站（清理 ${res.purged_count} 项并整理孤立附件空间）`, 'success')
     } catch (err) {
       onNotify(`清空回收站失败：${String(err)}`, 'error')
+      throw err
     }
   }
 
@@ -87,41 +91,17 @@ export function TrashDialog({
       glassEnabled={glassEnabled}
       title="回收站"
       description="删除的页面与分组默认保留 30 天，可随时恢复；清空回收站将同时触发孤立附件 GC 与空间整理。"
-      maxWidthClass="w-[min(38rem,calc(100vw-2rem))]"
+      maxWidthClass="w-[min(40rem,calc(100vw-2rem))]"
       footer={
-        <>
-          {items.length > 0 &&
-            (confirmEmpty ? (
-              <div className="flex items-center gap-2">
-                <span className="text-xs text-[var(--nb-danger)]">确认彻底清空？</span>
-                <AdaptiveActionButton
-                  glassEnabled={glassEnabled}
-                  variant="danger"
-                  onClick={() => void handleEmptyTrash()}
-                >
-                  确认清空并 GC
-                </AdaptiveActionButton>
-                <AdaptiveActionButton
-                  glassEnabled={glassEnabled}
-                  onClick={() => setConfirmEmpty(false)}
-                >
-                  取消
-                </AdaptiveActionButton>
-              </div>
-            ) : (
-              <AdaptiveActionButton
-                glassEnabled={glassEnabled}
-                variant="danger"
-                onClick={() => setConfirmEmpty(true)}
-              >
-                <Trash2 className="size-3.5" />
-                <span>清空回收站</span>
-              </AdaptiveActionButton>
-            ))}
-          <AdaptiveActionButton glassEnabled={glassEnabled} onClick={() => onOpenChange(false)}>
-            关闭
-          </AdaptiveActionButton>
-        </>
+        <AdaptiveGlassButton
+          glassEnabled={glassEnabled}
+          material="clear"
+          size="sm"
+          pull={true}
+          onClick={() => onOpenChange(false)}
+        >
+          关闭
+        </AdaptiveGlassButton>
       }
     >
       {loading ? (
@@ -129,52 +109,78 @@ export function TrashDialog({
       ) : items.length === 0 ? (
         <div className="py-12 text-center text-sm text-[var(--nb-muted)]">回收站为空</div>
       ) : (
-        <ul className="space-y-2">
-          {items.map((item) => (
-            <li
-              key={`${item.kind}-${item.id}`}
-              className="flex items-center justify-between gap-3 rounded-xl border border-black/8 bg-black/[0.025] px-3.5 py-2.5 dark:border-white/10 dark:bg-white/[0.04]"
-            >
-              <div className="flex min-w-0 flex-1 items-center gap-2.5">
-                <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-black/6 text-[var(--nb-muted)] dark:bg-white/8">
-                  {item.kind === 'group' ? (
-                    <Folder className="size-4" />
-                  ) : (
-                    <FileText className="size-4" />
-                  )}
-                </span>
-                <div className="min-w-0 flex-1">
-                  <div className="truncate text-[13.5px] font-medium text-[var(--nb-text)]">
-                    {item.name}
-                  </div>
-                  <div className="mt-0.5 text-[11.5px] text-[var(--nb-muted)]">
-                    {item.kind === 'group' ? '分组' : '页面'} · 删除于{' '}
-                    {formatRelativeTime(item.deleted_at)} · 剩余 {daysRemaining(item.expires_at)} 天
+        <div className="space-y-4">
+          <ul className="space-y-2">
+            {items.map((item) => (
+              <li
+                key={`${item.kind}-${item.id}`}
+                className="flex items-center justify-between gap-3 rounded-2xl border border-black/8 bg-[#f4f6fa]/85 px-3.5 py-2.5 dark:border-white/10 dark:bg-[#1c202a]/85"
+              >
+                <div className="flex min-w-0 flex-1 items-center gap-2.5">
+                  <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-black/6 text-[var(--nb-muted)] dark:bg-white/8">
+                    {item.kind === 'group' ? (
+                      <Folder className="size-4" />
+                    ) : (
+                      <FileText className="size-4" />
+                    )}
+                  </span>
+                  <div className="min-w-0 flex-1">
+                    <div className="truncate text-[13.5px] font-medium text-[var(--nb-text)]">
+                      {item.name}
+                    </div>
+                    <div className="mt-0.5 text-[11.5px] text-[var(--nb-muted)]">
+                      {item.kind === 'group' ? '分组' : '页面'} · 删除于{' '}
+                      {formatRelativeTime(item.deleted_at)} · 剩余 {daysRemaining(item.expires_at)}{' '}
+                      天
+                    </div>
                   </div>
                 </div>
-              </div>
 
-              <div className="flex shrink-0 items-center gap-1.5">
-                <button
-                  type="button"
-                  onClick={() => void handleRestore(item)}
-                  className="inline-flex h-8 cursor-pointer items-center gap-1 rounded-full border border-black/10 px-3 text-xs font-medium hover:bg-black/8 dark:border-white/15 dark:hover:bg-white/10"
-                >
-                  <RotateCcw className="size-3.5" />
-                  <span>恢复</span>
-                </button>
-                <button
-                  type="button"
-                  title="永久删除"
-                  onClick={() => void handlePurge(item)}
-                  className="flex h-8 w-8 cursor-pointer items-center justify-center rounded-full text-[var(--nb-muted)] hover:bg-red-500/15 hover:text-[var(--nb-danger)]"
-                >
-                  <Trash2 className="size-3.5" />
-                </button>
-              </div>
-            </li>
-          ))}
-        </ul>
+                <div className="flex shrink-0 items-center gap-2">
+                  <AdaptiveGlassActionButton
+                    glassEnabled={glassEnabled}
+                    material="clear"
+                    size="sm"
+                    icon={<RotateCcw className="size-3.5" />}
+                    pendingLabel="恢复中…"
+                    successLabel="已恢复"
+                    onAction={() => handleRestore(item)}
+                  >
+                    恢复
+                  </AdaptiveGlassActionButton>
+                  <AdaptiveGlassButton
+                    glassEnabled={glassEnabled}
+                    material="clear"
+                    size="sm"
+                    pull={true}
+                    title="永久删除"
+                    aria-label={`永久删除 ${item.name}`}
+                    onClick={() => void handlePurge(item)}
+                    className="h-8 w-8 px-0 text-red-600 dark:text-red-400"
+                  >
+                    <Trash2 className="size-3.5" />
+                  </AdaptiveGlassButton>
+                </div>
+              </li>
+            ))}
+          </ul>
+
+          {/* Official Liquid GlassSlideToConfirm for destructive Empty Trash */}
+          <div className="rounded-2xl border border-red-500/20 bg-red-500/[0.04] p-3.5">
+            <AdaptiveGlassSlideToConfirm
+              glassEnabled={glassEnabled}
+              size="sm"
+              fillClassName="bg-red-500 text-white"
+              pendingLabel="正在清空并整理附件空间…"
+              successLabel="回收站已清空"
+              resetAfter={1400}
+              onConfirm={handleEmptyTrash}
+              className="w-full"
+            >
+              滑动清空回收站并执行空间回收
+            </AdaptiveGlassSlideToConfirm>
+          </div>
+        </div>
       )}
     </AdaptiveGlassDialog>
   )

@@ -337,7 +337,6 @@ fn import_external_nb_remaps_all_ids_rewrites_internal_links_and_dedups_assets()
                 parent_id: None,
                 sort_order: None,
                 icon: Some("📚".into()),
-                pinned: None,
                 full_width: Some(true),
             })
             .unwrap();
@@ -348,7 +347,6 @@ fn import_external_nb_remaps_all_ids_rewrites_internal_links_and_dedups_assets()
                 parent_id: Some(parent.id.clone()),
                 sort_order: None,
                 icon: None,
-                pinned: None,
                 full_width: None,
             })
             .unwrap();
@@ -416,7 +414,6 @@ fn import_external_nb_remaps_all_ids_rewrites_internal_links_and_dedups_assets()
             parent_id: None,
             sort_order: None,
             icon: None,
-            pinned: None,
             full_width: None,
         })
         .unwrap();
@@ -493,7 +490,6 @@ fn export_markdown_and_standalone_offline_html_preserve_all_blocks_assets_and_em
             parent_id: None,
             sort_order: None,
             icon: Some("📡".into()),
-            pinned: None,
             full_width: None,
         })
         .unwrap();
@@ -504,7 +500,6 @@ fn export_markdown_and_standalone_offline_html_preserve_all_blocks_assets_and_em
             parent_id: Some(root.id.clone()),
             sort_order: None,
             icon: None,
-            pinned: None,
             full_width: None,
         })
         .unwrap();
@@ -834,7 +829,6 @@ fn export_html_sanitizes_xss_css_and_notion_zip_blocks_dotdot_traversal() {
             parent_id: None,
             sort_order: None,
             icon: None,
-            pinned: None,
             full_width: None,
         })
         .unwrap();

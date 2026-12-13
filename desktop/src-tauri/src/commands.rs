@@ -236,7 +236,6 @@ struct UpdatePageParams {
     sort_order: Option<f64>,
     #[serde(default, deserialize_with = "deserialize_double_option")]
     icon: Option<Option<String>>,
-    pinned: Option<bool>,
     full_width: Option<bool>,
 }
 
@@ -584,7 +583,6 @@ pub fn create_page(
                 parent_id,
                 sort_order: None,
                 icon,
-                pinned: None,
                 full_width,
             })
             .map_err(map_err)?;
@@ -636,7 +634,6 @@ pub fn update_page(state: State<'_, AppState>, request: Request<'_>) -> Result<P
 
         let need_meta = params.name.is_some()
             || params.icon.is_some()
-            || params.pinned.is_some()
             || params.full_width.is_some()
             || (!need_move && params.sort_order.is_some());
 
@@ -647,7 +644,6 @@ pub fn update_page(state: State<'_, AppState>, request: Request<'_>) -> Result<P
                     UpdatePageInput {
                         name: params.name,
                         icon: params.icon,
-                        pinned: params.pinned,
                         full_width: params.full_width,
                         sort_order: if need_move { None } else { params.sort_order },
                         expected_version: None,

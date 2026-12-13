@@ -20,7 +20,6 @@ export interface Page {
   parent_id: string | null
   sort_order: number
   icon: string | null
-  pinned: boolean
   full_width: boolean
   version: number
   deleted_at: number | null
@@ -343,7 +342,7 @@ export interface AppConfig {
 
 export const DEFAULT_APP_CONFIG: AppConfig = {
   appearance: {
-    theme: 'system',
+    theme: 'light',
     font_family: 'system-ui',
     code_font_family: 'JetBrains Mono',
     math_scale: 1.05,

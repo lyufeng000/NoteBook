@@ -83,7 +83,6 @@ $$
             "考研数学",
             "--icon",
             "📐",
-            "--pin",
             "--markdown",
             md_body,
         ],
@@ -92,7 +91,7 @@ $$
     let created = parse_stdout_json(&out);
     let math_id = created["page"]["id"].as_str().unwrap().to_string();
     assert!(math_id.starts_with("pg_"));
-    assert_eq!(created["page"]["pinned"], json!(true));
+    assert!(created["page"].get("pinned").is_none());
     assert_eq!(created["page"]["full_path"], json!("考研数学/高数"));
     assert_eq!(created["blocks_inserted"], json!(4));
 
@@ -125,12 +124,12 @@ $$
     assert_eq!(child["page"]["path"], json!("高数/微积分"));
     assert_eq!(child["page"]["full_path"], json!("考研数学/高数/微积分"));
 
-    // 3. `nb tree --json` returns ultra-lean hierarchy
+    // 3. `nb tree --json` returns ultra-lean hierarchy without pin fields
     let tree = parse_stdout_json(&run_nb(&["--json", "tree"], Some(base)));
-    assert_eq!(tree["pinned"].as_array().unwrap().len(), 1);
-    assert_eq!(tree["pinned"][0]["id"], json!(math_id));
+    assert!(tree.get("pinned").is_none());
     assert_eq!(tree["groups"][0]["name"], json!("考研数学"));
     assert_eq!(tree["groups"][0]["pages"][0]["name"], json!("高数"));
+    assert!(tree["groups"][0]["pages"][0].get("pinned").is_none());
     assert_eq!(
         tree["groups"][0]["pages"][0]["children"][0]["path"],
         json!("高数/微积分")
@@ -303,7 +302,7 @@ fn dual_identifier_and_ambiguous_page_disambiguation() {
     ));
     assert_eq!(by_id["page"]["id"], json!(id_a));
 
-    // Page update (pin, full-width, icon) & move (--root)
+    // Page update (full-width, icon) & move (--root)
     let updated = parse_stdout_json(&run_nb(
         &[
             "--file",
@@ -314,14 +313,34 @@ fn dual_identifier_and_ambiguous_page_disambiguation() {
             &id_a,
             "--icon",
             "⭐",
-            "--pin",
             "--full-width",
         ],
         None,
     ));
     assert_eq!(updated["icon"], json!("⭐"));
-    assert_eq!(updated["pinned"], json!(true));
+    assert!(updated.get("pinned").is_none());
     assert_eq!(updated["full_width"], json!(true));
+
+    // Legacy v0.1.0 DB rows with `pinned = 1` remain readable via CLI without surfacing pin fields
+    {
+        let conn = Connection::open(&db).unwrap();
+        conn.execute("UPDATE pages SET pinned = 1 WHERE id = ?1", [&id_a])
+            .unwrap();
+    }
+    let compat_tree = parse_stdout_json(&run_nb(&["--file", db_str, "--json", "tree"], None));
+    assert!(compat_tree.get("pinned").is_none());
+    let compat_get = parse_stdout_json(&run_nb(
+        &["--file", db_str, "--json", "page", "get", &id_a],
+        None,
+    ));
+    assert_eq!(compat_get["page"]["id"], json!(id_a));
+    assert!(compat_get["page"].get("pinned").is_none());
+
+    // Removed CLI pin flags are rejected cleanly by clap
+    let bad_tree_flag = run_nb(&["--file", db_str, "tree", "--pinned-only"], None);
+    assert_eq!(bad_tree_flag.status.code(), Some(2));
+    let bad_update_flag = run_nb(&["--file", db_str, "page", "update", &id_a, "--pin"], None);
+    assert_eq!(bad_update_flag.status.code(), Some(2));
 
     let moved = parse_stdout_json(&run_nb(
         &["--file", db_str, "--json", "page", "move", &id_a, "--root"],
@@ -698,6 +717,13 @@ fn config_trash_vacuum_and_export_nb_flows() {
     ));
     assert_eq!(patched_num["value"], json!(35));
 
+    // Default theme on fresh workspace is light
+    let initial_theme = parse_stdout_json(&run_nb(
+        &["--json", "config", "get", "appearance.theme"],
+        Some(base),
+    ));
+    assert_eq!(initial_theme["value"], json!("light"));
+
     // Unquoted string ergonomics for string keys
     let patched_theme = parse_stdout_json(&run_nb(
         &["--json", "config", "set", "appearance.theme", "dark"],
@@ -710,7 +736,7 @@ fn config_trash_vacuum_and_export_nb_flows() {
 
     let reset = parse_stdout_json(&run_nb(&["--json", "config", "reset"], Some(base)));
     assert_eq!(reset["config"]["advanced"]["snapshot_max_per_page"], json!(20));
-    assert_eq!(reset["config"]["appearance"]["theme"], json!("system"));
+    assert_eq!(reset["config"]["appearance"]["theme"], json!("light"));
 
     // 2. Trash list / restore / purge / empty
     let p1 = parse_stdout_json(&run_nb(

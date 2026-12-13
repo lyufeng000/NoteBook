@@ -86,7 +86,6 @@ fn portable_paths_and_wal_checkpoint_and_data_version() {
                 parent_id: None,
                 sort_order: None,
                 icon: None,
-                pinned: None,
                 full_width: None,
             })
             .unwrap();
@@ -190,7 +189,6 @@ fn groups_pages_tree_and_dual_identifier_disambiguation() {
             parent_id: None,
             sort_order: None,
             icon: Some("📐".into()),
-            pinned: Some(true),
             full_width: Some(false),
         })
         .unwrap();
@@ -201,7 +199,6 @@ fn groups_pages_tree_and_dual_identifier_disambiguation() {
             parent_id: None,
             sort_order: None,
             icon: None,
-            pinned: None,
             full_width: None,
         })
         .unwrap();
@@ -214,7 +211,6 @@ fn groups_pages_tree_and_dual_identifier_disambiguation() {
             parent_id: Some(p_math.id.clone()),
             sort_order: None,
             icon: None,
-            pinned: None,
             full_width: None,
         })
         .unwrap();
@@ -225,7 +221,6 @@ fn groups_pages_tree_and_dual_identifier_disambiguation() {
             parent_id: Some(p_la.id.clone()),
             sort_order: None,
             icon: None,
-            pinned: None,
             full_width: None,
         })
         .unwrap();
@@ -236,7 +231,6 @@ fn groups_pages_tree_and_dual_identifier_disambiguation() {
             parent_id: None,
             sort_order: None,
             icon: None,
-            pinned: None,
             full_width: None,
         })
         .unwrap();
@@ -281,8 +275,23 @@ fn groups_pages_tree_and_dual_identifier_disambiguation() {
 
     let tree = store.get_workspace_tree().unwrap();
     assert_eq!(tree.groups.len(), 2);
-    assert_eq!(tree.pinned_pages.len(), 1);
-    assert_eq!(tree.pinned_pages[0].id, p_math.id);
+
+    // Legacy v0.1.0 compatibility: rows with `pinned = 1` in SQLite still read & update cleanly,
+    // while new pages keep the legacy column at DEFAULT 0.
+    store
+        .db()
+        .conn()
+        .execute("UPDATE pages SET pinned = 1 WHERE id = ?1", [&p_math.id])
+        .unwrap();
+    assert_eq!(store.get_page(&p_math.id).unwrap().id, p_math.id);
+    let legacy_col_default: i64 = store
+        .db()
+        .conn()
+        .query_row("SELECT pinned FROM pages WHERE id = ?1", [&p_la.id], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(legacy_col_default, 0);
 
     // 6. Move page cycle rejection & cross-group move cascading group_id to descendants.
     let cycle_err = store.move_page(MovePageInput {
@@ -347,7 +356,6 @@ fn blocks_lazy_loading_toc_optimistic_lock_and_single_block_crud() {
             parent_id: None,
             sort_order: None,
             icon: None,
-            pinned: None,
             full_width: None,
         })
         .unwrap();
@@ -536,7 +544,6 @@ fn search_global_fts5_and_in_page_penetrating_collapsed() {
             parent_id: None,
             sort_order: None,
             icon: None,
-            pinned: None,
             full_width: None,
         })
         .unwrap();
@@ -648,7 +655,6 @@ fn snapshots_zstd_cli_mandatory_manual_throttle_rolling_20_and_rollback() {
             parent_id: None,
             sort_order: None,
             icon: None,
-            pinned: None,
             full_width: None,
         })
         .unwrap();
@@ -820,7 +826,6 @@ fn assets_dedup_gc_and_vacuum() {
             parent_id: None,
             sort_order: None,
             icon: None,
-            pinned: None,
             full_width: None,
         })
         .unwrap();
@@ -931,7 +936,6 @@ fn trash_30_day_soft_delete_restore_empty_and_expiry_purge() {
             parent_id: None,
             sort_order: None,
             icon: None,
-            pinned: None,
             full_width: None,
         })
         .unwrap();
@@ -942,7 +946,6 @@ fn trash_30_day_soft_delete_restore_empty_and_expiry_purge() {
             parent_id: Some(parent.id.clone()),
             sort_order: None,
             icon: None,
-            pinned: None,
             full_width: None,
         })
         .unwrap();
@@ -1038,7 +1041,6 @@ fn export_full_and_subtree_via_vacuum_into() {
             parent_id: None,
             sort_order: None,
             icon: None,
-            pinned: None,
             full_width: None,
         })
         .unwrap();
@@ -1049,7 +1051,6 @@ fn export_full_and_subtree_via_vacuum_into() {
             parent_id: Some(root_math.id.clone()),
             sort_order: None,
             icon: None,
-            pinned: None,
             full_width: None,
         })
         .unwrap();
@@ -1060,7 +1061,6 @@ fn export_full_and_subtree_via_vacuum_into() {
             parent_id: Some(sub_calc.id.clone()),
             sort_order: None,
             icon: None,
-            pinned: None,
             full_width: None,
         })
         .unwrap();
@@ -1071,7 +1071,6 @@ fn export_full_and_subtree_via_vacuum_into() {
             parent_id: None,
             sort_order: None,
             icon: None,
-            pinned: None,
             full_width: None,
         })
         .unwrap();
@@ -1175,6 +1174,8 @@ fn config_read_write_sanitize_patch_and_reset() {
     let mut store = NotebookStore::open_portable(paths.clone()).unwrap();
 
     let mut cfg = AppConfig::default();
+    assert_eq!(cfg.appearance.theme, ThemeMode::Light);
+    assert_eq!(store.config().appearance.theme, ThemeMode::Light);
     cfg.appearance.theme = ThemeMode::Dark;
     cfg.appearance.font_family = "PingFang SC".into();
     cfg.appearance.math_scale = 1.2;
@@ -1213,9 +1214,10 @@ fn config_read_write_sanitize_patch_and_reset() {
         .patch_config("advanced.non_existent_key", json!(true))
         .is_err());
 
-    // Reset restores factory defaults.
+    // Reset restores factory defaults (including default light theme).
     let reset = store.reset_config().unwrap();
     assert_eq!(reset, AppConfig::default());
+    assert_eq!(reset.appearance.theme, ThemeMode::Light);
 }
 
 #[test]
@@ -1401,7 +1403,6 @@ fn lazy_save_preserves_unexpanded_collapsed_subtrees_and_toc_toggleable() {
             parent_id: None,
             sort_order: None,
             icon: None,
-            pinned: None,
             full_width: None,
         })
         .unwrap();

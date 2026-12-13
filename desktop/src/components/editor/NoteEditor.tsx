@@ -714,15 +714,6 @@ export const NoteEditor = forwardRef<NoteEditorHandle, NoteEditorProps>(function
           <EditorContent editor={editor} />
         </div>
 
-        {/* Floating Liquid Glass Overlays & Contextual Menus */}
-        {editor && (
-          <>
-            <SlashCommandMenu editor={editor} />
-            <SelectionBubbleMenu editor={editor} />
-            <TableControls editor={editor} />
-          </>
-        )}
-
         <input
           ref={imageInputRef}
           type="file"
@@ -731,6 +722,15 @@ export const NoteEditor = forwardRef<NoteEditorHandle, NoteEditorProps>(function
           onChange={handleManualImagePick}
         />
       </article>
+
+      {/* Floating Liquid Glass Overlays & Contextual Menus (outside pure-DOM .nb-editor-canvas) */}
+      {editor && (
+        <>
+          <SlashCommandMenu editor={editor} />
+          <SelectionBubbleMenu editor={editor} />
+          <TableControls editor={editor} />
+        </>
+      )}
     </EditorContextProvider>
   )
 })
