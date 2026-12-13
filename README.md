@@ -94,7 +94,7 @@ NoteBook/
 │   ├── src/                  # React 19 + Tailwind CSS v4 + TipTap + Liquid Glass UI
 │   └── src-tauri/            # Tauri 2 桌面宿主（便携路径/单实例/自定义协议/热刷新/自动更新）
 ├── skills/notebook/SKILL.md  # Agent 按需技能规范
-└── .github/workflows/        # CI 校验与 Tag 自动签名发布工作流
+└── scripts/release-local.ps1 # 本机一键签名构建、生成 latest.json 与手动发版脚本
 ```
 
 ---
@@ -123,20 +123,31 @@ Set-Location desktop
 pnpm run dev          # 或使用 tauri dev 启动完整桌面窗口
 ```
 
-### 构建签名安装包与发布
+### 本机签名构建与手动发版
 
-本地打包 Windows NSIS 正式安装包（自动同级打包 Release `nb.exe` 与 `SKILL.md`）：
+本项目关闭了 GitHub Actions 云端构建，统一通过本机脚本 [`scripts/release-local.ps1`](scripts/release-local.ps1) 完成签名构建与手动发版（自动加载 Visual Studio BuildTools `vcvars64.bat` 并复用本机 `sccache` / Cargo 缓存，同时保持应用内自动更新清单 `latest.json` 无缝可用）：
+
+- **私钥位置**：默认读取 `$env:TAURI_SIGNING_PRIVATE_KEY`，未设置时自动读取本机 `%USERPROFILE%\.tauri\notebook.key`（也可通过 `-SigningKeyPath` 指定；私钥仅保存在本机，严禁提交至仓库）。
+- **产物汇总目录**：每次构建后会自动校验 Ed25519 签名 KeyID 与 `desktop/src-tauri/tauri.conf.json` 公钥一致，生成无 BOM UTF-8 的 `latest.json`，并将全部 5 项发布资产汇总至 `target/release/release-bundle/v<version>/`：
+  - `NoteBook_<version>_x64-setup.exe`
+  - `NoteBook_<version>_x64-setup.exe.sig`
+  - `latest.json`
+  - `nb-windows-x64.exe`
+  - `SKILL.md`
 
 ```powershell
-# 若启用自动更新签名，提前配置私钥环境变量（私钥严禁提交至仓库）
-$env:TAURI_SIGNING_PRIVATE_KEY = Get-Content -Raw "<path-to-private.key>"
-$env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD = ""
+# 1. 仅本机签名构建（完整跑前端 typecheck + build 与 Rust 工作区测试）
+powershell -ExecutionPolicy Bypass -File scripts/release-local.ps1 -BuildOnly
 
-Set-Location desktop
-tauri build --bundles nsis
+# 2. 仅本机极速签名构建（跳过测试）
+powershell -ExecutionPolicy Bypass -File scripts/release-local.ps1 -BuildOnly -SkipTests
+
+# 3. 升级版本号并本机签名构建（自动同步 6 处版本声明并刷新 Cargo.lock，提交推送 main 后再执行 -Publish）
+powershell -ExecutionPolicy Bypass -File scripts/release-local.ps1 -Version 0.1.2 -BuildOnly
+
+# 4. 正式手动发版：本机签名构建、创建/推送 tag 并通过 gh CLI 发布全部 5 项资产至 GitHub Releases
+powershell -ExecutionPolicy Bypass -File scripts/release-local.ps1 -Publish -Notes "本次更新说明"
 ```
-
-推送版本标签（如 `v0.1.0`）或在 GitHub Actions 中手动触发 `Release` 工作流，即可自动完成测试门禁、构建签名 NSIS 安装包、生成 `latest.json` 更新清单并发布至 GitHub Releases（需在仓库 Secrets 中配置 `TAURI_SIGNING_PRIVATE_KEY` 与可选的 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`）。
 
 ---
 

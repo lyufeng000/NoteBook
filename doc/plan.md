@@ -222,3 +222,4 @@
 - 实现 **Notion 导出包（ZIP/Markdown）导入**、**Obsidian Vault 导入** 与外部 `.nb` 合并导入。
 - 实现 **`.nb` 完整副本 / 子页面树导出（`VACUUM INTO`）**、**Markdown 导出**与**独立静态 HTML 导出**（保留折叠交互、公式、高亮与 HTML 挂载块）。
 - 使用真实 90KB+ 考研数学/开发长笔记进行导入迁移、懒渲染与搜索性能压测；构建 Windows 安装版（默认引导安装至用户自选可写目录，避开只读 `Program Files`，同目录打包 `nb.exe` 与 `SKILL.md`，验证零 C 盘 `AppData` 数据残留）。
+- 发版与自动更新策略：关闭 GitHub Actions 云端流水线，通过本机脚本 `scripts/release-local.ps1` 完成一键 MSVC 签名打包（含 `NoteBook_<version>_x64-setup.exe`、`.sig`、`latest.json`、`nb-windows-x64.exe`、`SKILL.md`）与 `gh release` 手动发布，保持桌面端应用内自动更新渠道（`https://github.com/lyufeng000/NoteBook/releases/latest/download/latest.json`）持续可用。
