@@ -104,11 +104,132 @@ fn sync_windows_titlebar_theme(window: &tauri::WebviewWindow, mode: ThemeMode) {
     }
 }
 
+#[cfg(target_os = "windows")]
+const EXE_ICON_RESOURCE_ID: u16 = 32512;
+
+/// Owned Win32 `HICON` pair loaded from the multi-layer `icon.ico` embedded at resource `32512`,
+/// kept alive while the main window exists and destroyed cleanly when `AppState` drops on exit.
+#[cfg(target_os = "windows")]
+struct WindowsWindowIcons {
+    small: isize,
+    big: isize,
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for WindowsWindowIcons {
+    fn drop(&mut self) {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{DestroyIcon, HICON};
+
+        unsafe {
+            if self.small != 0 {
+                let _ = DestroyIcon(self.small as HICON);
+            }
+            if self.big != 0 {
+                let _ = DestroyIcon(self.big as HICON);
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn load_windows_exe_icon(resource_id: u16, cx: i32, cy: i32) -> Option<isize> {
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        LoadImageW, IMAGE_ICON, LR_DEFAULTCOLOR,
+    };
+
+    unsafe {
+        let hinst = GetModuleHandleW(core::ptr::null());
+        if hinst.is_null() {
+            return None;
+        }
+        let handle = LoadImageW(
+            hinst,
+            resource_id as usize as *const u16,
+            IMAGE_ICON,
+            cx,
+            cy,
+            LR_DEFAULTCOLOR,
+        );
+        if handle.is_null() {
+            None
+        } else {
+            Some(handle as isize)
+        }
+    }
+}
+
+/// Bind the main window's small (title bar) and big (taskbar / Alt+Tab) icons directly from the
+/// multi-layer `icon.ico` embedded in `.exe` resource `32512` by `tauri-build`.
+///
+/// This avoids Tauri's single-bitmap `default_window_icon()` downsampling so Windows picks the
+/// dedicated 16/24/32px wide-gap small layers for `ICON_SMALL` and 32/48/64px layers for
+/// `ICON_BIG`. Falls back to `fallback_icon` if `LoadImageW` returns null.
+#[cfg(target_os = "windows")]
+fn sync_windows_window_icons(
+    window: &tauri::WebviewWindow,
+    fallback_icon: Option<&tauri::image::Image<'_>>,
+) -> Option<WindowsWindowIcons> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetSystemMetrics, SendMessageW, ICON_BIG, ICON_SMALL, SM_CXICON, SM_CXSMICON, SM_CYICON,
+        SM_CYSMICON, WM_SETICON,
+    };
+
+    let Ok(hwnd) = window.hwnd() else {
+        if let Some(icon) = fallback_icon {
+            let _ = window.set_icon(icon.clone());
+        }
+        return None;
+    };
+    let raw_hwnd = hwnd.0;
+
+    let (small_icon, big_icon) = unsafe {
+        let sm_cx = GetSystemMetrics(SM_CXSMICON);
+        let sm_cy = GetSystemMetrics(SM_CYSMICON);
+        let lg_cx = GetSystemMetrics(SM_CXICON);
+        let lg_cy = GetSystemMetrics(SM_CYICON);
+
+        (
+            load_windows_exe_icon(EXE_ICON_RESOURCE_ID, sm_cx, sm_cy),
+            load_windows_exe_icon(EXE_ICON_RESOURCE_ID, lg_cx, lg_cy),
+        )
+    };
+
+    unsafe {
+        if let Some(small) = small_icon {
+            let _ = SendMessageW(raw_hwnd, WM_SETICON, ICON_SMALL as usize, small);
+        }
+        if let Some(big) = big_icon {
+            let _ = SendMessageW(raw_hwnd, WM_SETICON, ICON_BIG as usize, big);
+        }
+    }
+
+    // `window.set_icon` maps to `WM_SETICON(ICON_SMALL)` via tao; only fall back if `LoadImageW`
+    // could not load the small icon from `.exe` resource `32512`, so we never clobber a crisp
+    // multi-layer small icon.
+    if small_icon.is_none() {
+        if let Some(icon) = fallback_icon {
+            let _ = window.set_icon(icon.clone());
+        }
+    }
+
+    if small_icon.is_some() || big_icon.is_some() {
+        Some(WindowsWindowIcons {
+            small: small_icon.unwrap_or(0),
+            big: big_icon.unwrap_or(0),
+        })
+    } else {
+        None
+    }
+}
+
 /// Shared desktop host state owned by Tauri.
 pub struct AppState {
     pub paths: PortablePaths,
     pub store: Arc<Mutex<Option<NotebookStore>>>,
     watcher: Mutex<Option<DbWatcher>>,
+    #[cfg(target_os = "windows")]
+    window_icons: Mutex<Option<WindowsWindowIcons>>,
 }
 
 impl AppState {
@@ -117,6 +238,15 @@ impl AppState {
             paths,
             store: Arc::new(Mutex::new(Some(store))),
             watcher: Mutex::new(None),
+            #[cfg(target_os = "windows")]
+            window_icons: Mutex::new(None),
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    fn set_window_icons(&self, icons: WindowsWindowIcons) {
+        if let Ok(mut guard) = self.window_icons.lock() {
+            *guard = Some(icons);
         }
     }
 
@@ -285,7 +415,7 @@ pub fn run() {
             // Create the main window programmatically so `data_directory(...)` is explicitly
             // pinned to `<base>/cache/webview/` and initial native title bar theme matches config
             // from frame 1 without dark-bar flash (tauri.conf.json keeps `app.windows: []`).
-            let main_window = WebviewWindowBuilder::new(
+            let window_builder = WebviewWindowBuilder::new(
                 app,
                 "main",
                 WebviewUrl::App("index.html".into()),
@@ -296,11 +426,28 @@ pub fn run() {
             .resizable(true)
             .center()
             .theme(to_tauri_theme(initial_theme))
-            .data_directory(window_data_dir.clone())
-            .build()?;
+            .data_directory(window_data_dir.clone());
+
+            #[cfg(not(target_os = "windows"))]
+            let window_builder = if let Some(icon) = app.default_window_icon() {
+                window_builder.icon(icon.clone())?
+            } else {
+                window_builder
+            };
+
+            let main_window = window_builder.build()?;
 
             #[cfg(target_os = "windows")]
-            sync_windows_titlebar_theme(&main_window, initial_theme);
+            {
+                sync_windows_titlebar_theme(&main_window, initial_theme);
+                if let Some(icons) =
+                    sync_windows_window_icons(&main_window, app.default_window_icon())
+                {
+                    if let Some(state) = app.try_state::<AppState>() {
+                        state.set_window_icons(icons);
+                    }
+                }
+            }
 
             let handle_for_close = app.handle().clone();
             main_window.on_window_event(move |event| {
@@ -449,5 +596,50 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn nsis_brand_images_match_tauri_config_and_dimensions() {
+        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let conf_raw = std::fs::read_to_string(manifest_dir.join("tauri.conf.json"))
+            .expect("tauri.conf.json must be readable");
+        let conf: serde_json::Value =
+            serde_json::from_str(&conf_raw).expect("tauri.conf.json must be valid JSON");
+        let nsis = &conf["bundle"]["windows"]["nsis"];
+
+        let header = nsis["headerImage"]
+            .as_str()
+            .expect("nsis.headerImage must be set");
+        let uninstaller_header = nsis["uninstallerHeaderImage"]
+            .as_str()
+            .expect("nsis.uninstallerHeaderImage must be set");
+        let sidebar = nsis["sidebarImage"]
+            .as_str()
+            .expect("nsis.sidebarImage must be set");
+
+        assert_eq!(header, "icons/nsis-header.bmp");
+        assert_eq!(uninstaller_header, "icons/nsis-header.bmp");
+        assert_eq!(sidebar, "icons/nsis-sidebar.bmp");
+
+        let read_bmp_dims = |rel: &str| -> (i32, i32) {
+            let bytes = std::fs::read(manifest_dir.join(rel))
+                .unwrap_or_else(|e| panic!("failed to read {rel}: {e}"));
+            assert!(bytes.len() >= 26, "{rel} is too short to be a BMP");
+            assert_eq!(&bytes[0..2], b"BM", "{rel} must have BMP magic header");
+            let width = i32::from_le_bytes(bytes[18..22].try_into().unwrap());
+            let height = i32::from_le_bytes(bytes[22..26].try_into().unwrap()).abs();
+            (width, height)
+        };
+
+        assert_eq!(read_bmp_dims(header), (150, 57));
+        assert_eq!(read_bmp_dims(sidebar), (164, 314));
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn load_windows_exe_icon_returns_none_for_missing_resource() {
+        assert_eq!(load_windows_exe_icon(65534, 16, 16), None);
+        let empty = WindowsWindowIcons { small: 0, big: 0 };
+        drop(empty);
     }
 }

@@ -629,6 +629,11 @@ fn export_markdown_and_standalone_offline_html_preserve_all_blocks_assets_and_em
 
     let html_content = fs::read_to_string(&html_file).unwrap();
     assert!(html_content.contains("<!DOCTYPE html>"));
+    assert!(html_content.contains(r#"<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,"#));
+    assert!(html_content.contains("fill='%23161922'"));
+    assert!(html_content.contains("fill='%2360A5FA'"));
+    assert!(html_content.contains(r#"<span class="nb-brand"><svg class="nb-brand-mark""#));
+    assert!(html_content.contains(r#"width="20" height="20""#));
     assert!(html_content.contains("nb-theme-toggle"));
     assert!(html_content.contains("nb-expand-all"));
     assert!(html_content.contains("<details id=\"blk-bk_th\""));
@@ -1124,8 +1129,13 @@ fn export_html_renders_safe_http_icons_as_square_img_and_blocks_dangerous_icon_s
     // Emoji icon renders as escaped text inside 1:1 icon box (not as <img>).
     assert!(html.contains(r#"<span class="nb-page-icon nb-icon-box" aria-hidden="true">🚀</span>"#));
 
-    // Dangerous schemes must never appear in exported HTML.
+    // Dangerous schemes must never appear in exported HTML body or any img src.
+    let body_html = html
+        .split_once("<body>")
+        .map(|(_, body)| body)
+        .expect("exported HTML must have <body>");
     assert!(!html.contains("javascript:alert(1)"));
-    assert!(!html.contains("data:image/svg+xml"));
+    assert!(!html.contains(r#"src="data:image/svg+xml"#));
+    assert!(!body_html.contains("data:image/svg+xml"));
     assert!(!html.contains("onload=alert(1)"));
 }

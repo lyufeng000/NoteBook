@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-labelledby="title">
+  <title id="title">NoteBook logo symbol (small-size 16-24px cut)</title>
+  <g id="symbol">
+    <path id="fold-lower" fill="#2563EB" d="M 24 51.45 A 3.5 3.5 0 0 1 29.97 48.97 L 213.03 232.03 A 3.5 3.5 0 0 1 210.55 238 L 175.24 238 A 3 3 0 0 1 173.12 237.12 L 74.12 138.12 A 3 3 0 0 0 69 140.24 L 69 233 A 5 5 0 0 1 64 238 L 36 238 A 12 12 0 0 1 24 226 Z"/>
+    <path id="fold-upper" fill="#161922" d="M 232 204.55 A 3.5 3.5 0 0 1 226.03 207.03 L 42.97 23.97 A 3.5 3.5 0 0 1 45.45 18 L 80.76 18 A 3 3 0 0 1 82.88 18.88 L 181.88 117.88 A 3 3 0 0 0 187 115.76 L 187 23 A 5 5 0 0 1 192 18 L 220 18 A 12 12 0 0 1 232 30 Z"/>
+  </g>
+</svg>

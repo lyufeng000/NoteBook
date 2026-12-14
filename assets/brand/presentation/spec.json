@@ -1,0 +1,50 @@
+{
+  "brand": "NoteBook",
+  "tagline": "Local-first. Instant. Single-file.",
+  "brief": "开源、轻量、纯本地单文件（.nb）桌面笔记应用：Tauri 2 + Rust 原生速度、液态玻璃界面质感、结构化多级折叠块编辑与 LaTeX 公式，并通过 nb CLI 与按需 Skill 零上下文开销协同 AI Agent。",
+  "adjectives": [
+    "克制 Restrained",
+    "利落 Crisp",
+    "纯粹 Pure",
+    "建筑感 Architectural",
+    "自主掌控 Local-first"
+  ],
+  "criteria": "16px 标题栏/任务栏清晰不糊；彻底避开线圈本、铅笔、折角文件与 Notion 立体方块 N 俗套；明暗双主题与液态玻璃控件自然融合；纯单色与灰度下概念完好。",
+  "industry": "software",
+  "nav": [
+    "Download",
+    "CLI & Skill",
+    "GitHub"
+  ],
+  "brand_color": "#2563EB",
+  "tile_color": "#161922",
+  "greyscale": false,
+  "final": true,
+  "designer": "NoteBook Identity Kit",
+  "round": 2,
+  "concepts": [
+    {
+      "name": "折页 N · Folio N",
+      "symbol": "../source/notebook-symbol-color.svg",
+      "lockup": "../source/notebook-horizontal-color.svg",
+      "stacked": "../source/notebook-stacked-color.svg",
+      "symbol_on_tile": "../source/notebook-symbol-color-dark.svg",
+      "symbol_on_dark": "../source/notebook-symbol-color-dark.svg",
+      "lockup_on_dark": "../source/notebook-horizontal-color-dark.svg",
+      "stacked_on_dark": "../source/notebook-stacked-color-dark.svg",
+      "idea": "两片 180° 对称折页以一道精确 45° 光隙切出大写 N，将「单文件一体」与「可折叠结构」凝为极简几何图形。",
+      "rationale": [
+        "严格 45°/90° 建筑几何与 180° 旋转对称，仅 26 个锚点，无滤镜无渐变无活体文字",
+        "浅色下「墨岩深黑 #161922 + 折光钴蓝 #2563EB」与 NoteBook 现有液态玻璃 UI 主题完全同源，灰度亮度差达 70，单色下靠 21.2u 负空间光隙依然完好",
+        "深色反白版专门做了约 3% 内收减细以抵消光晕膨胀（Irradiation），16–32px 小尺寸版将光隙放宽至 26.9u 确保任务栏与标题栏刀锋清晰",
+        "右侧 NoteBook 字标为手工几何轮廓路径（精确 60° N 斜笔、圆弧 2% 视觉过冲、横笔微减细），跨平台渲染完全一致"
+      ]
+    }
+  ],
+  "recommendation": "折页 N（Folio N）——强首字母辨识、16px 极小尺寸刀锋清晰、与 NoteBook 液态玻璃浅深主题无缝融合，并可直接作为桌面应用图标、CLI/GitHub 品牌识别与侧栏顶标。",
+  "next_steps": [
+    "审阅彩色组合标、深色应用图标底框与六大软件场景效果",
+    "确认后可将 assets/brand/tauri-icons 直接替换进 desktop/src-tauri/icons 并同步更新侧栏顶标与 README",
+    "若面向公开商业发布，建议另行完成商标检索与以图搜图查重"
+  ]
+}

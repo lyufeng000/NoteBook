@@ -181,6 +181,7 @@ pub fn export_html(
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <link rel="icon" type="image/svg+xml" href="{favicon_data_uri}" />
   <title>{title}</title>
   <style>
 {styles}
@@ -189,7 +190,7 @@ pub fn export_html(
 <body>
   <header class="nb-topbar">
     <div class="nb-topbar-left">
-      <span class="nb-brand">NoteBook</span>
+      <span class="nb-brand">{brand_mark_svg}<span>NoteBook</span></span>
       <span class="nb-doc-title">{title}</span>
     </div>
     <div class="nb-topbar-actions">
@@ -218,6 +219,8 @@ pub fn export_html(
 </html>
 "#,
         title = escape_html(&doc_title),
+        favicon_data_uri = STATIC_EXPORT_FAVICON_DATA_URI,
+        brand_mark_svg = STATIC_EXPORT_BRAND_SVG,
         styles = STATIC_EXPORT_CSS,
         multi_cls = if multi_page { " has-sidebar" } else { "" },
         first_page_json = serde_json::to_string(&first_page_id)?,
@@ -1026,6 +1029,10 @@ fn escape_html_attr(s: &str) -> String {
         .replace('\'', "&#39;")
 }
 
+const STATIC_EXPORT_FAVICON_DATA_URI: &str = "data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20viewBox='0%200%20256%20256'%3E%3Crect%20x='0'%20y='0'%20width='256'%20height='256'%20rx='56'%20fill='%23161922'/%3E%3Cg%20transform='translate(35.84%2034.84)%20scale(0.72)'%3E%3Cpath%20fill='%2360A5FA'%20d='M%2024%2052.45%20A%203.5%203.5%200%200%201%2029.97%2049.97%20L%20212.03%20232.03%20A%203.5%203.5%200%200%201%20209.55%20238%20L%20173.24%20238%20A%203%203%200%200%201%20171.12%20237.12%20L%2075.12%20141.12%20A%203%203%200%200%200%2070%20143.24%20L%2070%20233%20A%205%205%200%200%201%2065%20238%20L%2036%20238%20A%2012%2012%200%200%201%2024%20226%20Z'/%3E%3Cpath%20fill='%23FFFFFF'%20d='M%20232%20203.55%20A%203.5%203.5%200%200%201%20226.03%20206.03%20L%2043.97%2023.97%20A%203.5%203.5%200%200%201%2046.45%2018%20L%2082.76%2018%20A%203%203%200%200%201%2084.88%2018.88%20L%20180.88%20114.88%20A%203%203%200%200%200%20186%20112.76%20L%20186%2023%20A%205%205%200%200%201%20191%2018%20L%20220%2018%20A%2012%2012%200%200%201%20232%2030%20Z'/%3E%3C/g%3E%3C/svg%3E";
+
+const STATIC_EXPORT_BRAND_SVG: &str = r##"<svg class="nb-brand-mark" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="20" height="20" aria-hidden="true"><rect x="0" y="0" width="256" height="256" rx="56" fill="#161922"/><g transform="translate(35.84 34.84) scale(0.72)"><path fill="#60A5FA" d="M 24 52.45 A 3.5 3.5 0 0 1 29.97 49.97 L 212.03 232.03 A 3.5 3.5 0 0 1 209.55 238 L 173.24 238 A 3 3 0 0 1 171.12 237.12 L 75.12 141.12 A 3 3 0 0 0 70 143.24 L 70 233 A 5 5 0 0 1 65 238 L 36 238 A 12 12 0 0 1 24 226 Z"/><path fill="#FFFFFF" d="M 232 203.55 A 3.5 3.5 0 0 1 226.03 206.03 L 43.97 23.97 A 3.5 3.5 0 0 1 46.45 18 L 82.76 18 A 3 3 0 0 1 84.88 18.88 L 180.88 114.88 A 3 3 0 0 0 186 112.76 L 186 23 A 5 5 0 0 1 191 18 L 220 18 A 12 12 0 0 1 232 30 Z"/></g></svg>"##;
+
 const STATIC_EXPORT_CSS: &str = r#"
 :root {
   color-scheme: light;
@@ -1074,7 +1081,12 @@ html, body {
   border-bottom: 1px solid var(--nb-border);
 }
 .nb-topbar-left { display: flex; align-items: center; gap: 0.75rem; min-width: 0; }
-.nb-brand { font-weight: 700; font-size: 0.9rem; color: var(--nb-accent); letter-spacing: 0.02em; }
+.nb-brand {
+  display: inline-flex; align-items: center; gap: 8px;
+  font-weight: 700; font-size: 0.9rem; color: var(--nb-text); letter-spacing: 0.02em; flex-shrink: 0;
+}
+.nb-brand-mark { width: 20px; height: 20px; flex-shrink: 0; display: block; border-radius: 22%; }
+:root[data-nb-theme="dark"] .nb-brand-mark { box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.16); }
 .nb-doc-title { font-size: 0.9rem; color: var(--nb-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .nb-topbar-actions { display: flex; gap: 0.5rem; flex-shrink: 0; }
 .nb-btn {

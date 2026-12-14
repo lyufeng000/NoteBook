@@ -14,6 +14,7 @@ import {
 import { useEffect, useMemo, useRef, useState, type DragEvent } from 'react'
 import type { Group, Page, PageTreeNode } from '@/lib/types'
 import { cn } from '@/lib/utils'
+import { BrandMark } from './BrandMark'
 import { AdaptiveGlassButton } from './GlassSurface'
 import { PageIcon } from './PageIcon'
 
@@ -489,9 +490,7 @@ export function Sidebar({
       {/* Top workspace brand + 3 independent Liquid Glass buttons (8px gap, solo hover swell) */}
       <div className="flex h-12 shrink-0 items-center justify-between gap-2 px-3">
         <div className="flex items-center gap-2 font-semibold tracking-tight">
-          <span className="flex h-6 w-6 items-center justify-center rounded-lg bg-blue-600 text-xs font-bold text-white shadow-xs">
-            N
-          </span>
+          <BrandMark size={24} className="shadow-xs" />
           <span className="text-[14px]">NoteBook</span>
         </div>
 

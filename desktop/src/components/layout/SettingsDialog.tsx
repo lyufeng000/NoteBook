@@ -17,6 +17,7 @@ import {
   type UpdateProgressEvent,
 } from '@/lib/types'
 import { cn } from '@/lib/utils'
+import { BrandMark } from './BrandMark'
 import {
   AdaptiveGlassActionButton,
   AdaptiveGlassButton,
@@ -580,21 +581,24 @@ export function SettingsDialog({
           {/* Compact Version & Auto-Update section with authentic GlassActionButton gooey droplet */}
           <div className="rounded-2xl border border-black/8 bg-[#f5f7fb] px-4 py-3.5 dark:border-white/10 dark:bg-[#1e222b]">
             <div className="flex flex-wrap items-center justify-between gap-3">
-              <div className="min-w-0">
-                <div className="flex items-center gap-2">
-                  <span className="text-[13px] font-medium text-[var(--nb-text)]">版本与更新</span>
-                  <span className="rounded-full bg-black/8 px-2 py-0.5 font-mono text-[11px] text-[var(--nb-text-secondary)] dark:bg-white/10">
-                    v{appInfo.version}
-                  </span>
-                  {updateInfo?.available && updateInfo.latest_version && (
-                    <span className="rounded-full bg-[var(--nb-accent-soft)] px-2 py-0.5 font-mono text-[11px] font-medium text-[var(--nb-accent)]">
-                      新版本 v{updateInfo.latest_version}
+              <div className="flex min-w-0 items-center gap-3">
+                <BrandMark size={36} className="shadow-xs" />
+                <div className="min-w-0">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-[13px] font-medium text-[var(--nb-text)]">版本与更新</span>
+                    <span className="rounded-full bg-black/8 px-2 py-0.5 font-mono text-[11px] text-[var(--nb-text-secondary)] dark:bg-white/10">
+                      NoteBook v{appInfo.version}
                     </span>
-                  )}
-                </div>
-                <div className="mt-0.5 text-[11.5px] text-[var(--nb-muted)]">
-                  更新源：GitHub · lyufeng000/NoteBook
-                  {updateInfo?.date && updateInfo.available ? ` · ${updateInfo.date.slice(0, 10)}` : ''}
+                    {updateInfo?.available && updateInfo.latest_version && (
+                      <span className="rounded-full bg-[var(--nb-accent-soft)] px-2 py-0.5 font-mono text-[11px] font-medium text-[var(--nb-accent)]">
+                        新版本 v{updateInfo.latest_version}
+                      </span>
+                    )}
+                  </div>
+                  <div className="mt-0.5 text-[11.5px] text-[var(--nb-muted)]">
+                    更新源：GitHub · lyufeng000/NoteBook
+                    {updateInfo?.date && updateInfo.available ? ` · ${updateInfo.date.slice(0, 10)}` : ''}
+                  </div>
                 </div>
               </div>
 

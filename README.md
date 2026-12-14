@@ -1,4 +1,10 @@
-# NoteBook
+<h1>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/brand/source/notebook-horizontal-color-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/brand/source/notebook-horizontal-color.svg" />
+    <img alt="NoteBook" src="assets/brand/source/notebook-horizontal-color.svg" height="44" />
+  </picture>
+</h1>
 
 一款开源、轻量、纯本地的个人桌面块级笔记软件，基于 **Rust + Tauri 2 + React 19 + TipTap (ProseMirror)** 构建。
 

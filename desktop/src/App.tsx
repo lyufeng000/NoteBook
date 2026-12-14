@@ -2,6 +2,7 @@ import { Plus } from 'lucide-react'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { setGlassTempo } from '@/components/liquid-glass/engine'
 import { GlassToaster, toast } from '@/components/liquid-glass/glass-toast'
+import { BrandMark } from '@/components/layout/BrandMark'
 import { EditorHost } from '@/components/layout/EditorHost'
 import { AdaptiveGlassButton } from '@/components/layout/GlassSurface'
 import { GlobalSearchModal } from '@/components/layout/GlobalSearchModal'
@@ -43,7 +44,7 @@ interface FallbackToastItem {
 }
 
 const DEFAULT_APP_INFO: AppInfo = {
-  version: '0.1.3',
+  version: '0.1.4',
   update_endpoint:
     'https://github.com/lyufeng000/NoteBook/releases/latest/download/latest.json',
   repo_url: 'https://github.com/lyufeng000/NoteBook',
@@ -1197,6 +1198,7 @@ export function App() {
             </div>
           ) : (
             <div className="nb-empty-ambient flex h-full flex-col items-center justify-center gap-4 text-center">
+              <BrandMark size={48} className="shadow-md" />
               <div className="space-y-1">
                 <p className="text-[15px] font-medium text-[var(--nb-text)]">当前尚无打开的页面</p>
                 <p className="text-xs text-[var(--nb-muted)]">

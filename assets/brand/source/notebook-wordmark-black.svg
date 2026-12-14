@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 661 140" width="661" height="140" role="img" aria-labelledby="title">
+  <title id="title">NoteBook wordmark (ink)</title>
+  <g id="wordmark" fill="#161922" transform="translate(20 16) scale(1)">
+    <path d="M 0 104 V 0 H 15.97 L 61 78 V 0 H 76 V 104 H 60.03 L 15 26 V 104 Z"/>
+    <path fill-rule="evenodd" d="M 125 28 A 36 39 0 1 1 125 106 A 36 39 0 1 1 125 28 Z M 125 42 A 21 25 0 1 0 125 92 A 21 25 0 1 0 125 42 Z"/>
+    <path d="M 180 10 H 195 V 30 H 212 V 43 H 195 V 82 C 195 90 199 92 207 92 H 213 V 104 C 209 105 204 105.5 200 105.5 C 186 105.5 180 98 180 84 V 43 H 169 V 30 H 180 Z"/>
+    <path fill-rule="evenodd" d="M 291.9 70 H 237.14 A 20 25 0 0 0 273.2 81.6 L 285.95 88.96 A 35 39 0 1 1 292 67 C 292 68 291.96 69 291.9 70 Z M 238.34 58 H 275.66 A 20 25 0 0 0 238.34 58 Z"/>
+    <path fill-rule="evenodd" d="M 305 104 V 0 H 345 C 363 0 373 10 373 25 C 373 36 366 44 357 48 C 369 52 378 61 378 75 C 378 93 365 104 346 104 Z M 320 13 V 43 H 343 C 352 43 358 37.5 358 28 C 358 18.5 352 13 343 13 Z M 320 56 V 91 H 345 C 356 91 362.5 84.5 362.5 73.5 C 362.5 62.5 356 56 345 56 Z"/>
+    <path fill-rule="evenodd" d="M 425 28 A 36 39 0 1 1 425 106 A 36 39 0 1 1 425 28 Z M 425 42 A 21 25 0 1 0 425 92 A 21 25 0 1 0 425 42 Z"/>
+    <path fill-rule="evenodd" d="M 507 28 A 36 39 0 1 1 507 106 A 36 39 0 1 1 507 28 Z M 507 42 A 21 25 0 1 0 507 92 A 21 25 0 1 0 507 42 Z"/>
+    <path d="M 556 104 V 0 H 571 V 62 L 603 30 H 621 L 591 60 L 616.4 104 H 599.4 L 580.22 70.78 L 571 80 V 104 Z"/>
+  </g>
+</svg>

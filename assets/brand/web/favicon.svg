@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-labelledby="title">
+  <title id="title">NoteBook app icon small (Obsidian Ink tile)</title>
+  <rect id="tile" x="0" y="0" width="256" height="256" rx="56" fill="#161922"/>
+  <g id="symbol" transform="translate(35.84 34.84) scale(0.72)">
+    <path id="fold-lower" fill="#60A5FA" d="M 24 52.45 A 3.5 3.5 0 0 1 29.97 49.97 L 212.03 232.03 A 3.5 3.5 0 0 1 209.55 238 L 173.24 238 A 3 3 0 0 1 171.12 237.12 L 75.12 141.12 A 3 3 0 0 0 70 143.24 L 70 233 A 5 5 0 0 1 65 238 L 36 238 A 12 12 0 0 1 24 226 Z"/>
+    <path id="fold-upper" fill="#FFFFFF" d="M 232 203.55 A 3.5 3.5 0 0 1 226.03 206.03 L 43.97 23.97 A 3.5 3.5 0 0 1 46.45 18 L 82.76 18 A 3 3 0 0 1 84.88 18.88 L 180.88 114.88 A 3 3 0 0 0 186 112.76 L 186 23 A 5 5 0 0 1 191 18 L 220 18 A 12 12 0 0 1 232 30 Z"/>
+  </g>
+</svg>
