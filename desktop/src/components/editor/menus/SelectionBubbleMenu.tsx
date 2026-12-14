@@ -327,11 +327,14 @@ export function SelectionBubbleMenu({ editor }: SelectionBubbleMenuProps) {
           tempo="quick"
         >
           {toolbarContent}
-          <GlassDropdownMenuContent align="start" className="z-[70] max-h-72 overflow-y-auto text-[13px]">
+          <GlassDropdownMenuContent
+            align="start"
+            className="nb-glass-dropdown-scroll z-[70] text-[13px]"
+          >
             {TURN_INTO_OPTIONS.map((opt) => (
               <GlassDropdownMenuItem
                 key={opt.label}
-                className="h-8 rounded-xl px-3 text-[13px]"
+                className="!h-7 shrink-0 rounded-xl px-3 text-[13px]"
                 onSelect={() => handleTurnInto(opt.target)}
               >
                 {opt.label}

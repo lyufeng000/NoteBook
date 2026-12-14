@@ -25,7 +25,7 @@ import {
 import { generateShortId } from '@/lib/utils'
 import { useEditorContext } from '../EditorContext'
 import { FloatingGlassSurface } from '../FloatingGlassSurface'
-import { buildToggleNodeJson } from '../extensions/toggleBlocks'
+import { insertToggleAtSelection } from '../extensions/toggleBlocks'
 import { createDefaultHtmlEmbedProps } from '../serializer'
 
 interface SlashItem {
@@ -35,7 +35,8 @@ interface SlashItem {
   description: string
   keywords: string[]
   icon: React.ReactNode
-  action: (editor: Editor) => void | Promise<void>
+  action: (editor: Editor, range?: { from: number; to: number } | null) => void | Promise<void>
+  handlesRange?: boolean
 }
 
 interface SlashState {
@@ -127,8 +128,9 @@ export function SlashCommandMenu({ editor }: SlashCommandMenuProps) {
         description: '支持多层嵌套与懒渲染 (># )',
         keywords: ['th1', 'toggle', 'heading', 'fold', 'zhedie', '折叠标题', '一级折叠'],
         icon: <ChevronRight className="h-4 w-4" />,
-        action: (ed) => {
-          ed.chain().focus().insertContent(buildToggleNodeJson({ isHeading: true, level: 1 })).run()
+        handlesRange: true,
+        action: (ed, range) => {
+          insertToggleAtSelection(ed, { isHeading: true, level: 1, deleteRange: range })
         },
       },
       {
@@ -138,8 +140,9 @@ export function SlashCommandMenu({ editor }: SlashCommandMenuProps) {
         description: '章节级折叠容器 (>## )',
         keywords: ['th2', 'toggle', 'heading', 'fold', 'zhedie', '折叠标题', '二级折叠'],
         icon: <ChevronRight className="h-4 w-4" />,
-        action: (ed) => {
-          ed.chain().focus().insertContent(buildToggleNodeJson({ isHeading: true, level: 2 })).run()
+        handlesRange: true,
+        action: (ed, range) => {
+          insertToggleAtSelection(ed, { isHeading: true, level: 2, deleteRange: range })
         },
       },
       {
@@ -149,8 +152,9 @@ export function SlashCommandMenu({ editor }: SlashCommandMenuProps) {
         description: '小节级折叠容器 (>### )',
         keywords: ['th3', 'toggle', 'heading', 'fold', 'zhedie', '折叠标题', '三级折叠'],
         icon: <ChevronRight className="h-4 w-4" />,
-        action: (ed) => {
-          ed.chain().focus().insertContent(buildToggleNodeJson({ isHeading: true, level: 3 })).run()
+        handlesRange: true,
+        action: (ed, range) => {
+          insertToggleAtSelection(ed, { isHeading: true, level: 3, deleteRange: range })
         },
       },
       {
@@ -160,8 +164,9 @@ export function SlashCommandMenu({ editor }: SlashCommandMenuProps) {
         description: '细目级折叠容器 (>#### )',
         keywords: ['th4', 'toggle', 'heading', 'fold', 'zhedie', '折叠标题', '四级折叠'],
         icon: <ChevronRight className="h-4 w-4" />,
-        action: (ed) => {
-          ed.chain().focus().insertContent(buildToggleNodeJson({ isHeading: true, level: 4 })).run()
+        handlesRange: true,
+        action: (ed, range) => {
+          insertToggleAtSelection(ed, { isHeading: true, level: 4, deleteRange: range })
         },
       },
       {
@@ -171,8 +176,9 @@ export function SlashCommandMenu({ editor }: SlashCommandMenuProps) {
         description: '适合例题与解析折叠 (>> )',
         keywords: ['toggle', 'fold', 'details', 'zhedie', '折叠块', '折叠'],
         icon: <ChevronRight className="h-4 w-4" />,
-        action: (ed) => {
-          ed.chain().focus().insertContent(buildToggleNodeJson({ isHeading: false })).run()
+        handlesRange: true,
+        action: (ed, range) => {
+          insertToggleAtSelection(ed, { isHeading: false, deleteRange: range })
         },
       },
       {
@@ -460,11 +466,16 @@ export function SlashCommandMenu({ editor }: SlashCommandMenuProps) {
 
   const executeItem = useCallback(
     (item: SlashItem) => {
-      if (slash.range) {
-        editor.chain().focus().deleteRange(slash.range).run()
-      }
+      const range = slash.range
       setSlash((s) => ({ ...s, open: false, range: null, query: '' }))
-      void item.action(editor)
+      if (item.handlesRange) {
+        void item.action(editor, range)
+        return
+      }
+      if (range) {
+        editor.chain().focus().deleteRange(range).run()
+      }
+      void item.action(editor, null)
     },
     [editor, slash.range]
   )
@@ -579,7 +590,7 @@ export function SlashCommandMenu({ editor }: SlashCommandMenuProps) {
       <FloatingGlassSurface
         enabled={ctx.config.appearance.liquid_glass_enabled}
         blur={4}
-        className="w-[316px] overflow-hidden p-2"
+        className="w-[316px] p-2"
       >
         <div className="flex items-center justify-between border-b border-current/10 px-2.5 pb-1.5 pt-0.5 text-[11px] opacity-80">
           <span className="font-medium">

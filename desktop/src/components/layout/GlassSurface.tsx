@@ -5,6 +5,7 @@ import {
   isValidElement,
   useContext,
   useEffect,
+  useMemo,
   useRef,
   useState,
   type ButtonHTMLAttributes,
@@ -678,9 +679,27 @@ export function AdaptiveGlassTabs<T extends string>({
   )
 }
 
+const DEFAULT_FLOATING_GLASS_DARK_OPTICS = {
+  tintColor: '#282828',
+  borderColor: '#ffffff',
+  borderAlpha: 0.3,
+  outlineColor: '#000000',
+  outlineAlpha: 0.24,
+} as const
+
+const DEFAULT_FLOATING_GLASS_OPTICS: NonNullable<GlassCardProps['optics']> = {
+  borderColor: '#0f172a',
+  borderAlpha: 0.16,
+  borderWidth: 1,
+  outlineColor: '#0f172a',
+  outlineAlpha: 0.08,
+  outlineWidth: 0.6,
+  dark: DEFAULT_FLOATING_GLASS_DARK_OPTICS,
+}
+
 /**
- * Floating surface using official `GlassCard` (unmodified kit optics) when `glassEnabled`,
- * and crisp pure CSS surface when degraded.
+ * Floating surface using official `GlassCard` with crisp light/dark optics and a `-z-[2]`
+ * contour/elevation rim when `glassEnabled`, and a crisp pure CSS surface when degraded.
  */
 export function FloatingGlassPanel({
   glassEnabled,
@@ -702,11 +721,26 @@ export function FloatingGlassPanel({
   live?: boolean
   style?: CSSProperties
 } & Omit<HTMLAttributes<HTMLDivElement>, 'className' | 'children' | 'style'>) {
+  const mergedOptics = useMemo<NonNullable<GlassCardProps['optics']>>(
+    () =>
+      optics
+        ? {
+            ...DEFAULT_FLOATING_GLASS_OPTICS,
+            ...optics,
+            dark: {
+              ...DEFAULT_FLOATING_GLASS_DARK_OPTICS,
+              ...optics.dark,
+            },
+          }
+        : DEFAULT_FLOATING_GLASS_OPTICS,
+    [optics]
+  )
+
   if (!glassEnabled) {
     return (
       <div
         className={cn(
-          'rounded-2xl border border-[var(--nb-border)] bg-[var(--nb-bg)]/96 text-[var(--nb-text)] shadow-[0_20px_50px_rgba(0,0,0,0.16)] backdrop-blur-md dark:shadow-[0_20px_50px_rgba(0,0,0,0.45)]',
+          'rounded-2xl border border-black/14 bg-[var(--nb-bg)]/96 text-[var(--nb-text)] shadow-[0_20px_50px_rgba(0,0,0,0.16)] backdrop-blur-md dark:border-white/16 dark:shadow-[0_20px_50px_rgba(0,0,0,0.45)]',
           className
         )}
         style={style}
@@ -722,11 +756,19 @@ export function FloatingGlassPanel({
       tint={tint}
       blur={blur}
       live={live}
-      optics={optics}
-      className={className}
+      optics={mergedOptics}
+      className={cn(
+        'border-black/14 dark:border-white/25 [&:not([data-glass-ready])]:border-black/14 dark:[&:not([data-glass-ready])]:border-white/25',
+        className,
+        'overflow-visible!'
+      )}
       style={style}
       {...rest}
     >
+      <span
+        aria-hidden="true"
+        className="nb-floating-glass-rim pointer-events-none absolute inset-0 -z-[2] rounded-[inherit]"
+      />
       {children}
     </GlassCard>
   )

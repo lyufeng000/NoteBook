@@ -514,7 +514,7 @@ export function PageTitleBanner({
   )
 
   return (
-    <div className="mb-5 pt-7">
+    <div data-page-title-banner="true" className="mb-5 pt-7">
       <div className="relative flex items-center gap-3">
         <div ref={triggerRef} className="shrink-0">
           <AdaptiveGlassButton
@@ -547,7 +547,7 @@ export function PageTitleBanner({
                 glassEnabled={glassEnabled}
                 tint={0.88}
                 blur={16}
-                className="rounded-3xl border border-black/10 p-3.5 shadow-[0_20px_54px_rgba(0,0,0,0.16)] dark:border-white/14 dark:shadow-[0_24px_60px_rgba(0,0,0,0.48)]"
+                className="rounded-3xl p-3.5"
               >
                 {pickerBody}
               </FloatingGlassPanel>

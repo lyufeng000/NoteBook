@@ -44,7 +44,7 @@ interface FallbackToastItem {
 }
 
 const DEFAULT_APP_INFO: AppInfo = {
-  version: '0.1.4',
+  version: '0.1.5',
   update_endpoint:
     'https://github.com/lyufeng000/NoteBook/releases/latest/download/latest.json',
   repo_url: 'https://github.com/lyufeng000/NoteBook',
@@ -1058,6 +1058,62 @@ export function App() {
   const activeFindMatch =
     findIndex >= 0 && findIndex < findMatches.length ? findMatches[findIndex] : null
 
+  const handleMainCanvasClick = useCallback(
+    (e: React.MouseEvent<HTMLElement>) => {
+      if (!activePageDetail || loadingPage) return
+      if (e.button !== 0 || e.defaultPrevented) return
+
+      const sel = window.getSelection()
+      if (sel && !sel.isCollapsed) return
+
+      const target = e.target instanceof Element ? e.target : null
+      if (!target) return
+
+      if (
+        target.closest(
+          'button, a, input, textarea, select, [role="button"], [role="menu"], [role="menuitem"], [role="dialog"], [data-glass-host], [data-glass-popup], [data-icon-picker-popover], [data-page-title-banner]'
+        )
+      ) {
+        return
+      }
+
+      const mainEl = mainScrollRef.current
+      if (!mainEl) return
+      // Ignore clicks on the vertical scrollbar track
+      if (target === mainEl && e.clientX > mainEl.getBoundingClientRect().left + mainEl.clientWidth) {
+        return
+      }
+
+      const pm = mainEl.querySelector<HTMLElement>('.nb-prosemirror')
+      if (!pm) return
+
+      const lastBlock = pm.lastElementChild as HTMLElement | null
+      const lastBottom = lastBlock
+        ? lastBlock.getBoundingClientRect().bottom
+        : pm.getBoundingClientRect().top
+      const isBelowLastBlock = e.clientY > lastBottom + 2
+
+      if (target.closest('.nb-prosemirror') && !isBelowLastBlock) {
+        return
+      }
+      if (
+        target.closest('[data-block-id], .nb-block-gutter, .nb-gutter-rail') &&
+        !isBelowLastBlock
+      ) {
+        return
+      }
+
+      const titleEl = mainEl.querySelector<HTMLElement>('[data-page-title-banner]')
+      const titleBottom = titleEl ? titleEl.getBoundingClientRect().bottom : 0
+      if (!isBelowLastBlock && (lastBlock || e.clientY <= titleBottom)) {
+        return
+      }
+
+      editorRef.current?.focusOrAppendTrailingParagraph()
+    },
+    [activePageDetail, loadingPage]
+  )
+
   return (
     <div className="flex h-full w-full overflow-hidden bg-[var(--nb-bg)] text-[var(--nb-text)]">
       {/* Column 1: Left Pure DOM Sidebar (smooth collapsible & mirrored with TocSidebar) */}
@@ -1150,7 +1206,11 @@ export function App() {
           onClose={handleCloseFind}
         />
 
-        <main ref={mainScrollRef} className="nb-scroll min-h-0 flex-1 overflow-y-auto px-6 sm:px-10">
+        <main
+          ref={mainScrollRef}
+          onClick={handleMainCanvasClick}
+          className="nb-scroll min-h-0 flex-1 overflow-y-auto px-6 sm:px-10"
+        >
           {loadingPage && !activePageDetail ? (
             <div className="flex h-full items-center justify-center text-sm text-[var(--nb-muted)]">
               正在打开笔记…

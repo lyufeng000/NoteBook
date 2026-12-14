@@ -10,6 +10,7 @@ import {
   useState,
 } from 'react'
 import { EditorContent, useEditor } from '@tiptap/react'
+import { TextSelection } from '@tiptap/pm/state'
 import StarterKit from '@tiptap/starter-kit'
 import Underline from '@tiptap/extension-underline'
 import TextStyle from '@tiptap/extension-text-style'
@@ -607,6 +608,71 @@ export const NoteEditor = forwardRef<NoteEditorHandle, NoteEditorProps>(function
     setFindHighlight(findQuery, activeFindMatch)
   }, [editor, findQuery, activeFindMatch, setFindHighlight])
 
+  const focusOrAppendTrailingParagraph = useCallback(() => {
+    if (!editor || editor.isDestroyed || !editor.isEditable) return
+    const { state } = editor
+    const { doc } = state
+    const lastChild = doc.lastChild
+
+    if (
+      lastChild &&
+      lastChild.type.name === 'paragraph' &&
+      lastChild.content.size === 0
+    ) {
+      const insidePos = Math.max(1, doc.content.size - 1)
+      const tr = state.tr.setSelection(TextSelection.create(doc, insidePos)).scrollIntoView()
+      editor.view.focus()
+      editor.view.dispatch(tr)
+      return
+    }
+
+    const insertPos = doc.content.size
+    const emptyPara = state.schema.nodes.paragraph.create({
+      blockId: generateShortId('blk'),
+    })
+    const tr = state.tr.insert(insertPos, emptyPara)
+    tr.setSelection(TextSelection.create(tr.doc, insertPos + 1)).scrollIntoView()
+    editor.view.focus()
+    editor.view.dispatch(tr)
+  }, [editor])
+
+  const handleRootBlankClick = useCallback(
+    (e: React.MouseEvent<HTMLElement>) => {
+      if (e.button !== 0 || e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) return
+      const domSel = window.getSelection()
+      if (domSel && !domSel.isCollapsed) return
+
+      const target = e.target as HTMLElement | null
+      if (!target) return
+      if (
+        target.closest(
+          'button, a, input, textarea, select, iframe, [role="menu"], [role="dialog"], [role="listbox"], [data-glass-popup], [data-glass-host]'
+        )
+      ) {
+        return
+      }
+
+      const pmEl = surfaceRef.current?.querySelector<HTMLElement>('.nb-prosemirror')
+      if (!pmEl) return
+
+      const lastBlockEl = pmEl.lastElementChild as HTMLElement | null
+      const lastBottom = lastBlockEl
+        ? lastBlockEl.getBoundingClientRect().bottom
+        : pmEl.getBoundingClientRect().bottom
+
+      const clickedBelowLastBlock = e.clientY > lastBottom + 2
+      const clickedEmptyBottomShell =
+        (target === rootRef.current || target === surfaceRef.current) &&
+        e.clientY >= lastBottom - 2
+
+      if (clickedBelowLastBlock || clickedEmptyBottomShell) {
+        e.stopPropagation()
+        focusOrAppendTrailingParagraph()
+      }
+    },
+    [focusOrAppendTrailingParagraph]
+  )
+
   // Expose imperative handle to `@frontend-shell`
   useImperativeHandle(
     ref,
@@ -628,11 +694,21 @@ export const NoteEditor = forwardRef<NoteEditorHandle, NoteEditorProps>(function
         if (!editor || editor.isDestroyed) return
         editor.commands.focus(position)
       },
+      focusOrAppendTrailingParagraph,
       async flushSave() {
         await performSave()
       },
     }),
-    [editor, toggleCtx, onToggleFoldPersist, expandPathToBlock, scrollToBlock, setFindHighlight, performSave]
+    [
+      editor,
+      toggleCtx,
+      onToggleFoldPersist,
+      expandPathToBlock,
+      scrollToBlock,
+      setFindHighlight,
+      focusOrAppendTrailingParagraph,
+      performSave,
+    ]
   )
 
   // File picker for `/图片` slash command
@@ -708,7 +784,11 @@ export const NoteEditor = forwardRef<NoteEditorHandle, NoteEditorProps>(function
 
   return (
     <EditorContextProvider value={contextValue}>
-      <article ref={rootRef} className="nb-editor-root nb-editor-canvas">
+      <article
+        ref={rootRef}
+        onClick={handleRootBlankClick}
+        className="nb-editor-root nb-editor-canvas"
+      >
         <div ref={surfaceRef} className="nb-editor-surface pl-8 sm:pl-6">
           {editor && <BlockGutterControls editor={editor} surfaceRef={surfaceRef} />}
           <EditorContent editor={editor} />

@@ -11,7 +11,7 @@ import {
   Settings,
   Trash2,
 } from 'lucide-react'
-import { useEffect, useMemo, useRef, useState, type DragEvent } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, type DragEvent } from 'react'
 import type { Group, Page, PageTreeNode } from '@/lib/types'
 import { cn } from '@/lib/utils'
 import { BrandMark } from './BrandMark'
@@ -19,6 +19,36 @@ import { AdaptiveGlassButton } from './GlassSurface'
 import { PageIcon } from './PageIcon'
 
 type DropPosition = 'before' | 'inside' | 'after'
+
+const EXPANDED_PAGES_STORAGE_KEY = 'notebook.sidebar.expanded_pages.v1'
+
+function loadPersistedExpandedPages(): Record<string, boolean> {
+  if (typeof window === 'undefined') return {}
+  try {
+    const raw = window.localStorage.getItem(EXPANDED_PAGES_STORAGE_KEY)
+    if (!raw) return {}
+    const parsed: unknown = JSON.parse(raw)
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {}
+    const out: Record<string, boolean> = {}
+    for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
+      if (typeof value === 'boolean') {
+        out[key] = value
+      }
+    }
+    return out
+  } catch {
+    return {}
+  }
+}
+
+function savePersistedExpandedPages(state: Record<string, boolean>): void {
+  if (typeof window === 'undefined') return
+  try {
+    window.localStorage.setItem(EXPANDED_PAGES_STORAGE_KEY, JSON.stringify(state))
+  } catch {
+    // Ignore storage quota or private-mode write errors
+  }
+}
 
 interface DragTargetState {
   pageId: string
@@ -119,13 +149,23 @@ export function Sidebar({
   availableUpdateVersion,
   onCollapseSidebar,
 }: SidebarProps) {
-  const [expandedPages, setExpandedPages] = useState<Record<string, boolean>>(() => {
-    const init: Record<string, boolean> = {}
-    for (const p of pages) {
-      if (pages.some((c) => c.parent_id === p.id)) init[p.id] = true
-    }
-    return init
-  })
+  const [expandedPages, setExpandedPages] = useState<Record<string, boolean>>(
+    loadPersistedExpandedPages
+  )
+  const updateExpandedPages = useCallback(
+    (updater: (prev: Record<string, boolean>) => Record<string, boolean>) => {
+      setExpandedPages((prev) => {
+        const next = updater(prev)
+        if (next !== prev) {
+          savePersistedExpandedPages(next)
+        }
+        return next
+      })
+    },
+    []
+  )
+  const prevActivePageIdRef = useRef<string | null>(null)
+  const pendingRevealPageIdRef = useRef<string | null>(null)
   const [renamingId, setRenamingId] = useState<string | null>(null)
   const [renameDraft, setRenameDraft] = useState('')
   const [renamingGroupId, setRenamingGroupId] = useState<string | null>(null)
@@ -163,9 +203,26 @@ export function Sidebar({
 
   useEffect(() => {
     if (!activePageId) return
+    if (prevActivePageIdRef.current === null) {
+      // First active page on boot: record ref only so persisted collapsed states stay intact.
+      prevActivePageIdRef.current = activePageId
+      return
+    }
+    if (activePageId !== prevActivePageIdRef.current) {
+      prevActivePageIdRef.current = activePageId
+      pendingRevealPageIdRef.current = activePageId
+    }
+    const targetId = pendingRevealPageIdRef.current
+    if (!targetId || targetId !== activePageId) return
+
     const byId = new Map(pages.map((p) => [p.id, p]))
+    const targetPage = byId.get(targetId)
+    if (!targetPage) return
+
+    pendingRevealPageIdRef.current = null
+
     const toExpand: string[] = []
-    let cur = byId.get(activePageId)
+    let cur: Page | undefined = targetPage
     const visited = new Set<string>()
     while (cur?.parent_id && !visited.has(cur.parent_id)) {
       visited.add(cur.parent_id)
@@ -173,7 +230,7 @@ export function Sidebar({
       cur = byId.get(cur.parent_id)
     }
     if (toExpand.length > 0) {
-      setExpandedPages((prev) => {
+      updateExpandedPages((prev) => {
         let changed = false
         const next = { ...prev }
         for (const id of toExpand) {
@@ -185,7 +242,7 @@ export function Sidebar({
         return changed ? next : prev
       })
     }
-  }, [activePageId, pages])
+  }, [activePageId, pages, updateExpandedPages])
 
   const treesByGroup = useMemo(() => {
     const out: Record<string, PageTreeNode[]> = {}
@@ -204,7 +261,7 @@ export function Sidebar({
   }, [activePageId, pages, groups])
 
   const toggleExpand = (pageId: string) => {
-    setExpandedPages((prev) => ({ ...prev, [pageId]: !(prev[pageId] ?? true) }))
+    updateExpandedPages((prev) => ({ ...prev, [pageId]: !(prev[pageId] ?? true) }))
   }
 
   const commitPageRename = async (id: string) => {
@@ -272,7 +329,7 @@ export function Sidebar({
         .sort((a, b) => a.sort_order - b.sort_order)
       const nextOrder =
         existingKids.length > 0 ? existingKids[existingKids.length - 1].sort_order + 1000 : 1000
-      setExpandedPages((prev) => ({ ...prev, [targetPage.id]: true }))
+      updateExpandedPages((prev) => ({ ...prev, [targetPage.id]: true }))
       await onMovePage({
         id: sourceId,
         target_group_id: targetPage.group_id,
@@ -339,7 +396,12 @@ export function Sidebar({
     const isDropHere = dropTarget?.pageId === node.id
 
     return (
-      <li key={node.id} className="select-none">
+      <li
+        key={node.id}
+        data-page-id={node.id}
+        data-expanded={hasKids ? String(isExpanded) : undefined}
+        className="select-none"
+      >
         <div
           draggable={!isRenaming}
           onDragStart={(e) => handleDragStart(e, node.id)}
@@ -421,7 +483,7 @@ export function Sidebar({
                 title="新建子页面"
                 onClick={(e) => {
                   e.stopPropagation()
-                  setExpandedPages((prev) => ({ ...prev, [node.id]: true }))
+                  updateExpandedPages((prev) => ({ ...prev, [node.id]: true }))
                   void onCreatePage(node.group_id, node.id)
                 }}
                 className="nb-glass-micro flex h-5 w-5 cursor-pointer items-center justify-center rounded-md text-[var(--nb-muted)] hover:text-[var(--nb-text)]"

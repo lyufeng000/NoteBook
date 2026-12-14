@@ -74,6 +74,53 @@ function findBlockByIdInDoc(doc: ProseMirrorNode, blockId: string): { pos: numbe
   return found
 }
 
+const GUTTER_PILL_HEIGHT = 28
+
+function readFirstLineHeight(el: HTMLElement, fallbackHeight: number): number {
+  const cs = window.getComputedStyle(el)
+  const lh = Number.parseFloat(cs.lineHeight)
+  if (Number.isFinite(lh) && lh > 0) return lh
+  const fs = Number.parseFloat(cs.fontSize)
+  if (Number.isFinite(fs) && fs > 0) return fs * 1.5
+  return fallbackHeight
+}
+
+function computeGutterTop(nodeType: string, anchorEl: HTMLElement, surfaceRect: DOMRect): number {
+  const blockRect = anchorEl.getBoundingClientRect()
+  const baseTop = blockRect.top - surfaceRect.top
+
+  if (nodeType === 'horizontalRule') {
+    return baseTop + (blockRect.height - GUTTER_PILL_HEIGHT) / 2
+  }
+
+  if (nodeType === 'paragraph' || nodeType === 'heading') {
+    const firstLineHeight = Math.min(blockRect.height, readFirstLineHeight(anchorEl, blockRect.height))
+    return baseTop + (firstLineHeight - GUTTER_PILL_HEIGHT) / 2
+  }
+
+  if (nodeType === 'toggleHeading' || nodeType === 'toggleBlock') {
+    const summaryEl =
+      anchorEl.querySelector<HTMLElement>('.nb-toggle-summary-row [data-node-view-content]') ??
+      anchorEl.querySelector<HTMLElement>('.nb-toggle-summary-row') ??
+      anchorEl
+    const lineRect = summaryEl.getBoundingClientRect()
+    const firstLineHeight = Math.min(lineRect.height, readFirstLineHeight(summaryEl, lineRect.height))
+    return lineRect.top - surfaceRect.top + (firstLineHeight - GUTTER_PILL_HEIGHT) / 2
+  }
+
+  if (nodeType === 'bulletList' || nodeType === 'orderedList' || nodeType === 'blockquote') {
+    const firstPara = anchorEl.querySelector<HTMLElement>('p')
+    if (firstPara) {
+      const pRect = firstPara.getBoundingClientRect()
+      const firstLineHeight = Math.min(pRect.height, readFirstLineHeight(firstPara, pRect.height))
+      return pRect.top - surfaceRect.top + (firstLineHeight - GUTTER_PILL_HEIGHT) / 2
+    }
+  }
+
+  // Multi-line card/container blocks (`codeBlock`, `table`, `callout`, `mathBlock`, `imageBlock`, `htmlEmbed`)
+  return baseTop + 2
+}
+
 export interface BlockGutterControlsProps {
   editor: Editor
   surfaceRef: React.RefObject<HTMLDivElement | null>
@@ -139,7 +186,7 @@ export function BlockGutterControls({ editor, surfaceRef }: BlockGutterControlsP
         blockId,
         pos: found.pos,
         node: found.node,
-        top: blockRect.top - surfaceRect.top,
+        top: computeGutterTop(found.node.type.name, anchorEl, surfaceRect),
         left: blockRect.left - surfaceRect.left,
       }
     },
@@ -336,11 +383,11 @@ export function BlockGutterControls({ editor, surfaceRef }: BlockGutterControlsP
           ref={gutterRef}
           style={{
             position: 'absolute',
-            top: `${Math.max(0, hovered.top + 1)}px`,
+            top: `${hovered.top}px`,
             left: `${Math.max(-56, hovered.left - 56)}px`,
             zIndex: 25,
           }}
-          className="inline-flex items-center gap-0.5 rounded-full border border-[var(--nb-border)] bg-[var(--nb-bg)]/90 p-0.5 shadow-xs backdrop-blur-sm select-none"
+          className="inline-flex h-7 items-center gap-0.5 rounded-full border border-[var(--nb-border)] bg-[var(--nb-bg)]/90 px-0.5 shadow-xs backdrop-blur-sm select-none"
         >
           <button
             type="button"
@@ -421,7 +468,7 @@ export function BlockGutterControls({ editor, surfaceRef }: BlockGutterControlsP
             <FloatingGlassSurface
               enabled={ctx.config.appearance.liquid_glass_enabled}
               blur={4}
-              className="w-60 overflow-hidden p-2 text-xs"
+              className="w-60 p-2 text-xs"
             >
               {quickToggleSwap && (
                 <button

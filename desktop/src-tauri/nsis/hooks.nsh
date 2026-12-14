@@ -40,6 +40,24 @@
   CreateDirectory "$INSTDIR\data"
   CreateDirectory "$INSTDIR\cache"
   CreateDirectory "$INSTDIR\cache\webview"
+
+  ; Notify Windows Shell to refresh icon cache for the upgraded binary and shortcuts
+  ; so Explorer / taskbar displays the new icon immediately without restarting explorer.exe
+  System::Call 'shell32::SHChangeNotify(i 0x00002000, i 0x0005, w "$INSTDIR\${MAINBINARYNAME}.exe", p 0)'
+  ${If} ${FileExists} "$SMPROGRAMS\${PRODUCTNAME}.lnk"
+    System::Call 'shell32::SHChangeNotify(i 0x00002000, i 0x0005, w "$SMPROGRAMS\${PRODUCTNAME}.lnk", p 0)'
+  ${EndIf}
+  ${If} ${FileExists} "$DESKTOP\${PRODUCTNAME}.lnk"
+    System::Call 'shell32::SHChangeNotify(i 0x00002000, i 0x0005, w "$DESKTOP\${PRODUCTNAME}.lnk", p 0)'
+  ${EndIf}
+  System::Call 'shell32::SHChangeNotify(i 0x08000000, i 0x0000, p 0, p 0)'
+
+  ; Trigger Windows icon cache refresh silently via GUI subsystem utility ie4uinit.exe (WOW64-safe)
+  ${If} ${FileExists} "$WINDIR\Sysnative\ie4uinit.exe"
+    ExecWait '"$WINDIR\Sysnative\ie4uinit.exe" -show'
+  ${ElseIf} ${FileExists} "$SYSDIR\ie4uinit.exe"
+    ExecWait '"$SYSDIR\ie4uinit.exe" -show'
+  ${EndIf}
 !macroend
 
 !macro NSIS_HOOK_POSTUNINSTALL

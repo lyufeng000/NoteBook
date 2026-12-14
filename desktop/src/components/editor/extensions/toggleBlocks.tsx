@@ -8,6 +8,7 @@ import type { Block } from '@/lib/types'
 import { generateShortId } from '@/lib/utils'
 import { useEditorContext, type EditorContextValue } from '../EditorContext'
 import { blocksToTipTapNodes, clampHeadingLevel, createEmptyParagraphJson } from '../serializer'
+import { refreshSmoothCaret } from './smoothCaret'
 
 const toggleSyncPluginKey = new PluginKey('nbToggleSync')
 
@@ -27,6 +28,208 @@ export const toggleLazyRuntimeBridge: { current: ToggleLazyBridge | null } = {
 
 export function findToggleNodeById(doc: ProseMirrorNode, blockId: string): { pos: number; node: ProseMirrorNode } | null {
   return findBlockNodePos(doc, blockId)
+}
+
+function syncToggleSummaryDomSelection(
+  editor: Editor,
+  blockId: string,
+  expectedDoc?: ProseMirrorNode,
+  expectedSelection?: TextSelection
+): boolean {
+  if (editor.isDestroyed) return true
+  if (expectedDoc && editor.state.doc !== expectedDoc) return true
+  if (expectedSelection && !editor.state.selection.eq(expectedSelection)) return true
+
+  const fresh = findToggleNodeById(editor.state.doc, blockId)
+  if (!fresh || fresh.node.childCount < 1) return true
+  const summary = fresh.node.child(0)
+  if (summary.type.name !== 'toggleSummary') return true
+
+  const summaryStart = fresh.pos + 2
+  const summaryEnd = summaryStart + summary.content.size
+  const curSel = editor.state.selection
+  const inSummary = curSel.empty && curSel.from >= summaryStart && curSel.from <= summaryEnd
+  const targetPos = inSummary ? curSel.from : summaryStart
+
+  if (!inSummary) {
+    const repairTr = editor.state.tr.setSelection(TextSelection.create(editor.state.doc, targetPos))
+    repairTr.setMeta('addToHistory', false)
+    editor.view.dispatch(repairTr)
+  }
+
+  let contentEl: HTMLElement | null = null
+  let domInSummary = false
+  try {
+    const summaryDom = editor.view.nodeDOM(fresh.pos + 1)
+    if (summaryDom instanceof HTMLElement) {
+      contentEl =
+        summaryDom.querySelector<HTMLElement>('[data-node-view-content-react]') ??
+        summaryDom.querySelector<HTMLElement>('[data-node-view-content]') ??
+        summaryDom
+    }
+    const domSel = window.getSelection()
+    if (contentEl && domSel && domSel.rangeCount > 0 && domSel.anchorNode) {
+      domInSummary = contentEl.contains(domSel.anchorNode)
+    }
+  } catch {
+    domInSummary = false
+  }
+
+  let repairedDom = false
+  if (!editor.view.hasFocus()) {
+    editor.view.focus()
+    repairedDom = true
+  }
+
+  if (!domInSummary && contentEl) {
+    try {
+      const domAtPos = editor.view.domAtPos(targetPos)
+      const domSel = window.getSelection()
+      if (domSel && domAtPos?.node && contentEl.contains(domAtPos.node)) {
+        const range = document.createRange()
+        const maxOffset =
+          domAtPos.node.nodeType === globalThis.Node.TEXT_NODE
+            ? (domAtPos.node.textContent?.length ?? 0)
+            : domAtPos.node.childNodes.length
+        range.setStart(domAtPos.node, Math.max(0, Math.min(domAtPos.offset, maxOffset)))
+        range.collapse(true)
+        domSel.removeAllRanges()
+        domSel.addRange(range)
+        domInSummary = true
+        repairedDom = true
+      } else if (domSel) {
+        const range = document.createRange()
+        range.selectNodeContents(contentEl)
+        range.collapse(true)
+        domSel.removeAllRanges()
+        domSel.addRange(range)
+        domInSummary = true
+        repairedDom = true
+      }
+    } catch {
+      // NodeView DOM may still be mounting; microtask/rAF retry will align it
+    }
+  }
+
+  if (repairedDom && domInSummary) {
+    refreshSmoothCaret(editor.view)
+  }
+
+  return domInSummary && editor.view.hasFocus()
+}
+
+/**
+ * Ensures focus and DOM selection reside stably inside `toggleSummary`'s editable
+ * `[data-node-view-content]` after inserting or converting a toggle block (guards
+ * against React 19 + ReactNodeView async mount timing without interfering if the
+ * user already typed or moved selection).
+ */
+export function ensureToggleSummaryDomFocus(
+  editor: Editor,
+  blockId: string,
+  expectedDoc?: ProseMirrorNode,
+  expectedSelection?: TextSelection
+): void {
+  if (syncToggleSummaryDomSelection(editor, blockId, expectedDoc, expectedSelection)) {
+    return
+  }
+  queueMicrotask(() => {
+    if (syncToggleSummaryDomSelection(editor, blockId, expectedDoc, expectedSelection)) {
+      return
+    }
+    requestAnimationFrame(() => {
+      syncToggleSummaryDomSelection(editor, blockId, expectedDoc, expectedSelection)
+    })
+  })
+}
+
+export interface InsertToggleAtSelectionOptions {
+  isHeading: boolean
+  level?: 1 | 2 | 3 | 4
+  collapsed?: boolean
+  deleteRange?: { from: number; to: number } | null
+}
+
+/**
+ * Atomically delete an optional trigger range (e.g. `/th1`) and insert or replace
+ * a `toggleHeading` / `toggleBlock` in a single ProseMirror transaction, placing
+ * the caret squarely inside `toggleSummary` (`inserted.pos + 2`) rather than `toggleBody`.
+ */
+export function insertToggleAtSelection(
+  editor: Editor,
+  options: InsertToggleAtSelectionOptions
+): boolean {
+  const { state } = editor
+  const blockId = generateShortId('blk')
+  const toggleNode = state.schema.nodeFromJSON(
+    buildToggleNodeJson({
+      isHeading: options.isHeading,
+      level: options.level,
+      collapsed: options.collapsed ?? false,
+      blockId,
+    })
+  )
+
+  const tr = state.tr
+  if (options.deleteRange) {
+    const from = Math.max(0, Math.min(options.deleteRange.from, tr.doc.content.size))
+    const to = Math.max(from, Math.min(options.deleteRange.to, tr.doc.content.size))
+    if (to > from) {
+      tr.delete(from, to)
+    }
+  } else if (!tr.selection.empty) {
+    tr.deleteSelection()
+  }
+
+  const $pos = tr.doc.resolve(tr.selection.from)
+  let inserted = false
+
+  // 1. Replace current empty paragraph in place when its parent container accepts toggle blocks
+  if ($pos.parent.type.name === 'paragraph' && $pos.parent.content.size === 0 && $pos.depth >= 1) {
+    const parentDepth = $pos.depth - 1
+    const container = $pos.node(parentDepth)
+    const childIndex = $pos.index(parentDepth)
+    if (container.canReplaceWith(childIndex, childIndex + 1, toggleNode.type)) {
+      tr.replaceWith($pos.before(), $pos.after(), toggleNode)
+      inserted = true
+    }
+  }
+
+  // 2. Otherwise insert at the nearest enclosing block boundary whose container accepts toggle blocks
+  if (!inserted) {
+    for (let d = $pos.depth; d >= 1; d--) {
+      const container = $pos.node(d - 1)
+      const childIndex = $pos.index(d - 1)
+      const insertBefore = d === $pos.depth && $pos.parentOffset === 0
+      const targetIndex = insertBefore ? childIndex : childIndex + 1
+      if (container.canReplaceWith(targetIndex, targetIndex, toggleNode.type)) {
+        const insertPos = insertBefore ? $pos.before(d) : $pos.after(d)
+        tr.insert(insertPos, toggleNode)
+        inserted = true
+        break
+      }
+    }
+  }
+
+  // 3. Fallback: append to document root
+  if (!inserted) {
+    tr.insert(tr.doc.content.size, toggleNode)
+  }
+
+  const located = findToggleNodeById(tr.doc, blockId)
+  if (!located) return false
+
+  tr.setSelection(TextSelection.create(tr.doc, located.pos + 2))
+  tr.scrollIntoView()
+
+  editor.view.focus()
+  editor.view.dispatch(tr)
+
+  const docAfterDispatch = editor.state.doc
+  const selAfterDispatch =
+    editor.state.selection instanceof TextSelection ? editor.state.selection : undefined
+  ensureToggleSummaryDomFocus(editor, blockId, docAfterDispatch, selAfterDispatch)
+  return true
 }
 
 function findBlockNodePos(doc: ProseMirrorNode, blockId: string): { pos: number; node: ProseMirrorNode } | null {
@@ -322,6 +525,8 @@ function ToggleSummaryView({ editor, getPos, node }: NodeViewProps) {
   const isLoading = blockId ? ctx.loadingBlockIds.has(blockId) : false
 
   const level = Number(node.attrs.level ?? 0)
+  const isEmpty = node.content.size === 0
+  const placeholderText = level > 0 ? `可折叠标题 H${level}` : '折叠块标题…'
   const HeadingTag =
     level === 1 ? 'h1' : level === 2 ? 'h2' : level === 3 ? 'h3' : level === 4 ? 'h4' : 'div'
 
@@ -335,6 +540,7 @@ function ToggleSummaryView({ editor, getPos, node }: NodeViewProps) {
   return (
     <NodeViewWrapper
       as="div"
+      data-empty={isEmpty ? 'true' : 'false'}
       className={`nb-toggle-summary-row ${level > 0 ? `nb-toggle-level-${level}` : 'nb-toggle-plain'}`}
     >
       <button
@@ -356,6 +562,7 @@ function ToggleSummaryView({ editor, getPos, node }: NodeViewProps) {
       <div className="min-w-0 flex-1">
         <NodeViewContent
           as={HeadingTag}
+          data-placeholder={placeholderText}
           className={
             level > 0 ? `nb-toggle-heading-text nb-h${level}` : 'nb-toggle-plain-text'
           }
@@ -457,13 +664,24 @@ export const ToggleSummary = Node.create({
           tr.insert(afterToggle, newPara)
           tr.setSelection(TextSelection.near(tr.doc.resolve(afterToggle + 1), 1))
         } else {
-          // Insert/focus first paragraph INSIDE expanded toggleBody
+          // Focus existing sole empty paragraph inside expanded toggleBody when splitting at end,
+          // otherwise insert a new paragraph at the top of toggleBody.
           const mappedParentPos = tr.mapping.map(parentPos)
           const mappedParent = tr.doc.nodeAt(mappedParentPos)
           if (!mappedParent) return false
+          const bodyNode = mappedParent.child(1)
           const bodyStart = mappedParentPos + 1 + mappedParent.child(0).nodeSize + 1
-          tr.insert(bodyStart, newPara)
-          tr.setSelection(TextSelection.near(tr.doc.resolve(bodyStart + 1), 1))
+          const soleEmptyPara =
+            atEnd &&
+            bodyNode.childCount === 1 &&
+            bodyNode.child(0).type.name === 'paragraph' &&
+            bodyNode.child(0).content.size === 0
+          if (soleEmptyPara) {
+            tr.setSelection(TextSelection.create(tr.doc, bodyStart + 1))
+          } else {
+            tr.insert(bodyStart, newPara)
+            tr.setSelection(TextSelection.near(tr.doc.resolve(bodyStart + 1), 1))
+          }
         }
 
         editor.view.dispatch(tr)
@@ -705,15 +923,51 @@ export const ToggleHeading = Node.create({
         find: /^>(#{1,4})\s$/,
         handler: ({ state, range, match }) => {
           const $from = state.doc.resolve(range.from)
-          if ($from.parent.type.name !== 'paragraph') return
+          if ($from.parent.type.name !== 'paragraph' || $from.depth < 1) return null
+          const container = $from.node($from.depth - 1)
+          const childIndex = $from.index($from.depth - 1)
+          if (!container.canReplaceWith(childIndex, childIndex + 1, state.schema.nodes.toggleHeading)) {
+            return null
+          }
+
           const level = clampHeadingLevel(match[1].length)
           const blockPos = $from.before()
           const blockEnd = $from.after()
-          const node = state.schema.nodeFromJSON(
-            buildToggleNodeJson({ isHeading: true, level, collapsed: false })
+          const trailingOffset = Math.max(
+            0,
+            Math.min(range.to - $from.start(), $from.parent.content.size)
           )
+          const trailingContent = $from.parent.content.cut(trailingOffset)
+          const blockId = generateShortId('blk')
+
+          const summaryNode = state.schema.nodes.toggleSummary.create(
+            { level, collapsed: false, childrenLoaded: true, hiddenCount: 1 },
+            trailingContent
+          )
+          const bodyNode = state.schema.nodes.toggleBody.create({ collapsed: false }, [
+            state.schema.nodeFromJSON(createEmptyParagraphJson()),
+          ])
+          const node = state.schema.nodes.toggleHeading.create(
+            {
+              blockId,
+              level,
+              collapsed: false,
+              hasChildren: false,
+              childrenLoaded: true,
+              childrenCount: 0,
+            },
+            [summaryNode, bodyNode]
+          )
+
           state.tr.replaceWith(blockPos, blockEnd, node)
-          state.tr.setSelection(TextSelection.near(state.tr.doc.resolve(blockPos + 2), 1))
+          const inserted = findToggleNodeById(state.tr.doc, blockId)
+          if (inserted) {
+            state.tr.setSelection(TextSelection.create(state.tr.doc, inserted.pos + 2))
+          }
+          const editor = this.editor
+          queueMicrotask(() => {
+            ensureToggleSummaryDomFocus(editor, blockId)
+          })
         },
       }),
     ]
@@ -835,14 +1089,49 @@ export const ToggleBlock = Node.create({
         find: /^>>\s$/,
         handler: ({ state, range }) => {
           const $from = state.doc.resolve(range.from)
-          if ($from.parent.type.name !== 'paragraph') return
+          if ($from.parent.type.name !== 'paragraph' || $from.depth < 1) return null
+          const container = $from.node($from.depth - 1)
+          const childIndex = $from.index($from.depth - 1)
+          if (!container.canReplaceWith(childIndex, childIndex + 1, state.schema.nodes.toggleBlock)) {
+            return null
+          }
+
           const blockPos = $from.before()
           const blockEnd = $from.after()
-          const node = state.schema.nodeFromJSON(
-            buildToggleNodeJson({ isHeading: false, collapsed: false })
+          const trailingOffset = Math.max(
+            0,
+            Math.min(range.to - $from.start(), $from.parent.content.size)
           )
+          const trailingContent = $from.parent.content.cut(trailingOffset)
+          const blockId = generateShortId('blk')
+
+          const summaryNode = state.schema.nodes.toggleSummary.create(
+            { level: 0, collapsed: false, childrenLoaded: true, hiddenCount: 1 },
+            trailingContent
+          )
+          const bodyNode = state.schema.nodes.toggleBody.create({ collapsed: false }, [
+            state.schema.nodeFromJSON(createEmptyParagraphJson()),
+          ])
+          const node = state.schema.nodes.toggleBlock.create(
+            {
+              blockId,
+              collapsed: false,
+              hasChildren: false,
+              childrenLoaded: true,
+              childrenCount: 0,
+            },
+            [summaryNode, bodyNode]
+          )
+
           state.tr.replaceWith(blockPos, blockEnd, node)
-          state.tr.setSelection(TextSelection.near(state.tr.doc.resolve(blockPos + 2), 1))
+          const inserted = findToggleNodeById(state.tr.doc, blockId)
+          if (inserted) {
+            state.tr.setSelection(TextSelection.create(state.tr.doc, inserted.pos + 2))
+          }
+          const editor = this.editor
+          queueMicrotask(() => {
+            ensureToggleSummaryDomFocus(editor, blockId)
+          })
         },
       }),
     ]
@@ -862,6 +1151,12 @@ export function buildToggleNodeJson(options: {
 }): JSONContent {
   const collapsed = Boolean(options.collapsed)
   const level = options.isHeading ? clampHeadingLevel(options.level ?? 2) : 0
+  const resolvedBodyNodes =
+    options.bodyNodes && options.bodyNodes.length > 0
+      ? options.bodyNodes
+      : collapsed
+        ? []
+        : [createEmptyParagraphJson()]
   return {
     type: options.isHeading ? 'toggleHeading' : 'toggleBlock',
     attrs: {
@@ -879,19 +1174,14 @@ export function buildToggleNodeJson(options: {
           level,
           collapsed,
           childrenLoaded: true,
-          hiddenCount: options.bodyNodes?.length ?? 0,
+          hiddenCount: resolvedBodyNodes.length,
         },
         content: options.summaryContent ?? [],
       },
       {
         type: 'toggleBody',
         attrs: { collapsed },
-        content:
-          options.bodyNodes && options.bodyNodes.length > 0
-            ? options.bodyNodes
-            : collapsed
-              ? []
-              : [createEmptyParagraphJson()],
+        content: resolvedBodyNodes,
       },
     ],
   }

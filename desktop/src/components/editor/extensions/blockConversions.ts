@@ -5,6 +5,7 @@ import type { BlockBgColor } from '@/lib/types'
 import { generateShortId } from '@/lib/utils'
 import {
   buildToggleNodeJson,
+  ensureToggleSummaryDomFocus,
   findToggleNodeById,
   setCollapsibleState,
   toggleLazyRuntimeBridge,
@@ -300,10 +301,42 @@ export function convertBlockAtPos(editor: Editor, blockPos: number, target: Conv
   }
 
   const tr = state.tr.replaceWith(blockPos, blockPos + node.nodeSize, replacements)
-  const focusPos = Math.min(blockPos + 2, tr.doc.content.size)
-  tr.setSelection(TextSelection.near(tr.doc.resolve(focusPos), 1))
+  const firstNode = tr.doc.nodeAt(blockPos) ?? replacements[0]
+
+  if (firstNode) {
+    if (target.kind === 'toggleHeading' || target.kind === 'toggleBlock') {
+      const located = findToggleNodeById(tr.doc, blockId)
+      const togglePos = located?.pos ?? blockPos
+      const toggleNode = located?.node ?? firstNode
+      const summary = toggleNode.childCount > 0 ? toggleNode.child(0) : null
+      const summaryEndPos = Math.min(
+        togglePos + 2 + (summary ? summary.content.size : 0),
+        tr.doc.content.size
+      )
+      tr.setSelection(TextSelection.create(tr.doc, summaryEndPos))
+    } else if (
+      target.kind === 'paragraph' ||
+      target.kind === 'heading' ||
+      target.kind === 'codeBlock'
+    ) {
+      const endPos = Math.min(blockPos + 1 + firstNode.content.size, tr.doc.content.size)
+      tr.setSelection(TextSelection.create(tr.doc, endPos))
+    } else {
+      const containerPos = Math.min(blockPos + 1, tr.doc.content.size)
+      tr.setSelection(TextSelection.near(tr.doc.resolve(containerPos), 1))
+    }
+  }
+
+  tr.scrollIntoView()
+  editor.view.focus()
   editor.view.dispatch(tr)
-  editor.commands.focus()
+
+  if (target.kind === 'toggleHeading' || target.kind === 'toggleBlock') {
+    const docAfterDispatch = editor.state.doc
+    const selAfterDispatch =
+      editor.state.selection instanceof TextSelection ? editor.state.selection : undefined
+    ensureToggleSummaryDomFocus(editor, blockId, docAfterDispatch, selAfterDispatch)
+  }
   return true
 }
 

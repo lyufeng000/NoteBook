@@ -15,6 +15,7 @@
 
 /* Main ProseMirror Editable Canvas */
 .nb-prosemirror {
+  --nb-row-height: calc(var(--nb-font-size, 16px) * var(--nb-line-height, 1.72));
   outline: none;
   word-wrap: break-word;
   overflow-wrap: break-word;
@@ -48,10 +49,10 @@
   content: none !important;
 }
 
-/* Paragraphs */
-.nb-prosemirror p {
+/* Paragraphs (low specificity margin reset so > * + * paragraph gap applies uniformly) */
+:where(.nb-prosemirror) p {
   margin: 0;
-  min-height: 1.5em;
+  min-height: var(--nb-row-height);
 }
 
 /* Headings H1-H4 */
@@ -167,15 +168,72 @@
   margin: 0.2em 0;
 }
 
-.nb-prosemirror li > p {
+:where(.nb-prosemirror) li > p {
   margin: 0;
+  min-height: var(--nb-row-height);
 }
 
-/* Horizontal Divider */
-.nb-prosemirror hr {
+/* Horizontal Divider (exact single-row height + high-contrast centered hairline) */
+:where(.nb-prosemirror) hr {
+  display: block;
+  height: var(--nb-row-height);
+  margin: 0;
   border: 0;
-  border-top: 1px solid var(--nb-border);
-  margin: 1.25rem 0;
+  border-radius: 6px;
+  cursor: pointer;
+  background-color: transparent;
+  background-image: linear-gradient(
+    to bottom,
+    transparent calc(50% - 0.75px),
+    var(--nb-divider, rgba(22, 28, 45, 0.24)) calc(50% - 0.75px),
+    var(--nb-divider, rgba(22, 28, 45, 0.24)) calc(50% + 0.75px),
+    transparent calc(50% + 0.75px)
+  );
+  transition: background-color 0.14s ease;
+}
+
+.dark .nb-prosemirror hr {
+  background-image: linear-gradient(
+    to bottom,
+    transparent calc(50% - 0.75px),
+    var(--nb-divider, rgba(255, 255, 255, 0.24)) calc(50% - 0.75px),
+    var(--nb-divider, rgba(255, 255, 255, 0.24)) calc(50% + 0.75px),
+    transparent calc(50% + 0.75px)
+  );
+}
+
+.nb-prosemirror hr:hover {
+  background-color: color-mix(in srgb, var(--nb-accent) 6%, transparent);
+}
+
+.nb-prosemirror hr.ProseMirror-selectednode {
+  outline: none;
+  background-color: var(--nb-accent-soft, rgba(59, 130, 246, 0.12));
+}
+
+/* Constrain tall Liquid Glass dropdown lists strictly inside the glass body */
+.nb-glass-dropdown-scroll [data-glass-list] {
+  max-height: min(340px, 62vh);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.nb-glass-dropdown-scroll [data-glass-list]::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+.nb-glass-dropdown-scroll [data-glass-list]::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.nb-glass-dropdown-scroll [data-glass-list]::-webkit-scrollbar-thumb {
+  background: rgba(128, 134, 148, 0.24);
+  border-radius: 9999px;
+}
+
+.nb-glass-dropdown-scroll [data-glass-list]::-webkit-scrollbar-thumb:hover {
+  background: rgba(128, 134, 148, 0.42);
 }
 
 /* Paper Background Tints for Quote & Callout */
@@ -280,13 +338,54 @@
   gap: 0.35rem;
 }
 
-.nb-toggle-summary-row .nb-toggle-heading-text {
+.nb-toggle-summary-row .nb-toggle-heading-text,
+.nb-toggle-summary-row .nb-toggle-plain-text {
+  position: relative;
   margin: 0 !important;
+  cursor: text;
+}
+
+.nb-toggle-summary-row .nb-toggle-heading-text.nb-h1,
+.nb-toggle-summary-row .nb-toggle-heading-text.nb-h1 [data-node-view-content-react] {
+  min-height: 1.3em;
+}
+
+.nb-toggle-summary-row .nb-toggle-heading-text.nb-h2,
+.nb-toggle-summary-row .nb-toggle-heading-text.nb-h2 [data-node-view-content-react] {
+  min-height: 1.35em;
+}
+
+.nb-toggle-summary-row .nb-toggle-heading-text.nb-h3,
+.nb-toggle-summary-row .nb-toggle-heading-text.nb-h3 [data-node-view-content-react] {
+  min-height: 1.4em;
+}
+
+.nb-toggle-summary-row .nb-toggle-heading-text.nb-h4,
+.nb-toggle-summary-row .nb-toggle-heading-text.nb-h4 [data-node-view-content-react] {
+  min-height: 1.45em;
 }
 
 .nb-toggle-plain-text {
   margin: 0;
   font-weight: 500;
+  min-height: 1.5em;
+}
+
+.nb-toggle-plain-text [data-node-view-content-react] {
+  min-height: 1.5em;
+}
+
+.nb-toggle-summary-row[data-empty='true'] .nb-toggle-heading-text::before,
+.nb-toggle-summary-row[data-empty='true'] .nb-toggle-plain-text::before {
+  content: attr(data-placeholder);
+  position: absolute;
+  inset-inline-start: 0;
+  top: 0;
+  color: var(--nb-muted);
+  opacity: 0.52;
+  pointer-events: none;
+  user-select: none;
+  white-space: nowrap;
 }
 
 .nb-toggle-chevron {

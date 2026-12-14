@@ -108,7 +108,8 @@ fn sync_windows_titlebar_theme(window: &tauri::WebviewWindow, mode: ThemeMode) {
 const EXE_ICON_RESOURCE_ID: u16 = 32512;
 
 /// Owned Win32 `HICON` pair loaded from the multi-layer `icon.ico` embedded at resource `32512`,
-/// kept alive while the main window exists and destroyed cleanly when `AppState` drops on exit.
+/// kept alive while the main window and window class exist, and destroyed cleanly via `DestroyIcon`
+/// only after all windows are destroyed (`RunEvent::Exit` / `AppState` drop).
 #[cfg(target_os = "windows")]
 struct WindowsWindowIcons {
     small: isize,
@@ -128,6 +129,24 @@ impl Drop for WindowsWindowIcons {
                 let _ = DestroyIcon(self.big as HICON);
             }
         }
+    }
+}
+
+#[cfg(target_os = "windows")]
+unsafe fn set_window_class_icon(
+    hwnd: windows_sys::Win32::Foundation::HWND,
+    index: windows_sys::Win32::UI::WindowsAndMessaging::GET_CLASS_LONG_INDEX,
+    hicon: isize,
+) {
+    #[cfg(target_pointer_width = "64")]
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::SetClassLongPtrW;
+        let _ = SetClassLongPtrW(hwnd, index, hicon);
+    }
+    #[cfg(target_pointer_width = "32")]
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::SetClassLongW;
+        let _ = SetClassLongW(hwnd, index, hicon as i32);
     }
 }
 
@@ -160,7 +179,9 @@ fn load_windows_exe_icon(resource_id: u16, cx: i32, cy: i32) -> Option<isize> {
 }
 
 /// Bind the main window's small (title bar) and big (taskbar / Alt+Tab) icons directly from the
-/// multi-layer `icon.ico` embedded in `.exe` resource `32512` by `tauri-build`.
+/// multi-layer `icon.ico` embedded in `.exe` resource `32512` by `tauri-build`, updating both the
+/// window (`WM_SETICON`) and window class (`GCLP_HICON` / `GCLP_HICONSM`) before the window is
+/// first shown so Windows Shell never falls back to a stale Explorer icon cache.
 ///
 /// This avoids Tauri's single-bitmap `default_window_icon()` downsampling so Windows picks the
 /// dedicated 16/24/32px wide-gap small layers for `ICON_SMALL` and 32/48/64px layers for
@@ -171,8 +192,8 @@ fn sync_windows_window_icons(
     fallback_icon: Option<&tauri::image::Image<'_>>,
 ) -> Option<WindowsWindowIcons> {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetSystemMetrics, SendMessageW, ICON_BIG, ICON_SMALL, SM_CXICON, SM_CXSMICON, SM_CYICON,
-        SM_CYSMICON, WM_SETICON,
+        GetSystemMetrics, SendMessageW, GCLP_HICON, GCLP_HICONSM, ICON_BIG, ICON_SMALL, SM_CXICON,
+        SM_CXSMICON, SM_CYICON, SM_CYSMICON, WM_SETICON,
     };
 
     let Ok(hwnd) = window.hwnd() else {
@@ -198,9 +219,11 @@ fn sync_windows_window_icons(
     unsafe {
         if let Some(small) = small_icon {
             let _ = SendMessageW(raw_hwnd, WM_SETICON, ICON_SMALL as usize, small);
+            set_window_class_icon(raw_hwnd, GCLP_HICONSM, small);
         }
         if let Some(big) = big_icon {
             let _ = SendMessageW(raw_hwnd, WM_SETICON, ICON_BIG as usize, big);
+            set_window_class_icon(raw_hwnd, GCLP_HICON, big);
         }
     }
 
@@ -247,6 +270,15 @@ impl AppState {
     fn set_window_icons(&self, icons: WindowsWindowIcons) {
         if let Ok(mut guard) = self.window_icons.lock() {
             *guard = Some(icons);
+        }
+    }
+
+    /// Release owned Win32 `HICON` handles only after all windows have been destroyed
+    /// (`RunEvent::Exit`), never while a window or window class could still reference them.
+    #[cfg(target_os = "windows")]
+    fn release_window_icons(&self) {
+        if let Ok(mut guard) = self.window_icons.lock() {
+            drop(guard.take());
         }
     }
 
@@ -428,6 +460,9 @@ pub fn run() {
             .theme(to_tauri_theme(initial_theme))
             .data_directory(window_data_dir.clone());
 
+            #[cfg(target_os = "windows")]
+            let window_builder = window_builder.visible(false);
+
             #[cfg(not(target_os = "windows"))]
             let window_builder = if let Some(icon) = app.default_window_icon() {
                 window_builder.icon(icon.clone())?
@@ -447,6 +482,8 @@ pub fn run() {
                         state.set_window_icons(icons);
                     }
                 }
+                let _ = main_window.show();
+                let _ = main_window.set_focus();
             }
 
             let handle_for_close = app.handle().clone();
@@ -523,6 +560,8 @@ pub fn run() {
         RunEvent::Exit => {
             if let Some(state) = app_handle.try_state::<AppState>() {
                 state.shutdown();
+                #[cfg(target_os = "windows")]
+                state.release_window_icons();
             }
         }
         _ => {}
@@ -641,5 +680,47 @@ mod tests {
         assert_eq!(load_windows_exe_icon(65534, 16, 16), None);
         let empty = WindowsWindowIcons { small: 0, big: 0 };
         drop(empty);
+    }
+
+    #[test]
+    fn nsis_hooks_refresh_windows_shell_icon_cache() {
+        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let raw = std::fs::read(manifest_dir.join("nsis").join("hooks.nsh"))
+            .expect("nsis/hooks.nsh must be readable");
+        assert!(
+            raw.starts_with(&[0xEF, 0xBB, 0xBF]),
+            "nsis/hooks.nsh must keep UTF-8 BOM for NSIS Unicode Simplified Chinese rendering"
+        );
+        let content = std::str::from_utf8(&raw[3..]).expect("nsis/hooks.nsh must be valid UTF-8");
+
+        assert!(
+            content.contains(
+                r#"System::Call 'shell32::SHChangeNotify(i 0x00002000, i 0x0005, w "$INSTDIR\${MAINBINARYNAME}.exe", p 0)'"#
+            ),
+            "POSTINSTALL hook must notify Shell on upgraded main executable"
+        );
+        assert!(
+            content.contains(
+                r#"System::Call 'shell32::SHChangeNotify(i 0x00002000, i 0x0005, w "$SMPROGRAMS\${PRODUCTNAME}.lnk", p 0)'"#
+            ),
+            "POSTINSTALL hook must notify Shell on Start Menu shortcut"
+        );
+        assert!(
+            content.contains(
+                r#"System::Call 'shell32::SHChangeNotify(i 0x00002000, i 0x0005, w "$DESKTOP\${PRODUCTNAME}.lnk", p 0)'"#
+            ),
+            "POSTINSTALL hook must notify Shell on Desktop shortcut"
+        );
+        assert!(
+            content.contains(
+                "System::Call 'shell32::SHChangeNotify(i 0x08000000, i 0x0000, p 0, p 0)'"
+            ),
+            "POSTINSTALL hook must broadcast SHCNE_ASSOCCHANGED to flush Shell icon cache"
+        );
+        assert!(
+            content.contains(r#""$WINDIR\Sysnative\ie4uinit.exe" -show"#)
+                && content.contains(r#""$SYSDIR\ie4uinit.exe" -show"#),
+            "POSTINSTALL hook must invoke WOW64-safe ie4uinit.exe -show"
+        );
     }
 }

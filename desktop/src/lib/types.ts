@@ -404,6 +404,7 @@ export interface NoteEditorHandle {
   ) => Promise<void> | void
   setFindHighlight: (query: string, activeMatch: PageFindMatch | null) => void
   focus: (position?: 'start' | 'end') => void
+  focusOrAppendTrailingParagraph: () => void
   flushSave: () => Promise<void>
 }
 
