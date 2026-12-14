@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use rusqlite::{params, Connection};
 
@@ -12,7 +12,7 @@ use crate::repo::groups::get_group;
 use crate::repo::pages::{get_page_by_id, resolve_page};
 use crate::repo::{collect_descendant_page_ids, extract_sha256_hashes, reindex_page_fts};
 
-fn prepare_export_destination(
+fn validate_export_destination(
     current_db_path: Option<&Path>,
     dest_path: &Path,
 ) -> CoreResult<String> {
@@ -20,6 +20,12 @@ fn prepare_export_destination(
         return Err(CoreError::Validation(
             "Export destination path cannot be empty".into(),
         ));
+    }
+    if dest_path.exists() && dest_path.is_dir() {
+        return Err(CoreError::Validation(format!(
+            "Export destination is a directory, expected a file path: {}",
+            dest_path.display()
+        )));
     }
     if let Some(src) = current_db_path {
         if src == dest_path {
@@ -36,19 +42,100 @@ fn prepare_export_destination(
         }
     }
 
+    dest_path
+        .to_str()
+        .map(|s| s.to_string())
+        .ok_or_else(|| CoreError::Validation("Export path is not valid UTF-8".into()))
+}
+
+struct TempExportGuard {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl TempExportGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path, armed: true }
+    }
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for TempExportGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+fn unique_sibling_path(dest_path: &Path, suffix: &str) -> CoreResult<PathBuf> {
+    let parent = dest_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let file_name = dest_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| CoreError::Validation("Export path has no valid file name".into()))?;
+    for _ in 0..16 {
+        let unique = rand::random::<u64>();
+        let candidate = parent.join(format!(
+            ".{file_name}.{suffix}-{}-{unique:016x}",
+            std::process::id()
+        ));
+        if !candidate.exists() {
+            return Ok(candidate);
+        }
+    }
+    Err(CoreError::Validation(
+        "Unable to allocate a unique temporary export path".into(),
+    ))
+}
+
+fn create_temp_export_path(dest_path: &Path) -> CoreResult<(PathBuf, String)> {
     if let Some(parent) = dest_path.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent)?;
         }
     }
-    if dest_path.exists() {
-        fs::remove_file(dest_path)?;
-    }
-
-    dest_path
+    let temp_path = unique_sibling_path(dest_path, "export")?;
+    let temp_str = temp_path
         .to_str()
-        .map(|s| s.to_string())
-        .ok_or_else(|| CoreError::Validation("Export path is not valid UTF-8".into()))
+        .map(str::to_string)
+        .ok_or_else(|| CoreError::Validation("Temporary export path is not valid UTF-8".into()))?;
+    Ok((temp_path, temp_str))
+}
+
+/// Replace `dest_path` with the freshly built `temp_path`.
+/// The temporary file lives in the destination directory (same volume). On platforms where
+/// renaming over an existing file fails, fall back to a backup-and-swap sequence that restores
+/// the original destination if installing the new file fails.
+fn install_export_file(temp_path: &Path, dest_path: &Path) -> CoreResult<()> {
+    match fs::rename(temp_path, dest_path) {
+        Ok(()) => Ok(()),
+        Err(first_err) => {
+            if !dest_path.exists() {
+                return Err(CoreError::Io(first_err));
+            }
+            let backup_path = unique_sibling_path(dest_path, "backup")?;
+            fs::rename(dest_path, &backup_path)?;
+            match fs::rename(temp_path, dest_path) {
+                Ok(()) => {
+                    let _ = fs::remove_file(&backup_path);
+                    Ok(())
+                }
+                Err(install_err) => match fs::rename(&backup_path, dest_path) {
+                    Ok(()) => Err(CoreError::Io(install_err)),
+                    Err(restore_err) => Err(CoreError::Validation(format!(
+                        "Failed to replace export destination: {install_err}; restoring previous file also failed: {restore_err} (previous export preserved at {})",
+                        backup_path.display()
+                    ))),
+                },
+            }
+        }
+    }
 }
 
 /// Export a clean, defragmented standalone copy of the entire notebook via SQLite `VACUUM INTO`.
@@ -57,14 +144,17 @@ pub fn export_full_notebook(
     current_db_path: Option<&Path>,
     dest_path: &Path,
 ) -> CoreResult<ExportResult> {
-    let dest_str = prepare_export_destination(current_db_path, dest_path)?;
-
-    conn.execute("VACUUM INTO ?1", [&dest_str])?;
-
+    let dest_str = validate_export_destination(current_db_path, dest_path)?;
     let page_count: i64 = conn.query_row("SELECT COUNT(*) FROM pages", [], |r| r.get(0))?;
     let block_count: i64 = conn.query_row("SELECT COUNT(*) FROM blocks", [], |r| r.get(0))?;
     let asset_count: i64 = conn.query_row("SELECT COUNT(*) FROM asset_blobs", [], |r| r.get(0))?;
-    let file_size_bytes = fs::metadata(dest_path)?.len();
+
+    let (temp_path, temp_str) = create_temp_export_path(dest_path)?;
+    let mut guard = TempExportGuard::new(temp_path.clone());
+    conn.execute("VACUUM INTO ?1", [&temp_str])?;
+    let file_size_bytes = fs::metadata(&temp_path)?.len();
+    install_export_file(&temp_path, dest_path)?;
+    guard.disarm();
 
     Ok(ExportResult {
         output_path: dest_str,
@@ -83,7 +173,7 @@ pub fn export_subtree(
     root_page_identifier: &str,
     dest_path: &Path,
 ) -> CoreResult<ExportResult> {
-    let dest_str = prepare_export_destination(current_db_path, dest_path)?;
+    let dest_str = validate_export_destination(current_db_path, dest_path)?;
 
     let root_page = resolve_page(conn, root_page_identifier, false)?;
     let group = get_group(conn, &root_page.group_id)?;
@@ -229,8 +319,12 @@ pub fn export_subtree(
     staging.set_meta("exported_from_root_page_id", &root_page.id)?;
     staging.set_meta("exported_from_root_page_name", &root_page.name)?;
 
-    sc.execute("VACUUM INTO ?1", [&dest_str])?;
-    let file_size_bytes = fs::metadata(dest_path)?.len();
+    let (temp_path, temp_str) = create_temp_export_path(dest_path)?;
+    let mut guard = TempExportGuard::new(temp_path.clone());
+    sc.execute("VACUUM INTO ?1", [&temp_str])?;
+    let file_size_bytes = fs::metadata(&temp_path)?.len();
+    install_export_file(&temp_path, dest_path)?;
+    guard.disarm();
 
     Ok(ExportResult {
         output_path: dest_str,

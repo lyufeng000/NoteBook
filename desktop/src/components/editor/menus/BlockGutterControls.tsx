@@ -20,6 +20,7 @@ import { BlockBgColorPalette } from './BlockColorPicker'
 import { useEditorContext } from '../EditorContext'
 import { FloatingGlassSurface } from '../FloatingGlassSurface'
 import {
+  canConvertBlock,
   convertBlockAtPos,
   deleteBlockAtPos,
   duplicateBlockAtPos,
@@ -35,7 +36,9 @@ interface HoveredBlockInfo {
   pos: number
   node: ProseMirrorNode
   top: number
-  left: number
+  blockLeft: number
+  blockTop: number
+  blockBottom: number
 }
 
 interface DropIndicator {
@@ -77,6 +80,7 @@ function findBlockByIdInDoc(doc: ProseMirrorNode, blockId: string): { pos: numbe
 }
 
 const GUTTER_PILL_HEIGHT = 28
+const GUTTER_FIXED_LEFT = 4
 
 function readFirstLineHeight(el: HTMLElement, fallbackHeight: number): number {
   const cs = window.getComputedStyle(el)
@@ -119,6 +123,14 @@ function computeGutterTop(nodeType: string, anchorEl: HTMLElement, surfaceRect: 
     }
   }
 
+  if (nodeType === 'codeBlock') {
+    const headerEl = anchorEl.querySelector<HTMLElement>('.nb-code-block-header')
+    if (headerEl) {
+      const headerRect = headerEl.getBoundingClientRect()
+      return headerRect.top - surfaceRect.top + (headerRect.height - GUTTER_PILL_HEIGHT) / 2
+    }
+  }
+
   // Multi-line card/container blocks (`codeBlock`, `table`, `callout`, `mathBlock`, `imageBlock`, `htmlEmbed`)
   return baseTop + 2
 }
@@ -131,6 +143,8 @@ export interface BlockGutterControlsProps {
 export function BlockGutterControls({ editor, surfaceRef }: BlockGutterControlsProps) {
   const ctx = useEditorContext()
   const [hovered, setHovered] = useState<HoveredBlockInfo | null>(null)
+  const hoveredRef = useRef<HoveredBlockInfo | null>(null)
+  hoveredRef.current = hovered
   const [menuOpen, setMenuOpen] = useState(false)
   const [menuCoords, setMenuCoords] = useState<{ x: number; y: number }>({ x: 0, y: 0 })
   const [dragFromPos, setDragFromPos] = useState<number | null>(null)
@@ -189,7 +203,9 @@ export function BlockGutterControls({ editor, surfaceRef }: BlockGutterControlsP
         pos: found.pos,
         node: found.node,
         top: computeGutterTop(found.node.type.name, anchorEl, surfaceRect),
-        left: blockRect.left - surfaceRect.left,
+        blockLeft: blockRect.left - surfaceRect.left,
+        blockTop: blockRect.top - surfaceRect.top,
+        blockBottom: blockRect.bottom - surfaceRect.top,
       }
     },
     [editor, surfaceRef]
@@ -201,10 +217,28 @@ export function BlockGutterControls({ editor, surfaceRef }: BlockGutterControlsP
 
     const onMouseMove = (e: MouseEvent) => {
       if (menuOpen || dragFromPos !== null) return
+      const current = hoveredRef.current
+      if (current) {
+        const surfaceRect = surface.getBoundingClientRect()
+        const relX = e.clientX - surfaceRect.left
+        const relY = e.clientY - surfaceRect.top
+        const inLeftCorridor = relX < current.blockLeft
+        const inVerticalSpan =
+          (relY >= current.blockTop - 4 && relY <= current.blockBottom + 4) ||
+          (relY >= current.top - 4 && relY <= current.top + GUTTER_PILL_HEIGHT + 4)
+        if (inLeftCorridor && inVerticalSpan) {
+          return
+        }
+      }
       const info = resolveBlockFromElement(e.target)
       if (info) {
         setHovered((prev) =>
-          prev && prev.blockId === info.blockId && Math.abs(prev.top - info.top) < 1 ? prev : info
+          prev &&
+          prev.blockId === info.blockId &&
+          Math.abs(prev.top - info.top) < 1 &&
+          Math.abs(prev.blockLeft - info.blockLeft) < 1
+            ? prev
+            : info
         )
       }
     }
@@ -361,6 +395,9 @@ export function BlockGutterControls({ editor, surfaceRef }: BlockGutterControlsP
     activeNode?.type.name === 'callout' ||
     activeNode?.type.name === 'codeBlock' ||
     activeNode?.type.name === 'mathBlock'
+  const safeConversions = activeNode
+    ? MENU_CONVERSIONS.filter((item) => canConvertBlock(activeNode, item.target))
+    : []
 
   // Quick toggle-heading swap helper (e.g. H3 <-> H3 可折叠标题)
   const quickToggleSwap = (() => {
@@ -390,7 +427,7 @@ export function BlockGutterControls({ editor, surfaceRef }: BlockGutterControlsP
           style={{
             position: 'absolute',
             top: `${hovered.top}px`,
-            left: `${Math.max(-56, hovered.left - 56)}px`,
+            left: `${GUTTER_FIXED_LEFT}px`,
             zIndex: 25,
           }}
           className="inline-flex h-7 items-center gap-0.5 rounded-full border border-[var(--nb-border)] bg-[var(--nb-bg)]/90 px-0.5 shadow-xs backdrop-blur-sm select-none"
@@ -477,11 +514,13 @@ export function BlockGutterControls({ editor, surfaceRef }: BlockGutterControlsP
               blur={4}
               className="w-64 p-2 text-xs"
             >
-              {quickToggleSwap && (
+              {quickToggleSwap && canConvertBlock(activeNode, quickToggleSwap.target) && (
                 <button
                   type="button"
                   onClick={() => {
-                    convertBlockAtPos(editor, activePos, quickToggleSwap.target)
+                    if (canConvertBlock(activeNode, quickToggleSwap.target)) {
+                      convertBlockAtPos(editor, activePos, quickToggleSwap.target)
+                    }
                     setMenuOpen(false)
                   }}
                   className="nb-glass-active mb-1.5 flex w-full cursor-pointer items-center gap-2 rounded-xl px-2.5 py-2 text-left font-medium text-[var(--nb-accent-text)] transition-colors hover:brightness-105"
@@ -491,25 +530,34 @@ export function BlockGutterControls({ editor, surfaceRef }: BlockGutterControlsP
                 </button>
               )}
 
-              <div className="px-2 py-1 text-[10px] font-semibold uppercase tracking-wider opacity-55">
-                转换为其他块类型
-              </div>
-              <div className="nb-scroll grid max-h-48 grid-cols-2 gap-0.5 overflow-y-auto px-0.5 pb-1">
-                {MENU_CONVERSIONS.map((item) => (
-                  <button
-                    key={item.label}
-                    type="button"
-                    onClick={() => {
-                      convertBlockAtPos(editor, activePos, item.target)
-                      setMenuOpen(false)
-                    }}
-                    className="nb-glass-micro flex cursor-pointer items-center gap-1 rounded-lg px-2 py-1.5 text-left text-[11px]"
-                  >
-                    <ChevronRight className="h-2.5 w-2.5 shrink-0 opacity-45" />
-                    <span className="truncate">{item.label}</span>
-                  </button>
-                ))}
-              </div>
+              {safeConversions.length > 0 ? (
+                <>
+                  <div className="px-2 py-1 text-[10px] font-semibold uppercase tracking-wider opacity-55">
+                    转换为其他块类型
+                  </div>
+                  <div className="nb-scroll grid max-h-48 grid-cols-2 gap-0.5 overflow-y-auto px-0.5 pb-1">
+                    {safeConversions.map((item) => (
+                      <button
+                        key={item.label}
+                        type="button"
+                        onClick={() => {
+                          if (!canConvertBlock(activeNode, item.target)) return
+                          convertBlockAtPos(editor, activePos, item.target)
+                          setMenuOpen(false)
+                        }}
+                        className="nb-glass-micro flex cursor-pointer items-center gap-1 rounded-lg px-2 py-1.5 text-left text-[11px]"
+                      >
+                        <ChevronRight className="h-2.5 w-2.5 shrink-0 opacity-45" />
+                        <span className="truncate">{item.label}</span>
+                      </button>
+                    ))}
+                  </div>
+                </>
+              ) : (
+                <div className="px-2.5 py-2 text-[11px] leading-relaxed opacity-55">
+                  该块包含独立内容，暂不支持无损转换为其他类型
+                </div>
+              )}
 
               {canSetBg && (
                 <div className="border-t border-current/10 px-2 py-2">

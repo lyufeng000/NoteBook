@@ -31,6 +31,7 @@ pub fn search_global(
     }
 
     let can_use_fts_trigram = terms.iter().all(|t| t.chars().count() >= 3);
+    let lower_terms: Vec<String> = terms.iter().map(|t| t.to_lowercase()).collect();
 
     let raw_rows: Vec<(String, String, String, String, f64)> = if can_use_fts_trigram {
         let fts_expr = terms
@@ -53,70 +54,89 @@ pub fn search_global(
         if let Some(ref gid) = options.group_id {
             sql.push_str(" AND p.group_id = ?2");
             bind.push(SqlValue::Text(gid.clone()));
-            sql.push_str(" ORDER BY score ASC, p.updated_at DESC LIMIT ?3");
-            bind.push(SqlValue::Integer(limit as i64));
-        } else {
-            sql.push_str(" ORDER BY score ASC, p.updated_at DESC LIMIT ?2");
-            bind.push(SqlValue::Integer(limit as i64));
         }
+        sql.push_str(" ORDER BY score ASC, p.updated_at DESC");
 
         let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt
-            .query_map(params_from_iter(bind.iter()), |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, String>(3)?,
-                    row.get::<_, f64>(4)?,
-                ))
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-        rows
+        let mut rows = stmt.query(params_from_iter(bind.iter()))?;
+        let mut accepted = Vec::new();
+        // Title rows are unique per page (block_id = ''), while every block is a unique content
+        // candidate. Filter invalid "matched only via page_name" block rows in Rust before
+        // applying the row limit so duplicate title-like rows can never crowd out real hits.
+        while let Some(row) = rows.next()? {
+            let page_id: String = row.get(0)?;
+            let block_id: String = row.get(1)?;
+            let page_name: String = row.get(2)?;
+            let plain_text: String = row.get(3)?;
+            let score: f64 = row.get(4)?;
+            if !block_id.is_empty() {
+                let text_lower = plain_text.to_lowercase();
+                if !lower_terms.iter().any(|t| text_lower.contains(t)) {
+                    continue;
+                }
+            }
+            accepted.push((page_id, block_id, page_name, plain_text, score));
+            if accepted.len() >= limit {
+                break;
+            }
+        }
+        accepted
     } else {
         // Fallback for 1-2 char queries (e.g. "高数", "矩阵", "π", "AI").
+        // SQLite's LOWER() only folds ASCII, so Unicode-aware case folding is performed in Rust.
         let mut sql = String::from(
-            "SELECT f.page_id, f.block_id, f.page_name, f.plain_text,
-                    CASE WHEN INSTR(LOWER(f.page_name), LOWER(?1)) > 0 AND f.block_id = '' THEN -10.0
-                         WHEN INSTR(LOWER(f.page_name), LOWER(?1)) > 0 THEN -5.0
-                         ELSE -1.0 END AS score
+            "SELECT f.page_id, f.block_id, f.page_name, f.plain_text, p.updated_at
              FROM search_fts f
              JOIN pages p ON p.id = f.page_id
              JOIN groups g ON g.id = p.group_id
              WHERE p.deleted_at IS NULL AND g.deleted_at IS NULL",
         );
-        let mut bind: Vec<SqlValue> = vec![SqlValue::Text(terms[0].to_string())];
-        for term in &terms {
-            let idx = bind.len() + 1;
-            sql.push_str(&format!(
-                " AND (INSTR(LOWER(f.page_name), LOWER(?{idx})) > 0 OR INSTR(LOWER(f.plain_text), LOWER(?{idx})) > 0)"
-            ));
-            bind.push(SqlValue::Text((*term).to_string()));
-        }
+        let mut bind: Vec<SqlValue> = Vec::new();
         if let Some(ref gid) = options.group_id {
-            let idx = bind.len() + 1;
-            sql.push_str(&format!(" AND p.group_id = ?{idx}"));
+            sql.push_str(" AND p.group_id = ?1");
             bind.push(SqlValue::Text(gid.clone()));
         }
-        let lim_idx = bind.len() + 1;
-        sql.push_str(&format!(
-            " ORDER BY score ASC, p.updated_at DESC LIMIT ?{lim_idx}"
-        ));
-        bind.push(SqlValue::Integer(limit as i64));
+        sql.push_str(" ORDER BY p.updated_at DESC");
 
         let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt
-            .query_map(params_from_iter(bind.iter()), |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, String>(3)?,
-                    row.get::<_, f64>(4)?,
-                ))
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-        rows
+        let mut rows = stmt.query(params_from_iter(bind.iter()))?;
+        let first_lower = lower_terms.first().map(String::as_str).unwrap_or("");
+        let mut candidates: Vec<(String, String, String, String, f64, i64)> = Vec::new();
+        while let Some(row) = rows.next()? {
+            let page_id: String = row.get(0)?;
+            let block_id: String = row.get(1)?;
+            let page_name: String = row.get(2)?;
+            let plain_text: String = row.get(3)?;
+            let updated_at: i64 = row.get(4)?;
+            let page_lower = page_name.to_lowercase();
+            let text_lower = plain_text.to_lowercase();
+            let (valid, score) = if block_id.is_empty() {
+                let title_matches = lower_terms.iter().all(|t| page_lower.contains(t));
+                (title_matches, -10.0_f64)
+            } else {
+                let row_matches = lower_terms
+                    .iter()
+                    .all(|t| page_lower.contains(t) || text_lower.contains(t));
+                let text_matches = lower_terms.iter().any(|t| text_lower.contains(t));
+                let score = if page_lower.contains(first_lower) {
+                    -5.0_f64
+                } else {
+                    -1.0_f64
+                };
+                (row_matches && text_matches, score)
+            };
+            if valid {
+                candidates.push((page_id, block_id, page_name, plain_text, score, updated_at));
+            }
+        }
+        candidates.sort_by(|a, b| a.4.total_cmp(&b.4).then_with(|| b.5.cmp(&a.5)));
+        candidates.truncate(limit);
+        candidates
+            .into_iter()
+            .map(|(page_id, block_id, page_name, plain_text, score, _)| {
+                (page_id, block_id, page_name, plain_text, score)
+            })
+            .collect()
     };
 
     if raw_rows.is_empty() {
@@ -159,10 +179,7 @@ pub fn search_global(
         let Some(page) = pages_by_id.get(&page_id) else {
             continue;
         };
-        let group_name = group_names
-            .get(&page.group_id)
-            .cloned()
-            .unwrap_or_default();
+        let group_name = group_names.get(&page.group_id).cloned().unwrap_or_default();
         let page_path = compute_page_path_segments(&page_id, &pages_by_id).join("/");
 
         let is_title_row = block_id.is_empty();
@@ -186,7 +203,7 @@ pub fn search_global(
         } else {
             // Skip duplicate block hits that only matched on page_name when plain_text doesn't contain any term.
             let text_lower = plain_text.to_lowercase();
-            let text_matches = terms.iter().any(|t| text_lower.contains(&t.to_lowercase()));
+            let text_matches = lower_terms.iter().any(|t| text_lower.contains(t));
             if !text_matches {
                 if seen_title_pages.insert(page_id.clone()) {
                     hits.push(SearchHit {
@@ -243,6 +260,55 @@ pub fn search_global(
     Ok(hits)
 }
 
+/// Folded character buffer plus, for every folded char, the index of the original char
+/// that produced it. Lowercasing can expand one char into several (e.g. 'İ' -> 'i' + U+0307).
+struct FoldedChars {
+    chars: Vec<char>,
+    owners: Vec<usize>,
+}
+
+fn fold_chars(orig: &[char], case_sensitive: bool) -> FoldedChars {
+    if case_sensitive {
+        return FoldedChars {
+            chars: orig.to_vec(),
+            owners: (0..orig.len()).collect(),
+        };
+    }
+    let mut chars = Vec::new();
+    let mut owners = Vec::new();
+    for (owner, &ch) in orig.iter().enumerate() {
+        for lower in ch.to_lowercase() {
+            chars.push(lower);
+            owners.push(owner);
+        }
+    }
+    FoldedChars { chars, owners }
+}
+
+/// Match `needle` at folded offset `start` and map the hit back to the original
+/// char range `[start, end)`. A folded hit may cover only part of an expansion
+/// (e.g. "i" inside 'İ' -> "i" + U+0307); it is attributed to the whole original char.
+fn aligned_casefold_match(
+    folded: &FoldedChars,
+    start: usize,
+    needle: &[char],
+) -> Option<(usize, usize)> {
+    let len = needle.len();
+    if len == 0 {
+        return None;
+    }
+    let end = start.checked_add(len)?;
+    if end > folded.chars.len() {
+        return None;
+    }
+    if &folded.chars[start..end] != needle {
+        return None;
+    }
+    let orig_start = *folded.owners.get(start)?;
+    let orig_last = *folded.owners.get(end - 1)?;
+    Some((orig_start, orig_last + 1))
+}
+
 /// Full-data in-page search (`Ctrl+F`) directly scanning ALL blocks of a page in SQLite,
 /// penetrating collapsed toggle headings / toggles / callouts that may not be mounted in DOM.
 /// Returns every occurrence with its `ancestor_block_ids` and `inside_collapsed` flag.
@@ -288,25 +354,21 @@ pub fn search_in_page(
             continue;
         }
         let orig_chars: Vec<char> = b.plain_text.chars().collect();
-        let hay_chars: Vec<char> = if case_sensitive {
-            orig_chars.clone()
-        } else {
-            // Match char-by-char with lowercase fold while preserving char indices cleanly.
-            orig_chars
-                .iter()
-                .map(|c| c.to_lowercase().next().unwrap_or(*c))
-                .collect()
-        };
-        if hay_chars.len() < needle_len {
+        // Match over the fully lowercased text while tracking each folded char's owning
+        // original char, so expansion characters never shift reported original offsets.
+        let folded_hay = fold_chars(&orig_chars, case_sensitive);
+        if folded_hay.chars.len() < needle_len {
             continue;
         }
 
         // Compute ancestor chain & collapsed status lazily only when a block matches.
         let mut ancestors_cache: Option<(Vec<String>, bool)> = None;
-        let mut idx = 0;
-        let mut match_in_block = 0;
-        while idx + needle_len <= hay_chars.len() {
-            if hay_chars[idx..idx + needle_len] == needle_chars[..] {
+        let mut idx = 0_usize;
+        let mut match_in_block = 0_usize;
+        while idx + needle_len <= folded_hay.chars.len() {
+            if let Some((orig_start, orig_end)) =
+                aligned_casefold_match(&folded_hay, idx, &needle_chars)
+            {
                 let (ancestors, inside_collapsed) = ancestors_cache.get_or_insert_with(|| {
                     let mut ancs = Vec::new();
                     let mut any_collapsed = false;
@@ -330,8 +392,8 @@ pub fn search_in_page(
                     (ancs, any_collapsed)
                 });
 
-                let snip_start = idx.saturating_sub(24);
-                let snip_end = (idx + needle_len + 24).min(orig_chars.len());
+                let snip_start = orig_start.saturating_sub(24);
+                let snip_end = (orig_end + 24).min(orig_chars.len());
                 let mut snippet = String::new();
                 if snip_start > 0 {
                     snippet.push_str("...");
@@ -348,8 +410,8 @@ pub fn search_in_page(
                     block_type: b.block_type.clone(),
                     plain_text: b.plain_text.clone(),
                     match_index_in_block: match_in_block,
-                    char_start: idx,
-                    char_end: idx + needle_len,
+                    char_start: orig_start,
+                    char_end: orig_end,
                     snippet,
                     ancestor_block_ids: ancestors.clone(),
                     inside_collapsed: *inside_collapsed,
@@ -377,23 +439,23 @@ fn make_snippet(text: &str, needle: &str, radius: usize) -> String {
     if orig.len() <= radius * 2 + 12 {
         return text.to_string();
     }
-    let hay_lower: Vec<char> = orig
-        .iter()
-        .map(|c| c.to_lowercase().next().unwrap_or(*c))
-        .collect();
-    let needle_lower: Vec<char> = needle.to_lowercase().chars().collect();
-
-    let pos = if !needle_lower.is_empty() && hay_lower.len() >= needle_lower.len() {
-        hay_lower
-            .windows(needle_lower.len())
-            .position(|w| w == needle_lower.as_slice())
-            .unwrap_or(0)
-    } else {
-        0
-    };
-
-    let start = pos.saturating_sub(radius);
-    let end = (pos + needle_lower.len() + radius).min(orig.len());
+    let folded = fold_chars(&orig, false);
+    let needle_chars: Vec<char> = needle.to_lowercase().chars().collect();
+    let nlen = needle_chars.len();
+    let mut match_range: Option<(usize, usize)> = None;
+    if nlen > 0 {
+        let mut idx = 0_usize;
+        while idx + nlen <= folded.chars.len() {
+            if let Some(range) = aligned_casefold_match(&folded, idx, &needle_chars) {
+                match_range = Some(range);
+                break;
+            }
+            idx += 1;
+        }
+    }
+    let (m_start, m_end) = match_range.unwrap_or((0, 0));
+    let start = m_start.saturating_sub(radius);
+    let end = (m_end + radius).min(orig.len());
     let mut out = String::new();
     if start > 0 {
         out.push_str("...");

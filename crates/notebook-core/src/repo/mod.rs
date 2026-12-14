@@ -119,31 +119,30 @@ pub fn is_block_collapsed(props_json: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// Extract all 64-character lowercase hex substrings (SHA-256 hashes) from arbitrary text/JSON.
+/// Extract all 64-character hex substrings (SHA-256 hashes) from arbitrary text/JSON.
+/// Both lowercase and uppercase (or mixed-case) hex digits are recognized and normalized
+/// to lowercase so callers can compare them directly against content-addressed storage.
 pub fn extract_sha256_hashes(text: &str, out: &mut HashSet<String>) {
     let bytes = text.as_bytes();
     let len = bytes.len();
     let mut i = 0;
     while i < len {
-        if is_lower_hex(bytes[i]) {
+        if bytes[i].is_ascii_hexdigit() {
             let start = i;
-            while i < len && is_lower_hex(bytes[i]) {
+            while i < len && bytes[i].is_ascii_hexdigit() {
                 i += 1;
             }
             if i - start == 64 {
-                if let Ok(s) = std::str::from_utf8(&bytes[start..i]) {
-                    out.insert(s.to_string());
-                }
+                let normalized: String = bytes[start..i]
+                    .iter()
+                    .map(|b| b.to_ascii_lowercase() as char)
+                    .collect();
+                out.insert(normalized);
             }
         } else {
             i += 1;
         }
     }
-}
-
-#[inline]
-fn is_lower_hex(b: u8) -> bool {
-    b.is_ascii_digit() || (b'a'..=b'f').contains(&b)
 }
 
 /// Rebuild all `search_fts` rows for a single page inside an active connection/transaction.
@@ -179,9 +178,8 @@ pub fn reindex_page_fts(conn: &Connection, page_id: &str) -> CoreResult<()> {
         params![page_id, &page_name],
     )?;
 
-    let mut stmt = conn.prepare(
-        "SELECT id, plain_text FROM blocks WHERE page_id = ?1 ORDER BY sort_order ASC",
-    )?;
+    let mut stmt = conn
+        .prepare("SELECT id, plain_text FROM blocks WHERE page_id = ?1 ORDER BY sort_order ASC")?;
     let block_rows: Vec<(String, String)> = stmt
         .query_map([page_id], |row| Ok((row.get(0)?, row.get(1)?)))?
         .collect::<Result<Vec<_>, _>>()?;

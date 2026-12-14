@@ -441,10 +441,8 @@ fn preserve_unloaded_collapsed_subtrees(existing_blocks: &[Block], topo_blocks: 
         return;
     }
 
-    let existing_by_id: HashMap<&str, &Block> = existing_blocks
-        .iter()
-        .map(|b| (b.id.as_str(), b))
-        .collect();
+    let existing_by_id: HashMap<&str, &Block> =
+        existing_blocks.iter().map(|b| (b.id.as_str(), b)).collect();
 
     let mut disk_children_by_parent: HashMap<&str, Vec<&Block>> = HashMap::new();
     for b in existing_blocks {
@@ -773,7 +771,9 @@ pub fn update_block(
         None => existing.block_type.clone(),
     };
     let next_sort = input.sort_order.unwrap_or(existing.sort_order);
-    let next_props = input.props_json.unwrap_or_else(|| existing.props_json.clone());
+    let next_props = input
+        .props_json
+        .unwrap_or_else(|| existing.props_json.clone());
     let next_content = input
         .content_json
         .unwrap_or_else(|| existing.content_json.clone());

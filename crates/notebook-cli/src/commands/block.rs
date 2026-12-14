@@ -5,7 +5,7 @@ use serde::Serialize;
 use serde_json::{json, Map, Value};
 
 use crate::cli::{BlockAction, BlockCmd};
-use crate::commands::{compute_insert_location, find_block_by_id, open_store};
+use crate::commands::{compute_insert_location, find_block_by_id, open_store, open_store_existing};
 use crate::error::{CliError, CliResult};
 use crate::output::{print_json, truncate_preview, BlockView};
 
@@ -34,7 +34,11 @@ pub fn run_block(
     base_dir: Option<PathBuf>,
     json_out: bool,
 ) -> CliResult<()> {
-    let (mut store, _) = open_store(db_override, base_dir)?;
+    let (mut store, _) = if matches!(&cmd.action, BlockAction::List { .. }) {
+        open_store_existing(db_override, base_dir)?
+    } else {
+        open_store(db_override, base_dir)?
+    };
 
     match &cmd.action {
         BlockAction::List {

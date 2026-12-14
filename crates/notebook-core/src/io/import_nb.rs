@@ -11,7 +11,6 @@ use crate::models::{
     BlockUpsertInput, CreateGroupInput, CreatePageInput, Page, SavePageBlocksInput, SnapshotSource,
 };
 use crate::repo::extract_sha256_hashes;
-use crate::schema::FORMAT_ID;
 use crate::NotebookStore;
 
 /// Merge an external NoteBook `.nb` single-file database into the current notebook.
@@ -41,14 +40,8 @@ pub fn import_notebook_file(
         }
     }
 
-    let src = NotebookStore::open_file(src_nb, None)?;
-    if let Some(fmt) = src.db().get_meta("format_id")? {
-        if fmt != FORMAT_ID {
-            return Err(CoreError::Validation(format!(
-                "Unsupported .nb format_id '{fmt}' (expected '{FORMAT_ID}')"
-            )));
-        }
-    }
+    // Strictly read-only: never creates/migrates the source or switches it to WAL.
+    let src = NotebookStore::open_file_read_only(src_nb)?;
 
     let src_groups = src.list_groups(false)?;
     let src_pages = src.list_pages(false)?;
@@ -130,10 +123,8 @@ pub fn import_notebook_file(
     }
 
     // Topologically order source pages (parents before children).
-    let mut remaining: HashMap<String, Page> = src_pages
-        .into_iter()
-        .map(|p| (p.id.clone(), p))
-        .collect();
+    let mut remaining: HashMap<String, Page> =
+        src_pages.into_iter().map(|p| (p.id.clone(), p)).collect();
     let all_src_ids: HashSet<String> = remaining.keys().cloned().collect();
     let mut ordered_pages: Vec<Page> = Vec::with_capacity(remaining.len());
     let mut placed: HashSet<String> = HashSet::new();

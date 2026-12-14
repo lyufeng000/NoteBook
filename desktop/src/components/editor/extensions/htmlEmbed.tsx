@@ -36,6 +36,7 @@ import {
   GlassPopoverTrigger,
 } from '../FloatingGlassSurface'
 import { createDefaultHtmlEmbedProps } from '../serializer'
+import { buildSandboxedSrcdoc } from './htmlEmbedSrcdoc'
 
 const ASPECT_PRESETS = ['16:9', '4:3', '1:1', '21:9']
 const VIEWPORT_HEIGHT_PRESETS = [50, 65, 80]
@@ -75,78 +76,8 @@ function formatRatioFromPx(width: number, height: number): string {
   return `${Math.round(r * 100)}:100`
 }
 
-function buildSandboxedSrcdoc(
-  rawHtml: string,
-  theme: 'light' | 'dark',
-  allowExternalCdn: boolean
-): string {
-  const textColor = theme === 'dark' ? '#f1f5f9' : '#0f172a'
-  const themeVarsStyle = `<style id="nb-host-theme-vars">
-:root {
-  color-scheme: ${theme};
-  --nb-bg: ${theme === 'dark' ? '#0f172a' : '#ffffff'};
-  --nb-surface: ${theme === 'dark' ? '#161b22' : '#f8fafc'};
-  --nb-text: ${textColor};
-  --nb-fg: ${textColor};
-  --nb-muted: ${theme === 'dark' ? '#94a3b8' : '#475569'};
-  --nb-border: ${theme === 'dark' ? 'rgba(148, 163, 184, 0.24)' : 'rgba(148, 163, 184, 0.32)'};
-  --nb-accent: ${theme === 'dark' ? '#60a5fa' : '#2563eb'};
-}
-</style>`
-
-  const cspMeta = allowExternalCdn
-    ? ''
-    : `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval' blob:; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; media-src data: blob:; connect-src 'none';" />`
-
-  const autoResizeScript = `<script id="nb-host-resize-bridge">
-(function(){
-  if (window.__nbResizeBridgeInstalled) return;
-  window.__nbResizeBridgeInstalled = true;
-  var lastH = 0;
-  function postHeight(){
-    try {
-      var bodyH = document.body ? document.body.scrollHeight : 0;
-      var docH = document.documentElement ? document.documentElement.scrollHeight : 0;
-      var h = Math.max(bodyH, docH);
-      if (h > 0 && Math.abs(h - lastH) >= 2) {
-        lastH = h;
-        window.parent.postMessage({ type: 'nb-html-embed-resize', height: h }, '*');
-      }
-    } catch (_) {}
-  }
-  if (typeof ResizeObserver !== 'undefined') {
-    window.addEventListener('DOMContentLoaded', function(){
-      if (document.body) new ResizeObserver(postHeight).observe(document.body);
-      postHeight();
-    });
-  }
-  window.addEventListener('load', postHeight);
-  setTimeout(postHeight, 80);
-})();
-</script>`
-
-  const trimmed = rawHtml.trim()
-  if (!trimmed) {
-    return `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8" />${cspMeta}${themeVarsStyle}<style>body{margin:0;min-height:100vh;display:grid;place-items:center;font-family:system-ui,sans-serif;background:var(--nb-surface);color:var(--nb-muted);font-size:13px;padding:24px;text-align:center;}</style></head><body><div>暂无 HTML 源码 · 点击上方「一键生成模板」或切换「源码 / 分屏」开始编写</div>${autoResizeScript}</body></html>`
-  }
-
-  let doc = trimmed
-  if (/<head[^>]*>/i.test(doc)) {
-    doc = doc.replace(/<head[^>]*>/i, (m) => `${m}\n${cspMeta}\n${themeVarsStyle}`)
-  } else if (/<html[^>]*>/i.test(doc)) {
-    doc = doc.replace(/<html[^>]*>/i, (m) => `${m}\n<head>${cspMeta}${themeVarsStyle}</head>`)
-  } else {
-    doc = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8" />${cspMeta}${themeVarsStyle}</head><body>${doc}</body></html>`
-  }
-
-  if (/<\/body>/i.test(doc)) {
-    doc = doc.replace(/<\/body>/i, `${autoResizeScript}\n</body>`)
-  } else {
-    doc += autoResizeScript
-  }
-
-  return doc
-}
+export { buildSandboxedSrcdoc, HTML_EMBED_STRICT_CSP } from './htmlEmbedSrcdoc'
+export type { HtmlEmbedTheme } from './htmlEmbedSrcdoc'
 
 function HtmlEmbedNodeView({ node, updateAttributes, editor, selected, deleteNode }: NodeViewProps) {
   const ctx = useEditorContext()

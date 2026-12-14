@@ -6,7 +6,7 @@ use notebook_core::{
 use serde_json::{json, Value};
 
 use crate::cli::{ConfigAction, ConfigCmd, TrashAction, TrashCmd, TrashKindArg, VacuumArgs};
-use crate::commands::{open_store, resolve_cli_paths};
+use crate::commands::{open_store, open_store_existing, resolve_cli_paths};
 use crate::error::{CliError, CliResult};
 use crate::output::{format_timestamp_ms, print_json, print_pretty_json};
 
@@ -125,7 +125,7 @@ fn lookup_dot_path<'a>(root: &'a Value, dot_path: &str) -> CliResult<&'a Value> 
 }
 
 // ============================================================================
-// `nb vacuum [--keep-snapshot-assets]`
+// `nb vacuum [--keep-snapshot-assets | --drop-snapshot-assets]`
 // ============================================================================
 
 pub fn run_vacuum(
@@ -134,16 +134,19 @@ pub fn run_vacuum(
     base_dir: Option<PathBuf>,
     json_out: bool,
 ) -> CliResult<()> {
+    let keep_snapshot_refs = !args.drop_snapshot_assets;
     let (mut store, resolved) = open_store(db_override, base_dir)?;
     let res = store.gc_orphan_assets(GcOptions {
-        keep_snapshot_refs: args.keep_snapshot_assets,
+        keep_snapshot_refs,
         run_vacuum: true,
     })?;
 
     if json_out {
         print_json(&json!({
             "db_file": resolved.db_file.display().to_string(),
-            "keep_snapshot_assets": args.keep_snapshot_assets,
+            "keep_snapshot_assets": keep_snapshot_refs,
+            "keep_snapshot_refs": keep_snapshot_refs,
+            "drop_snapshot_assets": args.drop_snapshot_assets,
             "deleted_assets": res.deleted_assets,
             "reclaimed_bytes": res.reclaimed_bytes,
             "vacuumed": res.vacuumed,
@@ -168,7 +171,21 @@ pub fn run_trash(
     base_dir: Option<PathBuf>,
     json_out: bool,
 ) -> CliResult<()> {
-    let (mut store, _) = open_store(db_override, base_dir)?;
+    if let TrashAction::Purge {
+        target: Some(_),
+        expired: true,
+        ..
+    } = &cmd.action
+    {
+        return Err(CliError::Validation(
+            "Use either a trash target or --expired, not both.".into(),
+        ));
+    }
+    let (mut store, _) = if matches!(&cmd.action, TrashAction::List) {
+        open_store_existing(db_override, base_dir)?
+    } else {
+        open_store(db_override, base_dir)?
+    };
 
     match &cmd.action {
         TrashAction::List => {

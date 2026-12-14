@@ -61,6 +61,55 @@ pub fn open_store(
     Ok((store, resolved))
 }
 
+/// Open a notebook for read-only commands without creating a missing database or its directories.
+pub fn open_store_existing(
+    db_override: Option<PathBuf>,
+    base_dir: Option<PathBuf>,
+) -> CliResult<(NotebookStore, ResolvedCliPaths)> {
+    let resolved = resolve_cli_paths(db_override, base_dir)?;
+    if !resolved.db_file.exists() {
+        return Err(CliError::NotFound(format!(
+            "Notebook database not found: {}",
+            resolved.db_file.display()
+        )));
+    }
+    if !resolved.db_file.is_file() {
+        return Err(CliError::NotFound(format!(
+            "Notebook database path is not a file: {}",
+            resolved.db_file.display()
+        )));
+    }
+    // Read-only open avoids migrations, WAL setup, and shutdown checkpoints on the target DB.
+    let store = NotebookStore::open_file_read_only_with_config(
+        &resolved.db_file,
+        Some(resolved.config_file.clone()),
+    )?;
+    Ok((store, resolved))
+}
+
+/// Open an existing notebook read-write for operations backed by SQLite write primitives
+/// (e.g. `VACUUM INTO` for `.nb` export). Missing paths still produce NOT_FOUND and are never created.
+pub fn open_store_existing_writable(
+    db_override: Option<PathBuf>,
+    base_dir: Option<PathBuf>,
+) -> CliResult<(NotebookStore, ResolvedCliPaths)> {
+    let resolved = resolve_cli_paths(db_override, base_dir)?;
+    if !resolved.db_file.exists() {
+        return Err(CliError::NotFound(format!(
+            "Notebook database not found: {}",
+            resolved.db_file.display()
+        )));
+    }
+    if !resolved.db_file.is_file() {
+        return Err(CliError::NotFound(format!(
+            "Notebook database path is not a file: {}",
+            resolved.db_file.display()
+        )));
+    }
+    let store = NotebookStore::open_file(&resolved.db_file, Some(resolved.config_file.clone()))?;
+    Ok((store, resolved))
+}
+
 /// Resolve an active group by exact `id` or exact `name`.
 pub fn resolve_group(store: &NotebookStore, identifier: &str) -> CliResult<Group> {
     let trimmed = identifier.trim();

@@ -718,17 +718,21 @@ html[data-nb-glass='off'] .nb-code-block-header {
 }
 
 .nb-code-block-body {
+  --nb-code-line-h: var(--nb-code-line-height, 23px);
   display: flex;
+  align-items: stretch;
   overflow-x: auto;
   font-family: var(--nb-font-code);
   font-size: var(--nb-code-font-size, 14px);
-  line-height: 1.62;
+  line-height: var(--nb-code-line-h);
 }
 
 .nb-code-gutter {
   display: flex;
   flex-direction: column;
   align-items: flex-end;
+  flex-shrink: 0;
+  box-sizing: border-box;
   padding: 0.85rem 0.65rem 0.85rem 0.75rem;
   border-right: 1px solid var(--nb-border);
   color: var(--nb-muted);
@@ -739,8 +743,13 @@ html[data-nb-glass='off'] .nb-code-block-header {
 }
 
 .nb-code-line-no {
+  display: block;
+  box-sizing: border-box;
+  min-height: var(--nb-code-line-h);
+  line-height: var(--nb-code-line-h);
   font-size: 0.85em;
-  line-height: 1.62;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
 }
 
 .nb-code-pre {
@@ -748,22 +757,35 @@ html[data-nb-glass='off'] .nb-code-block-header {
   padding: 0.85rem 1rem;
   flex: 1;
   min-width: 0;
+  font-family: inherit;
+  font-size: inherit;
+  line-height: var(--nb-code-line-h);
   background: transparent;
   overflow: visible;
+  white-space: pre;
+}
+
+/* Tiptap injects `.ProseMirror pre { white-space: pre-wrap }`; keep wrap-off truly nowrap. */
+.nb-code-block:not(.is-wrapped) .nb-code-pre {
   white-space: pre;
 }
 
 .nb-code-block.is-wrapped .nb-code-pre {
   white-space: pre-wrap;
   word-break: break-word;
+  overflow-wrap: break-word;
 }
 
 .nb-code-pre code {
+  display: block;
   background: transparent !important;
   border: 0 !important;
   padding: 0 !important;
   color: inherit !important;
+  font-family: inherit !important;
   font-size: inherit !important;
+  line-height: inherit !important;
+  white-space: inherit !important;
 }
 
 /* Simple Tables (supporting LaTeX & full inline rich text) */

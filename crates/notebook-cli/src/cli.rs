@@ -12,11 +12,11 @@ use notebook_core::{HtmlHeightMode, HtmlWidthMode};
     propagate_version = true
 )]
 pub struct Cli {
-    /// Target `.nb` database file override (defaults to `<exe_dir>/data/notebook.nb` or `$NOTEBOOK_BASE_DIR/data/notebook.nb`)
+    /// Target `.nb` database file override (defaults to `<exe_dir>/data/notebook.nb` or `$NOTEBOOK_BASE_DIR/data/notebook.nb`). Cannot be combined with `--db`.
     #[arg(long = "file", value_name = "NB_PATH")]
     pub file: Option<PathBuf>,
 
-    /// Target `.nb` database file override (global alias usable anywhere, including with `html attach`)
+    /// Target `.nb` database file override (global alias usable anywhere, including with `html attach`; on `html attach`, `--file` is the HTML input path). Cannot be combined with a database `--file`.
     #[arg(long = "db", global = true, value_name = "NB_PATH")]
     pub db: Option<PathBuf>,
 
@@ -38,7 +38,38 @@ pub struct Cli {
 }
 
 impl Cli {
+    /// Subcommand-level database `--file` value. `html attach --file` is an HTML input path and is deliberately excluded.
+    pub fn subcommand_db_file(&self) -> Option<&PathBuf> {
+        match &self.command {
+            Command::Tree(args) => args.db_override.file.as_ref(),
+            Command::Ls(args) => args.db_override.file.as_ref(),
+            Command::Search(args) => args.db_override.file.as_ref(),
+            Command::Group(cmd) => cmd.db_override.file.as_ref(),
+            Command::Page(cmd) => cmd.db_override.file.as_ref(),
+            Command::Block(cmd) => cmd.db_override.file.as_ref(),
+            Command::Config(cmd) => cmd.db_override.file.as_ref(),
+            Command::Vacuum(args) => args.db_override.file.as_ref(),
+            Command::Trash(cmd) => cmd.db_override.file.as_ref(),
+            Command::Export(cmd) => cmd.db_override.file.as_ref(),
+            Command::Import(cmd) => cmd.db_override.file.as_ref(),
+            Command::Html(_) => None,
+        }
+    }
+
+    /// Reject conflicting explicit database selectors instead of silently preferring `--file`.
+    pub fn validate_db_overrides(&self) -> Result<(), String> {
+        let sub_file = self.subcommand_db_file();
+        if self.db.is_some() && (self.file.is_some() || sub_file.is_some()) {
+            return Err(
+                "`--file` and `--db` select the notebook database and cannot be used together; provide only one."
+                    .to_string(),
+            );
+        }
+        Ok(())
+    }
+
     /// Resolve the effective `--file` / `--db` override from root or subcommand flags.
+    /// Callers processing user input must validate with `validate_db_overrides` first.
     pub fn resolved_db_file(&self, sub_file: Option<&PathBuf>) -> Option<PathBuf> {
         self.file
             .clone()
@@ -126,11 +157,11 @@ pub struct SearchArgs {
     /// Search query string (supports Chinese/English/LaTeX/code fragments via FTS5)
     pub query: String,
 
-    /// Maximum number of hits to return
+    /// Maximum number of hits to return (also caps `matches` for `--page`; `total_matches` still reports all matches)
     #[arg(long, default_value_t = 20)]
     pub limit: usize,
 
-    /// Restrict global search to a single group (`id` or `name`)
+    /// Restrict search to a single group (`id` or `name`); with `--page`, the page must belong to this group
     #[arg(long)]
     pub group: Option<String>,
 
@@ -245,7 +276,7 @@ pub enum PageAction {
         #[arg(long)]
         full_width: bool,
 
-        /// Initial page body from a Markdown file
+        /// Initial page body from a Markdown file (local attachments must resolve inside this file's parent directory)
         #[arg(long, conflicts_with = "markdown")]
         markdown_file: Option<PathBuf>,
 
@@ -621,9 +652,13 @@ pub enum ConfigAction {
 
 #[derive(Debug, Args)]
 pub struct VacuumArgs {
-    /// Keep orphan assets that are still referenced inside historical page snapshots
-    #[arg(long)]
+    /// Keep orphan assets still referenced inside historical page snapshots (default; retained for compatibility)
+    #[arg(long, conflicts_with = "drop_snapshot_assets")]
     pub keep_snapshot_assets: bool,
+
+    /// Explicitly allow deleting assets referenced only by historical page snapshots (breaks old snapshot images)
+    #[arg(long, conflicts_with = "keep_snapshot_assets")]
+    pub drop_snapshot_assets: bool,
 
     #[command(flatten)]
     pub db_override: SubDbOverride,
@@ -659,9 +694,9 @@ pub enum TrashAction {
         kind: Option<TrashKindArg>,
     },
 
-    /// Permanently purge a specific trashed item (or all expired items with `--expired`)
+    /// Permanently purge a specific trashed item, or purge all expired items with `--expired` (never combine both)
     Purge {
-        /// Trashed page/group ID or name (omit when using `--expired`)
+        /// Trashed page/group ID or name (cannot be combined with `--expired`)
         target: Option<String>,
 
         /// Explicitly specify kind (`page` or `group`)

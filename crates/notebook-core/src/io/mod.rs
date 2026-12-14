@@ -5,9 +5,102 @@ pub mod import_notion;
 pub mod import_obsidian;
 pub mod markdown;
 
+use std::fs;
+use std::io::Read;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
+
+/// Maximum size of a single local import source file (Markdown note or attachment).
+pub const MAX_LOCAL_IMPORT_FILE_BYTES: u64 = 64 * 1024 * 1024;
+/// Maximum cumulative size of local files inspected by one directory import.
+pub const MAX_LOCAL_IMPORT_TOTAL_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Read a local file with a hard upper bound, never buffering more than `max_bytes + 1`.
+pub(crate) fn read_file_limited(path: &Path, max_bytes: u64) -> crate::error::CoreResult<Vec<u8>> {
+    let meta = fs::metadata(path)?;
+    if meta.len() > max_bytes {
+        return Err(crate::error::CoreError::Validation(format!(
+            "Import source file exceeds size limit ({} bytes > {} bytes): {}",
+            meta.len(),
+            max_bytes,
+            path.display()
+        )));
+    }
+    let file = fs::File::open(path)?;
+    let mut buf = Vec::with_capacity(meta.len() as usize);
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)?;
+    if buf.len() as u64 > max_bytes {
+        return Err(crate::error::CoreError::Validation(format!(
+            "Import source file exceeds size limit ({} bytes): {}",
+            max_bytes,
+            path.display()
+        )));
+    }
+    Ok(buf)
+}
+
+/// Tracks rows/assets created during an import so a failed write phase can be rolled back.
+#[derive(Default)]
+pub(crate) struct ImportRollback {
+    pub group_ids: Vec<String>,
+    pub page_ids: Vec<String>,
+    pub asset_hashes: Vec<String>,
+}
+
+impl ImportRollback {
+    pub fn record_group(&mut self, id: &str) {
+        self.group_ids.push(id.to_string());
+    }
+
+    pub fn record_page(&mut self, id: &str) {
+        self.page_ids.push(id.to_string());
+    }
+
+    pub fn put_asset(
+        &mut self,
+        store: &mut crate::NotebookStore,
+        bytes: &[u8],
+        mime: &str,
+        filename: Option<&str>,
+    ) -> crate::error::CoreResult<crate::models::AssetMeta> {
+        let hash = crate::repo::assets::sha256_hex(bytes);
+        let existed: bool = store
+            .db()
+            .conn()
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM asset_blobs WHERE hash = ?1)",
+                [&hash],
+                |row| row.get(0),
+            )
+            .unwrap_or(false);
+        let meta = store.put_asset(bytes, mime, filename)?;
+        if !existed {
+            self.asset_hashes.push(meta.hash.clone());
+        }
+        Ok(meta)
+    }
+
+    /// Best-effort cleanup after a failed import write phase.
+    pub fn cleanup(self, store: &mut crate::NotebookStore) {
+        let conn = store.db().conn();
+        for gid in &self.group_ids {
+            let _ = conn.execute(
+                "DELETE FROM search_fts WHERE page_id IN (SELECT id FROM pages WHERE group_id = ?1)",
+                [gid],
+            );
+            let _ = conn.execute("DELETE FROM groups WHERE id = ?1", [gid]);
+        }
+        for pid in &self.page_ids {
+            let _ = conn.execute("DELETE FROM search_fts WHERE page_id = ?1", [pid]);
+            let _ = conn.execute("DELETE FROM pages WHERE id = ?1", [pid]);
+        }
+        for hash in &self.asset_hashes {
+            let _ = conn.execute("DELETE FROM asset_blobs WHERE hash = ?1", [hash]);
+        }
+    }
+}
 
 /// Common options for importing Notion, Obsidian, or external `.nb` files.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

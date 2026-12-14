@@ -32,6 +32,7 @@ import {
   GlassDropdownMenuTrigger,
 } from '../FloatingGlassSurface'
 import {
+  canConvertBlock,
   convertBlockAtPos,
   getActiveBlockPosition,
   type ConvertibleTarget,
@@ -226,9 +227,14 @@ export function SelectionBubbleMenu({ editor }: SelectionBubbleMenuProps) {
     setSubPanel('none')
   }
 
+  const activeBlock = getActiveBlockPosition(editor)
+  const safeTurnIntoOptions = activeBlock
+    ? TURN_INTO_OPTIONS.filter((opt) => canConvertBlock(activeBlock.node, opt.target))
+    : []
+
   const handleTurnInto = (target: ConvertibleTarget) => {
     const active = getActiveBlockPosition(editor)
-    if (active) {
+    if (active && canConvertBlock(active.node, target)) {
       convertBlockAtPos(editor, active.pos, target)
     }
     setSubPanel('none')
@@ -373,15 +379,21 @@ export function SelectionBubbleMenu({ editor }: SelectionBubbleMenuProps) {
             align="start"
             className="nb-glass-dropdown-scroll z-[70] text-[13px]"
           >
-            {TURN_INTO_OPTIONS.map((opt) => (
-              <GlassDropdownMenuItem
-                key={opt.label}
-                className="!h-7 shrink-0 rounded-xl px-3 text-[13px]"
-                onSelect={() => handleTurnInto(opt.target)}
-              >
-                {opt.label}
-              </GlassDropdownMenuItem>
-            ))}
+            {safeTurnIntoOptions.length > 0 ? (
+              safeTurnIntoOptions.map((opt) => (
+                <GlassDropdownMenuItem
+                  key={opt.label}
+                  className="!h-7 shrink-0 rounded-xl px-3 text-[13px]"
+                  onSelect={() => handleTurnInto(opt.target)}
+                >
+                  {opt.label}
+                </GlassDropdownMenuItem>
+              ))
+            ) : (
+              <div className="px-3 py-2 text-xs leading-relaxed opacity-60">
+                该块包含独立内容，暂不支持无损转换为其他类型
+              </div>
+            )}
           </GlassDropdownMenuContent>
         </GlassDropdownMenu>
       ) : (
@@ -401,17 +413,23 @@ export function SelectionBubbleMenu({ editor }: SelectionBubbleMenuProps) {
             {/* Degraded Turn-Into Panel (only when Liquid Glass is disabled) */}
             {!glassEnabled && subPanel === 'turnInto' && (
               <div className={subPanelPositionCls}>
-                <FloatingGlassSurface enabled={false} className="grid w-64 grid-cols-2 gap-1 p-1.5">
-                  {TURN_INTO_OPTIONS.map((opt) => (
-                    <button
-                      key={opt.label}
-                      type="button"
-                      onClick={() => handleTurnInto(opt.target)}
-                      className="nb-glass-micro cursor-pointer rounded-xl px-2.5 py-1.5 text-left text-xs text-[var(--nb-text)]"
-                    >
-                      {opt.label}
-                    </button>
-                  ))}
+                <FloatingGlassSurface enabled={false} className={safeTurnIntoOptions.length > 0 ? 'grid w-64 grid-cols-2 gap-1 p-1.5' : 'w-64 p-2.5'}>
+                  {safeTurnIntoOptions.length > 0 ? (
+                    safeTurnIntoOptions.map((opt) => (
+                      <button
+                        key={opt.label}
+                        type="button"
+                        onClick={() => handleTurnInto(opt.target)}
+                        className="nb-glass-micro cursor-pointer rounded-xl px-2.5 py-1.5 text-left text-xs text-[var(--nb-text)]"
+                      >
+                        {opt.label}
+                      </button>
+                    ))
+                  ) : (
+                    <div className="text-xs leading-relaxed opacity-60">
+                      该块包含独立内容，暂不支持无损转换为其他类型
+                    </div>
+                  )}
                 </FloatingGlassSurface>
               </div>
             )}

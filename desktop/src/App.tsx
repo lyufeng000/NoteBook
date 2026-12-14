@@ -50,7 +50,7 @@ interface FallbackToastItem {
 }
 
 const DEFAULT_APP_INFO: AppInfo = {
-  version: '0.1.6',
+  version: '0.1.7',
   update_endpoint:
     'https://github.com/lyufeng000/NoteBook/releases/latest/download/latest.json',
   repo_url: 'https://github.com/lyufeng000/NoteBook',
@@ -146,6 +146,99 @@ function resolveSystemDark(): boolean {
   return typeof window !== 'undefined' && window.matchMedia('(prefers-color-scheme: dark)').matches
 }
 
+interface HistorySnapshot {
+  history: string[]
+  index: number
+}
+
+function chooseFallbackAfterDeletion(
+  remainingPages: Page[],
+  deletedIds: Set<string>,
+  activeId: string | null,
+  previousPages: Page[],
+  previousHistory: HistorySnapshot
+): { id: string | null; preferBackward: boolean } {
+  const available = new Set(
+    remainingPages.filter((p) => !deletedIds.has(p.id)).map((p) => p.id)
+  )
+  if (available.size === 0) return { id: null, preferBackward: true }
+  const { history, index } = previousHistory
+  let anchor = index
+  if (activeId && history[index] !== activeId) anchor = history.lastIndexOf(activeId)
+  for (let i = anchor - 1; i >= 0; i--) {
+    if (available.has(history[i])) return { id: history[i], preferBackward: true }
+  }
+  for (let i = anchor + 1; i < history.length; i++) {
+    if (available.has(history[i])) return { id: history[i], preferBackward: false }
+  }
+  const oldPos = previousPages.findIndex((p) => p.id === activeId)
+  if (oldPos >= 0) {
+    for (let i = oldPos - 1; i >= 0; i--) {
+      if (available.has(previousPages[i].id)) return { id: previousPages[i].id, preferBackward: true }
+    }
+    for (let i = oldPos + 1; i < previousPages.length; i++) {
+      if (available.has(previousPages[i].id)) return { id: previousPages[i].id, preferBackward: false }
+    }
+  }
+  return { id: remainingPages.find((p) => available.has(p.id))?.id ?? null, preferBackward: true }
+}
+
+function historyAfterDeletion(
+  oldHistory: string[],
+  oldIndex: number,
+  deletedIds: Set<string>,
+  activeId: string | null,
+  activeDeleted: boolean,
+  fallbackId: string | null,
+  preferBackward: boolean
+): HistorySnapshot {
+  const deletedIndices: number[] = []
+  oldHistory.forEach((id, i) => {
+    if (deletedIds.has(id)) deletedIndices.push(i)
+  })
+  const cleaned = oldHistory.filter((id) => !deletedIds.has(id))
+  let insertionIndex = oldIndex >= 0 ? oldIndex : cleaned.length
+  for (const idx of deletedIndices) {
+    if (idx < insertionIndex) insertionIndex -= 1
+  }
+  insertionIndex = Math.max(0, Math.min(cleaned.length, insertionIndex))
+  if (!activeDeleted) {
+    if (activeId && cleaned.includes(activeId)) {
+      const mapped =
+        oldIndex >= 0 && oldIndex < oldHistory.length && oldHistory[oldIndex] === activeId
+          ? insertionIndex
+          : cleaned.indexOf(activeId)
+      return { history: cleaned, index: mapped }
+    }
+    return { history: cleaned, index: -1 }
+  }
+  if (!fallbackId) return { history: [], index: -1 }
+  if (cleaned.includes(fallbackId)) {
+    let pos = -1
+    if (preferBackward) {
+      for (let i = Math.min(cleaned.length - 1, insertionIndex - 1); i >= 0; i--) {
+        if (cleaned[i] === fallbackId) {
+          pos = i
+          break
+        }
+      }
+      if (pos < 0) pos = cleaned.indexOf(fallbackId)
+    } else {
+      for (let i = Math.min(insertionIndex, cleaned.length - 1); i < cleaned.length; i++) {
+        if (cleaned[i] === fallbackId) {
+          pos = i
+          break
+        }
+      }
+      if (pos < 0) pos = cleaned.lastIndexOf(fallbackId)
+    }
+    return { history: cleaned, index: pos }
+  }
+  const inserted = [...cleaned]
+  inserted.splice(insertionIndex, 0, fallbackId)
+  return { history: inserted, index: insertionIndex }
+}
+
 export function App() {
   // Workspace & active page state
   const [groups, setGroups] = useState<Group[]>([])
@@ -157,8 +250,14 @@ export function App() {
   const creatingPageRef = useRef(false)
   const pagesRef = useRef<Page[]>(pages)
   pagesRef.current = pages
+  const activePageIdRef = useRef<string | null>(activePageId)
+  activePageIdRef.current = activePageId
   const activePageDetailRef = useRef<PageDetail | null>(activePageDetail)
   activePageDetailRef.current = activePageDetail
+  const pageRequestSeqRef = useRef(0)
+  const workspaceRequestSeqRef = useRef(0)
+  const navigationSeqRef = useRef(0)
+  const bootstrapGenerationRef = useRef(0)
   const [loadingPage, setLoadingPage] = useState(false)
   const [savingState, setSavingState] = useState<'idle' | 'saving' | 'saved' | 'error'>('idle')
 
@@ -206,6 +305,10 @@ export function App() {
   const [findMatches, setFindMatches] = useState<PageFindMatch[]>([])
   const [findIndex, setFindIndex] = useState(0)
   const [findLoading, setFindLoading] = useState(false)
+  const [findRevision, setFindRevision] = useState(0)
+  const findRevisionRef = useRef(0)
+  const findOpenRef = useRef(findOpen)
+  findOpenRef.current = findOpen
 
   // Fallback toasts when Liquid Glass is disabled
   const [fallbackToasts, setFallbackToasts] = useState<FallbackToastItem[]>([])
@@ -214,6 +317,13 @@ export function App() {
   const mainScrollRef = useRef<HTMLElement | null>(null)
   const pendingScrollBlockRef = useRef<string | null>(null)
   const configSaveTimerRef = useRef<number | null>(null)
+  const configRevisionRef = useRef(0)
+  const pendingConfigRef = useRef<{ config: AppConfig; revision: number } | null>(null)
+  const configWriteChainRef = useRef<Promise<boolean>>(Promise.resolve(true))
+  const configRef = useRef(config)
+  configRef.current = config
+  const closingRef = useRef(false)
+  const metaRequestSeqRef = useRef<Record<string, Record<string, number>>>({})
 
   const resolvedTheme: 'light' | 'dark' = useMemo(() => {
     if (config.appearance.theme === 'dark') return 'dark'
@@ -294,6 +404,10 @@ export function App() {
     root.style.setProperty('--nb-font-code', codeFont)
     root.style.setProperty('--nb-font-size', `${config.appearance.font_size}px`)
     root.style.setProperty('--nb-code-font-size', `${config.appearance.code_font_size}px`)
+    root.style.setProperty(
+      '--nb-code-line-height',
+      `${Math.round(config.appearance.code_font_size * 1.62)}px`
+    )
     root.style.setProperty('--nb-line-height', lineHeight)
     root.style.setProperty('--nb-paragraph-gap', paragraphGap)
     root.style.setProperty('--nb-math-scale', String(config.appearance.math_scale))
@@ -344,82 +458,182 @@ export function App() {
     if (!configLoaded) return
     void notebookApi.setWindowTheme(config.appearance.theme)
   }, [configLoaded, config.appearance.theme])
-
   const loadWorkspaceTree = useCallback(async () => {
+    const requestId = ++workspaceRequestSeqRef.current
     const [tree, trash] = await Promise.all([
       notebookApi.getWorkspaceTree(),
       notebookApi.listTrash().catch(() => []),
     ])
-    setGroups(tree.groups)
-    setPages(tree.pages)
-    setTrashCount(trash.length)
+    if (requestId === workspaceRequestSeqRef.current) {
+      setGroups(tree.groups)
+      setPages(tree.pages)
+      setTrashCount(trash.length)
+    }
     return tree
   }, [])
 
+  const flushCurrentEditor = useCallback(async (): Promise<boolean> => {
+    const editor = editorRef.current
+    if (!editor) return true
+    try {
+      return await editor.flushSave()
+    } catch (err) {
+      notify(`保存当前页面失败：${String(err)}`, 'error')
+      return false
+    }
+  }, [notify])
+
+  const applyPageDetail = useCallback((detail: PageDetail) => {
+    activePageIdRef.current = detail.page.id
+    activePageDetailRef.current = detail
+    setActivePageId(detail.page.id)
+    setActivePageDetail(detail)
+    setPages((prev) => prev.map((p) => (p.id === detail.page.id ? detail.page : p)))
+    setSavingState('idle')
+    setLoadingPage(false)
+    if (pendingScrollBlockRef.current) {
+      const targetId = pendingScrollBlockRef.current
+      pendingScrollBlockRef.current = null
+      window.setTimeout(() => {
+        void editorRef.current?.expandPathToBlock(targetId)
+        void editorRef.current?.scrollToBlock(targetId, { highlight: true })
+      }, 80)
+    }
+  }, [])
+
+  // Direct loads (bootstrap / hot reload) validate a monotonically increasing request id so a
+  // slow response can never replace a newer navigation or a newer external refresh.
   const loadPage = useCallback(
-    async (pageId: string) => {
+    async (pageId: string): Promise<PageDetail | null> => {
+      const requestId = ++pageRequestSeqRef.current
       setLoadingPage(true)
       try {
         const detail = await notebookApi.getPage(pageId, true)
-        setActivePageDetail(detail)
-        setSavingState('idle')
-        if (pendingScrollBlockRef.current) {
-          const targetId = pendingScrollBlockRef.current
-          pendingScrollBlockRef.current = null
-          window.setTimeout(() => {
-            void editorRef.current?.expandPathToBlock(targetId)
-            void editorRef.current?.scrollToBlock(targetId, { highlight: true })
-          }, 80)
-        }
+        if (requestId !== pageRequestSeqRef.current) return null
+        applyPageDetail(detail)
+        return detail
       } catch (err) {
-        notify(`加载页面失败：${String(err)}`, 'error')
-      } finally {
+        if (requestId !== pageRequestSeqRef.current) return null
         setLoadingPage(false)
+        notify(`加载页面失败：${String(err)}`, 'error')
+        return null
       }
     },
-    [notify]
+    [applyPageDetail, notify]
   )
 
-  const navigateToPage = useCallback(
-    async (pageId: string, options?: { pushHistory?: boolean; blockId?: string | null }) => {
-      const pushHistory = options?.pushHistory ?? true
-      if (options?.blockId) {
-        pendingScrollBlockRef.current = options.blockId
+  const commitHistory = useCallback((nextHistory: string[], nextIndex: number) => {
+    const normalized =
+      nextHistory.length === 0 || nextIndex < 0
+        ? -1
+        : Math.max(0, Math.min(nextHistory.length - 1, nextIndex))
+    historyRef.current = { history: nextHistory, index: normalized }
+    setHistory(nextHistory)
+    setHistoryIndex(normalized)
+  }, [])
+
+  // Transactional page switch: stay on the current page until the old editor is flushed and the
+  // target detail is available. State refs and React state are committed together.
+  const openPageTransactional = useCallback(
+    async (
+      pageId: string,
+      options?: { skipFlushCurrent?: boolean; quiet?: boolean }
+    ): Promise<'ok' | 'stale' | 'save-error' | 'load-error'> => {
+      const navigationToken = ++navigationSeqRef.current
+      const requestId = ++pageRequestSeqRef.current
+      setLoadingPage(false)
+      const isCurrentRequest = () =>
+        navigationToken === navigationSeqRef.current && requestId === pageRequestSeqRef.current
+
+      if (
+        pageId === activePageIdRef.current &&
+        activePageDetailRef.current?.page.id === pageId
+      ) {
+        return 'ok'
       }
 
-      if (pageId === activePageId) {
-        if (options?.blockId) {
-          pendingScrollBlockRef.current = null
-          await editorRef.current?.expandPathToBlock(options.blockId)
-          await editorRef.current?.scrollToBlock(options.blockId, { highlight: true })
+      if (!options?.skipFlushCurrent) {
+        const flushed = await flushCurrentEditor()
+        if (!isCurrentRequest()) return 'stale'
+        if (!flushed) {
+          if (!options?.quiet) {
+            notify('当前页面保存失败，已保留在当前页面，请先处理保存问题后再切换', 'error')
+          }
+          return 'save-error'
         }
-        return
       }
+      if (!isCurrentRequest()) return 'stale'
 
-      // Flush pending saves of current page before switching
+      setLoadingPage(true)
+      let detail: PageDetail
       try {
-        await editorRef.current?.flushSave()
-      } catch {
-        // continue switching
+        detail = await notebookApi.getPage(pageId, true)
+      } catch (err) {
+        if (!isCurrentRequest()) return 'stale'
+        setLoadingPage(false)
+        if (!options?.quiet) notify(`加载页面失败：${String(err)}`, 'error')
+        return 'load-error'
+      }
+      if (!isCurrentRequest()) return 'stale'
+      if (detail.page.id !== pageId) {
+        setLoadingPage(false)
+        if (!options?.quiet) notify('加载页面失败：返回的页面标识不匹配', 'error')
+        return 'load-error'
       }
 
-      setActivePageId(pageId)
+      // Edits made while the local page fetch was pending must also land before we swap editors.
+      if (!options?.skipFlushCurrent) {
+        const flushedAgain = await flushCurrentEditor()
+        if (!isCurrentRequest()) return 'stale'
+        if (!flushedAgain) {
+          if (!options?.quiet) {
+            notify('当前页面保存失败，已保留在当前页面，请先处理保存问题后再切换', 'error')
+          }
+          return 'save-error'
+        }
+      }
+      if (!isCurrentRequest()) return 'stale'
+
       setFindOpen(false)
       setFindQuery('')
       setFindMatches([])
+      setFindLoading(false)
       setTocItems([])
       setActiveTocBlockId(null)
+      applyPageDetail(detail)
+      return 'ok'
+    },
+    [applyPageDetail, flushCurrentEditor, notify]
+  )
 
+  const navigateToPage = useCallback(
+    async (pageId: string, options?: { pushHistory?: boolean; blockId?: string | null }): Promise<boolean> => {
+      const pushHistory = options?.pushHistory ?? true
+      if (
+        pageId === activePageIdRef.current &&
+        activePageDetailRef.current?.page.id === pageId
+      ) {
+        if (options?.blockId) {
+          await editorRef.current?.expandPathToBlock(options.blockId)
+          await editorRef.current?.scrollToBlock(options.blockId, { highlight: true })
+        }
+        return true
+      }
+
+      pendingScrollBlockRef.current = options?.blockId ?? null
+      const status = await openPageTransactional(pageId)
+      if (status !== 'ok') {
+        if (status !== 'stale') pendingScrollBlockRef.current = null
+        return false
+      }
       if (pushHistory) {
         const { history: curHist, index: curIdx } = historyRef.current
         const nextHist = [...curHist.slice(0, curIdx + 1), pageId].slice(-60)
-        setHistory(nextHist)
-        setHistoryIndex(nextHist.length - 1)
+        commitHistory(nextHist, nextHist.length - 1)
       }
-
-      await loadPage(pageId)
+      return true
     },
-    [activePageId, loadPage]
+    [commitHistory, openPageTransactional]
   )
 
   const openSettingsAt = useCallback((tab: SettingsTab = 'appearance') => {
@@ -476,53 +690,164 @@ export function App() {
     }
   }, [notify])
 
+  // ==========================================================================
+  // Debounced, serialized config persistence (awaitable before close / update)
+  // ==========================================================================
+  const flushConfigSave = useCallback(async (): Promise<boolean> => {
+    while (true) {
+      if (configSaveTimerRef.current !== null) {
+        window.clearTimeout(configSaveTimerRef.current)
+        configSaveTimerRef.current = null
+      }
+      const pending = pendingConfigRef.current
+      if (pending) {
+        pendingConfigRef.current = null
+        if (pending.revision === configRevisionRef.current) {
+          const nextWrite = configWriteChainRef.current.then(async () => {
+            try {
+              await notebookApi.updateConfig(pending.config)
+              return true
+            } catch (err) {
+              if (
+                configRevisionRef.current === pending.revision &&
+                pendingConfigRef.current === null
+              ) {
+                pendingConfigRef.current = pending
+              }
+              notify(`保存配置失败：${String(err)}`, 'error')
+              return false
+            }
+          })
+          configWriteChainRef.current = nextWrite
+        }
+      }
+      const ok = await configWriteChainRef.current
+      if (!ok) return false
+      if (!pendingConfigRef.current) return true
+    }
+  }, [notify])
+
+  const handleChangeConfig = useCallback(
+    (next: AppConfig) => {
+      const revision = ++configRevisionRef.current
+      configRef.current = next
+      setConfig(next)
+      pendingConfigRef.current = { config: next, revision }
+      if (configSaveTimerRef.current !== null) {
+        window.clearTimeout(configSaveTimerRef.current)
+      }
+      configSaveTimerRef.current = window.setTimeout(() => {
+        configSaveTimerRef.current = null
+        if (revision !== configRevisionRef.current) return
+        void flushConfigSave()
+      }, 220)
+    },
+    [flushConfigSave]
+  )
+
+  const handleResetConfig = useCallback(async () => {
+    const revision = ++configRevisionRef.current
+    if (configSaveTimerRef.current !== null) {
+      window.clearTimeout(configSaveTimerRef.current)
+      configSaveTimerRef.current = null
+    }
+    // Drop debounced pre-reset updates; an already in-flight update stays ahead of reset in the
+    // serialized write chain so it can never land after the reset response.
+    pendingConfigRef.current = null
+    const resetTask = configWriteChainRef.current.then(async () => {
+      try {
+        const fresh = await notebookApi.resetConfig()
+        if (revision === configRevisionRef.current) {
+          configRef.current = fresh
+          setConfig(fresh)
+        }
+        return true
+      } catch (err) {
+        if (revision === configRevisionRef.current) {
+          notify(`恢复默认设置失败：${String(err)}`, 'error')
+        }
+        return false
+      }
+    })
+    configWriteChainRef.current = resetTask
+    const ok = await resetTask
+    if (ok && revision === configRevisionRef.current) {
+      notify('已恢复默认设置', 'success')
+    }
+    if (!ok) throw new Error('恢复默认设置失败')
+  }, [notify])
+
   const handleInstallUpdate = useCallback(async () => {
     if (updateInstalling) return
     setUpdateInstalling(true)
     setUpdateProgress({ downloaded: 0, total: null, stage: 'downloading', message: '正在保存当前笔记并下载更新…' })
     try {
-      // Guarantee current note edits are flushed to SQLite before updater checkpoints & restarts
-      await editorRef.current?.flushSave()
+      // Never checkpoint/restart the updater while the current page or config is unsaved.
+      const flushed = await flushCurrentEditor()
+      if (!flushed) {
+        setUpdateInstalling(false)
+        setUpdateProgress({ downloaded: 0, total: null, stage: 'error', message: '当前页面保存失败，已取消安装更新' })
+        notify('当前页面保存失败，已取消安装更新', 'error')
+        return
+      }
+      const configSaved = await flushConfigSave()
+      if (!configSaved) {
+        setUpdateInstalling(false)
+        setUpdateProgress({ downloaded: 0, total: null, stage: 'error', message: '配置保存失败，已取消安装更新' })
+        notify('配置保存失败，已取消安装更新', 'error')
+        return
+      }
       await notebookApi.installUpdate()
     } catch (err) {
       setUpdateInstalling(false)
       setUpdateProgress({ downloaded: 0, total: null, stage: 'error', message: String(err) })
       notify(`安装更新失败：${String(err)}`, 'error')
     }
-  }, [updateInstalling, notify])
+  }, [updateInstalling, notify, flushCurrentEditor, flushConfigSave])
 
-  // Initial bootstrap: runs strictly once on mount
-  const bootstrappedRef = useRef(false)
+  // Initial bootstrap: StrictMode-safe via request generation (a bad ref guard used to swallow
+  // the second setup and leave the app permanently uninitialised in development).
   useEffect(() => {
-    if (bootstrappedRef.current) return
-    bootstrappedRef.current = true
     let alive = true
+    const generation = ++bootstrapGenerationRef.current
+    const isCurrent = () => alive && generation === bootstrapGenerationRef.current
     void (async () => {
       try {
-        const [cfg, info, tree] = await Promise.all([
+        const [cfg, info, tree, trash] = await Promise.all([
           notebookApi.getConfig().catch(() => DEFAULT_APP_CONFIG),
           notebookApi.getAppInfo().catch(() => DEFAULT_APP_INFO),
-          loadWorkspaceTree(),
+          notebookApi.getWorkspaceTree(),
+          notebookApi.listTrash().catch(() => []),
         ])
-        if (!alive) return
-        setConfig(cfg)
+        if (!isCurrent()) return
+        if (configRevisionRef.current === 0) {
+          configRef.current = cfg
+          setConfig(cfg)
+        }
         setConfigLoaded(true)
         setAppInfo(info)
+        setGroups(tree.groups)
+        setPages(tree.pages)
+        setTrashCount(trash.length)
         const firstPage = tree.pages[0]
-        if (firstPage) {
-          setActivePageId(firstPage.id)
-          setHistory([firstPage.id])
-          setHistoryIndex(0)
-          await loadPage(firstPage.id)
+        if (firstPage && !activePageIdRef.current) {
+          const detail = await loadPage(firstPage.id)
+          if (!isCurrent()) return
+          if (detail && activePageIdRef.current === detail.page.id && historyRef.current.history.length === 0) {
+            commitHistory([detail.page.id], 0)
+          }
         }
       } catch (err) {
-        if (alive) notify(`初始化失败：${String(err)}`, 'error')
+        if (isCurrent()) notify(`初始化失败：${String(err)}`, 'error')
       }
     })()
     return () => {
       alive = false
+      if (bootstrapGenerationRef.current === generation) {
+        bootstrapGenerationRef.current += 1
+      }
     }
-  }, [loadWorkspaceTree, loadPage, notify])
+  }, [loadPage, commitHistory, notify])
 
   // Subscribe to updater download/install progress events (`nb://update-progress`)
   useEffect(() => {
@@ -577,17 +902,34 @@ export function App() {
     let unlisten: (() => void) | null = null
     void notebookApi
       .subscribeDbChanged(async (payload) => {
-        if (cancelled || !config.advanced.hot_reload_enabled) return
+        if (cancelled || !config.advanced.hot_reload_enabled || closingRef.current) return
         await loadWorkspaceTree()
         if (cancelled) return
+        const targetPageId = activePageIdRef.current
         if (
-          activePageId &&
+          targetPageId &&
+          activePageDetailRef.current?.page.id === targetPageId &&
           (!payload.page_ids ||
             payload.page_ids.length === 0 ||
-            payload.page_ids.includes(activePageId))
+            payload.page_ids.includes(targetPageId))
         ) {
-          await loadPage(activePageId)
-          if (!cancelled) notify('检测到外部 CLI 更新，已热刷新当前页面', 'info')
+          // Flush local edits first. If the external writer already bumped this page, the optimistic
+          // lock rejects the local save and we keep local content instead of syncing external over it.
+          const saved = await flushCurrentEditor()
+          if (cancelled) return
+          if (!saved) {
+            if (activePageIdRef.current === targetPageId) {
+              notify('检测到外部更新，但当前页面保存失败或存在版本冲突，已暂缓热刷新并保留本地编辑', 'warning')
+            }
+            return
+          }
+          if (cancelled || activePageIdRef.current !== targetPageId) return
+          const detail = await loadPage(targetPageId)
+          if (!cancelled && detail) {
+            findRevisionRef.current += 1
+            setFindRevision(findRevisionRef.current)
+            notify('检测到外部 CLI 更新，已热刷新当前页面', 'info')
+          }
         }
       })
       .then((fn) => {
@@ -601,32 +943,99 @@ export function App() {
       cancelled = true
       unlisten?.()
     }
-  }, [activePageId, config.advanced.hot_reload_enabled, loadWorkspaceTree, loadPage, notify])
+  }, [config.advanced.hot_reload_enabled, loadWorkspaceTree, flushCurrentEditor, loadPage, notify])
 
   const canGoBack = historyIndex > 0
   const canGoForward = historyIndex >= 0 && historyIndex < history.length - 1
 
+  // History travel skips entries whose pages were deleted/missing and commits the index only
+  // after the target actually opened. A save failure keeps both page and history position.
+  const travelHistory = useCallback(
+    async (direction: -1 | 1): Promise<void> => {
+      const { history: curHist, index: curIdx } = historyRef.current
+      let cursor = curIdx + direction
+      const invalidIndices = new Set<number>()
+      while (cursor >= 0 && cursor < curHist.length) {
+        const target = curHist[cursor]
+        if (!target || target === activePageIdRef.current) {
+          cursor += direction
+          continue
+        }
+        pendingScrollBlockRef.current = null
+        const status = await openPageTransactional(target, { quiet: true })
+        if (status === 'stale') return
+        if (status === 'save-error') return
+        if (status === 'ok') {
+          if (invalidIndices.size > 0) {
+            const newHist = curHist.filter((_, i) => !invalidIndices.has(i))
+            let removedBefore = 0
+            invalidIndices.forEach((i) => {
+              if (i < cursor) removedBefore += 1
+            })
+            commitHistory(newHist, cursor - removedBefore)
+          } else {
+            historyRef.current = { ...historyRef.current, index: cursor }
+            setHistoryIndex(cursor)
+          }
+          return
+        }
+        invalidIndices.add(cursor)
+        cursor += direction
+      }
+      if (invalidIndices.size > 0) {
+        const newHist = curHist.filter((_, i) => !invalidIndices.has(i))
+        let removedBeforeCur = 0
+        invalidIndices.forEach((i) => {
+          if (i < curIdx) removedBeforeCur += 1
+        })
+        let nextIndex = curIdx - removedBeforeCur
+        if (curIdx >= 0 && curIdx < curHist.length && curHist[curIdx] === activePageIdRef.current) {
+          if (newHist[nextIndex] !== activePageIdRef.current) {
+            nextIndex = newHist.indexOf(activePageIdRef.current)
+          }
+        } else {
+          nextIndex = activePageIdRef.current ? newHist.indexOf(activePageIdRef.current) : -1
+        }
+        commitHistory(newHist, nextIndex)
+        notify('历史记录中的页面已不存在，已跳过失效记录', 'warning')
+      }
+    },
+    [commitHistory, notify, openPageTransactional]
+  )
+
   const goBack = useCallback(() => {
-    const { history: curHist, index: curIdx } = historyRef.current
-    if (curIdx <= 0) return
-    const targetIdx = curIdx - 1
-    setHistoryIndex(targetIdx)
-    void navigateToPage(curHist[targetIdx], { pushHistory: false })
-  }, [navigateToPage])
+    void travelHistory(-1)
+  }, [travelHistory])
 
   const goForward = useCallback(() => {
-    const { history: curHist, index: curIdx } = historyRef.current
-    if (curIdx < 0 || curIdx >= curHist.length - 1) return
-    const targetIdx = curIdx + 1
-    setHistoryIndex(targetIdx)
-    void navigateToPage(curHist[targetIdx], { pushHistory: false })
-  }, [navigateToPage])
+    void travelHistory(1)
+  }, [travelHistory])
+
+  const openPageFind = useCallback(async () => {
+    const saved = await flushCurrentEditor()
+    if (!saved) {
+      notify('当前编辑保存失败，无法打开页内查找，请先处理保存问题', 'error')
+      return
+    }
+    setFindOpen(true)
+    setFindFocusSignal((n) => n + 1)
+  }, [flushCurrentEditor, notify])
 
   // Global keyboard shortcuts & mouse side buttons (Back=3 / Forward=4)
   useEffect(() => {
+    const isRecordingTarget = (target: EventTarget | null) => {
+      if (!(target instanceof Element)) return false
+      return Boolean(
+        target.closest(
+          'input, textarea, select, [contenteditable="true"], [contenteditable=""], [contenteditable="plaintext-only"]'
+        )
+      )
+    }
     const onKeyDown = (e: KeyboardEvent) => {
-      // Do not intercept while Settings dialog is recording a shortcut
-      if (settingsOpen && e.key !== 'Escape') return
+      // Native IME composition and ordinary form/editor typing always belong to that control.
+      if (e.isComposing || e.keyCode === 229 || isRecordingTarget(e.target)) return
+      // Dialogs own their keyboard handling; never navigate/toggle the page underneath them.
+      if (settingsOpen || searchOpen || snapshotsOpen || trashOpen || transferOpen) return
 
       if (matchesShortcut(e, config.shortcuts.global_search)) {
         e.preventDefault()
@@ -635,8 +1044,7 @@ export function App() {
       }
       if (matchesShortcut(e, config.shortcuts.page_find)) {
         e.preventDefault()
-        setFindOpen(true)
-        setFindFocusSignal((n) => n + 1)
+        void openPageFind()
         return
       }
       if (matchesShortcut(e, config.shortcuts.nav_back)) {
@@ -672,6 +1080,7 @@ export function App() {
     }
 
     const onMouseUp = (e: MouseEvent) => {
+      if (settingsOpen || searchOpen || snapshotsOpen || trashOpen || transferOpen) return
       if (e.button === 3) {
         e.preventDefault()
         goBack()
@@ -687,7 +1096,18 @@ export function App() {
       window.removeEventListener('keydown', onKeyDown)
       window.removeEventListener('mouseup', onMouseUp)
     }
-  }, [config.shortcuts, settingsOpen, goBack, goForward, allExpandedHint])
+  }, [
+    config.shortcuts,
+    settingsOpen,
+    searchOpen,
+    snapshotsOpen,
+    trashOpen,
+    transferOpen,
+    goBack,
+    goForward,
+    allExpandedHint,
+    openPageFind,
+  ])
 
   // Clear TOC immediately whenever no page is open (e.g. after deleting last page/group)
   useEffect(() => {
@@ -725,36 +1145,61 @@ export function App() {
     }
   }, [tocItems, activePageId])
 
-  // In-page search piercing collapsed blocks
+  const handleEditorSaved = useCallback((pageId: string, _version: number) => {
+    if (findOpenRef.current && pageId === activePageIdRef.current) {
+      findRevisionRef.current += 1
+      setFindRevision(findRevisionRef.current)
+    }
+  }, [])
+
+  // In-page search piercing collapsed blocks. Every open/query re-check flushes the editor first;
+  // a successful save advances the revision and aborts the stale run so the refreshed text is searched.
   useEffect(() => {
     if (!findOpen || !activePageId) return
     const q = findQuery.trim()
     if (!q) {
       setFindMatches([])
       setFindIndex(0)
+      setFindLoading(false)
       editorRef.current?.setFindHighlight('', null)
       return
     }
     let alive = true
+    const pageId = activePageId
+    const revisionAtStart = findRevisionRef.current
     setFindLoading(true)
     const timer = window.setTimeout(async () => {
       try {
-        const matches = await notebookApi.searchInPage(activePageId, q)
+        const saved = await flushCurrentEditor()
         if (!alive) return
+        if (!saved) {
+          if (findRevisionRef.current === revisionAtStart) setFindLoading(false)
+          return
+        }
+        if (findRevisionRef.current !== revisionAtStart || activePageIdRef.current !== pageId) return
+        const matches = await notebookApi.searchInPage(pageId, q)
+        if (!alive || findRevisionRef.current !== revisionAtStart || activePageIdRef.current !== pageId) {
+          return
+        }
         setFindMatches(matches)
         setFindIndex(0)
         const first = matches[0] ?? null
         editorRef.current?.setFindHighlight(q, first)
         if (first) {
           await editorRef.current?.expandPathToBlock(first.block_id)
+          if (!alive || findRevisionRef.current !== revisionAtStart) return
           await editorRef.current?.scrollToBlock(first.block_id, {
             highlight: true,
             query: q,
             matchIndexInBlock: first.match_index_in_block,
           })
         }
+      } catch (err) {
+        if (alive && findRevisionRef.current === revisionAtStart) {
+          notify(`页内查找失败：${String(err)}`, 'error')
+        }
       } finally {
-        if (alive) setFindLoading(false)
+        if (alive && findRevisionRef.current === revisionAtStart) setFindLoading(false)
       }
     }, 120)
 
@@ -762,7 +1207,7 @@ export function App() {
       alive = false
       window.clearTimeout(timer)
     }
-  }, [findOpen, findQuery, activePageId])
+  }, [findOpen, findQuery, activePageId, findRevision, flushCurrentEditor, notify])
 
   const jumpToFindIndex = useCallback(
     async (nextIdx: number) => {
@@ -785,30 +1230,67 @@ export function App() {
     setFindOpen(false)
     setFindQuery('')
     setFindMatches([])
+    setFindLoading(false)
     editorRef.current?.setFindHighlight('', null)
   }, [])
 
-  // Config updates (debounced write to data/config.json)
-  const handleChangeConfig = useCallback(
-    (next: AppConfig) => {
-      setConfig(next)
-      if (configSaveTimerRef.current) window.clearTimeout(configSaveTimerRef.current)
-      configSaveTimerRef.current = window.setTimeout(() => {
-        void notebookApi.updateConfig(next).catch((err) => {
-          notify(`保存配置失败：${String(err)}`, 'error')
-        })
-      }, 220)
-    },
-    [notify]
-  )
-
-  const handleResetConfig = useCallback(async () => {
-    const fresh = await notebookApi.resetConfig()
-    setConfig(fresh)
-    notify('已恢复默认设置', 'success')
+  const cancelNativeClose = useCallback(async () => {
+    try {
+      await notebookApi.cancelClose()
+    } catch (err) {
+      notify(`取消关闭状态失败：${String(err)}`, 'error')
+    }
   }, [notify])
 
-  // Sidebar resize drag handle (disables width transition during live drag for zero lag)
+  // Native CloseRequested arrives as `nb://close-requested`. The window stays alive until both
+  // the current editor and pending config are durably saved; failures cancel the host watchdog.
+  const handleCloseRequested = useCallback(async () => {
+    if (closingRef.current) return
+    closingRef.current = true
+    try {
+      const editorSaved = await flushCurrentEditor()
+      if (!editorSaved) {
+        await cancelNativeClose()
+        notify('当前笔记保存失败，窗口保持打开，请处理保存问题后重试关闭', 'error')
+        return
+      }
+      const configSaved = await flushConfigSave()
+      if (!configSaved) {
+        await cancelNativeClose()
+        notify('配置保存失败，窗口保持打开，请稍后重试关闭', 'error')
+        return
+      }
+      await notebookApi.confirmClose()
+    } catch (err) {
+      await cancelNativeClose()
+      notify(`关闭前保存失败，窗口保持打开：${err instanceof Error ? err.message : String(err)}`, 'error')
+    } finally {
+      closingRef.current = false
+    }
+  }, [cancelNativeClose, flushConfigSave, flushCurrentEditor, notify])
+
+  useEffect(() => {
+    let cancelled = false
+    let unlisten: (() => void) | null = null
+    void notebookApi
+      .subscribeCloseRequested(() => {
+        if (cancelled) return
+        void handleCloseRequested()
+      })
+      .then((fn) => {
+        if (cancelled) fn()
+        else unlisten = fn
+      })
+      .catch((err) => {
+        if (!cancelled) notify(`无法监听窗口关闭请求：${String(err)}`, 'error')
+      })
+    return () => {
+      cancelled = true
+      unlisten?.()
+      unlisten = null
+    }
+  }, [handleCloseRequested, notify])
+
   const startSidebarResize = (e: React.MouseEvent) => {
     e.preventDefault()
     const startX = e.clientX
@@ -826,6 +1308,125 @@ export function App() {
     window.addEventListener('mousemove', onMove)
     window.addEventListener('mouseup', onUp)
   }
+
+  const nextMetaRequest = (pageId: string, field: string): number => {
+    const byField = metaRequestSeqRef.current[pageId] ?? (metaRequestSeqRef.current[pageId] = {})
+    const next = (byField[field] ?? 0) + 1
+    byField[field] = next
+    return next
+  }
+  const isLatestMetaRequest = (pageId: string, field: string, requestId: number): boolean =>
+    metaRequestSeqRef.current[pageId]?.[field] === requestId
+
+  const applyPagePatch = useCallback(
+    (pageId: string, patch: Partial<Page>, breadcrumbs?: PageBreadcrumb[]) => {
+      const mergePage = (page: Page): Page => {
+        const next = { ...page, ...patch }
+        next.version = Math.max(page.version, patch.version ?? page.version)
+        next.updated_at = Math.max(page.updated_at, patch.updated_at ?? page.updated_at)
+        return next
+      }
+      setPages((prev) => prev.map((p) => (p.id === pageId ? mergePage(p) : p)))
+      if (activePageIdRef.current !== pageId || activePageDetailRef.current?.page.id !== pageId) {
+        return
+      }
+      setActivePageDetail((prev) => {
+        if (!prev || prev.page.id !== pageId) return prev
+        const nextPage = mergePage(prev.page)
+        let nextBreadcrumbs = breadcrumbs ?? prev.breadcrumbs
+        if (!breadcrumbs) {
+          const nextName = patch.name
+          const nextIcon = patch.icon
+          if (nextName !== undefined) {
+            nextBreadcrumbs = nextBreadcrumbs.map((b) => (b.id === pageId ? { ...b, name: nextName } : b))
+          }
+          if (nextIcon !== undefined) {
+            nextBreadcrumbs = nextBreadcrumbs.map((b) => (b.id === pageId ? { ...b, icon: nextIcon } : b))
+          }
+        }
+        return { ...prev, page: nextPage, breadcrumbs: nextBreadcrumbs }
+      })
+    },
+    []
+  )
+
+  const clearActivePageState = useCallback(() => {
+    navigationSeqRef.current += 1
+    pageRequestSeqRef.current += 1
+    pendingScrollBlockRef.current = null
+    activePageIdRef.current = null
+    activePageDetailRef.current = null
+    setActivePageId(null)
+    setActivePageDetail(null)
+    setTocItems([])
+    setActiveTocBlockId(null)
+    setFindOpen(false)
+    setFindQuery('')
+    setFindMatches([])
+    setFindLoading(false)
+    setSavingState('idle')
+    setLoadingPage(false)
+  }, [])
+
+  const recoverAfterWorkspaceDeletion = useCallback(
+    async (
+      deletedIds: Set<string>,
+      previousPages: Page[],
+      previousHistory: HistorySnapshot,
+      remainingPages: Page[]
+    ) => {
+      const oldActiveId = activePageIdRef.current ?? activePageDetailRef.current?.page.id ?? null
+      const deleted = new Set(deletedIds)
+      if (oldActiveId && !remainingPages.some((p) => p.id === oldActiveId)) {
+        deleted.add(oldActiveId)
+      }
+      const activeDeleted = Boolean(oldActiveId && deleted.has(oldActiveId))
+      if (!activeDeleted) {
+        const nextHistory = historyAfterDeletion(
+          previousHistory.history,
+          previousHistory.index,
+          deleted,
+          oldActiveId,
+          false,
+          null,
+          true
+        )
+        commitHistory(nextHistory.history, nextHistory.index)
+        return
+      }
+      const choice = chooseFallbackAfterDeletion(
+        remainingPages,
+        deleted,
+        oldActiveId,
+        previousPages,
+        previousHistory
+      )
+      const nextHistory = historyAfterDeletion(
+        previousHistory.history,
+        previousHistory.index,
+        deleted,
+        oldActiveId,
+        true,
+        choice.id,
+        choice.preferBackward
+      )
+      clearActivePageState()
+      commitHistory(nextHistory.history, nextHistory.index)
+      if (!choice.id) {
+        commitHistory([], -1)
+        return
+      }
+      const status = await openPageTransactional(choice.id, {
+        skipFlushCurrent: true,
+        quiet: true,
+      })
+      if (status === 'load-error') {
+        commitHistory(nextHistory.history, -1)
+        notify('切换备用页面失败，请从侧栏重新选择页面', 'error')
+      }
+    },
+    [clearActivePageState, commitHistory, notify, openPageTransactional]
+  )
 
   // Workspace CRUD handlers
   const handleCreateGroup = async (name: string) => {
@@ -845,18 +1446,15 @@ export function App() {
   }
 
   const handleDeleteGroup = async (id: string) => {
+    const previousPages = pagesRef.current
+    const previousHistory = { ...historyRef.current }
     await notebookApi.deleteGroup(id)
     const tree = await loadWorkspaceTree()
-    if (activePageId && !tree.pages.some((p) => p.id === activePageId)) {
-      const next = tree.pages[0]
-      if (next) await navigateToPage(next.id)
-      else {
-        setActivePageId(null)
-        setActivePageDetail(null)
-        setTocItems([])
-        setActiveTocBlockId(null)
-      }
-    }
+    const remainingIds = new Set(tree.pages.map((p) => p.id))
+    const deletedIds = new Set(
+      previousPages.filter((p) => !remainingIds.has(p.id)).map((p) => p.id)
+    )
+    await recoverAfterWorkspaceDeletion(deletedIds, previousPages, previousHistory, tree.pages)
     notify('分组已移入回收站（30 天内可恢复）', 'info')
   }
 
@@ -942,60 +1540,75 @@ export function App() {
   }
 
   const handleRenamePage = async (id: string, name: string) => {
-    const updated = await notebookApi.updatePage({ id, name })
-    setPages((prev) => prev.map((p) => (p.id === id ? updated : p)))
-    setActivePageDetail((prev) =>
-      prev && prev.page.id === id
-        ? {
-            ...prev,
-            page: updated,
-            breadcrumbs: prev.breadcrumbs.map((b) => (b.id === id ? { ...b, name } : b)),
-          }
-        : prev
-    )
+    const requestId = nextMetaRequest(id, 'name')
+    try {
+      const updated = await notebookApi.updatePage({ id, name })
+      if (updated.id !== id || !isLatestMetaRequest(id, 'name', requestId)) return
+      // Merge only this field; newer responses for other fields must not be overwritten.
+      applyPagePatch(id, {
+        name: updated.name,
+        version: updated.version,
+        updated_at: updated.updated_at,
+      })
+    } catch (err) {
+      if (isLatestMetaRequest(id, 'name', requestId)) {
+        notify(`重命名页面失败：${String(err)}`, 'error')
+      }
+    }
   }
 
   const handleChangePageIcon = async (icon: string | null) => {
-    if (!activePageDetail) return
-    const updated = await notebookApi.updatePage({ id: activePageDetail.page.id, icon })
-    setPages((prev) => prev.map((p) => (p.id === updated.id ? updated : p)))
-    setActivePageDetail((prev) =>
-      prev
-        ? {
-            ...prev,
-            page: updated,
-            breadcrumbs: prev.breadcrumbs.map((b) =>
-              b.id === updated.id ? { ...b, icon: updated.icon } : b
-            ),
-          }
-        : prev
-    )
+    const target = activePageDetailRef.current
+    if (!target) return
+    const pageId = target.page.id
+    const requestId = nextMetaRequest(pageId, 'icon')
+    try {
+      const updated = await notebookApi.updatePage({ id: pageId, icon })
+      if (updated.id !== pageId || !isLatestMetaRequest(pageId, 'icon', requestId)) return
+      applyPagePatch(pageId, {
+        icon: updated.icon,
+        version: updated.version,
+        updated_at: updated.updated_at,
+      })
+    } catch (err) {
+      if (isLatestMetaRequest(pageId, 'icon', requestId)) {
+        notify(`更新页面图标失败：${String(err)}`, 'error')
+      }
+    }
   }
 
   const handleToggleFullWidth = async () => {
-    if (!activePageDetail) return
-    const next = !activePageDetail.page.full_width
-    const updated = await notebookApi.updatePage({
-      id: activePageDetail.page.id,
-      full_width: next,
-    })
-    setPages((prev) => prev.map((p) => (p.id === updated.id ? updated : p)))
-    setActivePageDetail((prev) => (prev ? { ...prev, page: updated } : prev))
+    const target = activePageDetailRef.current
+    if (!target) return
+    const pageId = target.page.id
+    const next = !target.page.full_width
+    const requestId = nextMetaRequest(pageId, 'full_width')
+    try {
+      const updated = await notebookApi.updatePage({ id: pageId, full_width: next })
+      if (updated.id !== pageId || !isLatestMetaRequest(pageId, 'full_width', requestId)) return
+      applyPagePatch(pageId, {
+        full_width: updated.full_width,
+        version: updated.version,
+        updated_at: updated.updated_at,
+      })
+    } catch (err) {
+      if (isLatestMetaRequest(pageId, 'full_width', requestId)) {
+        notify(`切换页面宽幅失败：${String(err)}`, 'error')
+      }
+    }
   }
 
   const handleDeletePage = async (id: string) => {
+    const previousPages = pagesRef.current
+    const previousHistory = { ...historyRef.current }
     await notebookApi.deletePage(id)
     const tree = await loadWorkspaceTree()
-    if (activePageId === id || !tree.pages.some((p) => p.id === activePageId)) {
-      const fallback = tree.pages[0]
-      if (fallback) await navigateToPage(fallback.id)
-      else {
-        setActivePageId(null)
-        setActivePageDetail(null)
-        setTocItems([])
-        setActiveTocBlockId(null)
-      }
+    const remainingIds = new Set(tree.pages.map((p) => p.id))
+    const deletedIds = new Set<string>([id])
+    for (const page of previousPages) {
+      if (!remainingIds.has(page.id)) deletedIds.add(page.id)
     }
+    await recoverAfterWorkspaceDeletion(deletedIds, previousPages, previousHistory, tree.pages)
     notify('页面已移入回收站（30 天内可恢复）', 'info')
   }
 
@@ -1005,54 +1618,89 @@ export function App() {
     target_parent_id: string | null
     target_sort_order: number
   }) => {
-    await notebookApi.movePage(params)
-    await loadWorkspaceTree()
-    if (activePageId) {
-      // Refresh breadcrumbs if current page or ancestor moved
-      const detail = await notebookApi.getPage(activePageId, true)
-      setActivePageDetail((prev) =>
-        prev ? { ...prev, page: detail.page, breadcrumbs: detail.breadcrumbs } : detail
+    const requestId = nextMetaRequest(params.id, 'move')
+    try {
+      await notebookApi.movePage(params)
+      await loadWorkspaceTree()
+      if (!isLatestMetaRequest(params.id, 'move', requestId)) return
+      const activeId = activePageIdRef.current
+      if (!activeId) return
+      // Refresh breadcrumbs if the active page or one of its ancestors moved. Only metadata and
+      // breadcrumbs are merged; the live editor `blocks` reference is never replaced here.
+      const detail = await notebookApi.getPage(activeId, true)
+      if (!isLatestMetaRequest(params.id, 'move', requestId)) return
+      if (activePageIdRef.current !== activeId || activePageDetailRef.current?.page.id !== activeId) {
+        return
+      }
+      applyPagePatch(
+        activeId,
+        {
+          group_id: detail.page.group_id,
+          parent_id: detail.page.parent_id,
+          sort_order: detail.page.sort_order,
+          version: detail.page.version,
+          updated_at: detail.page.updated_at,
+        },
+        detail.breadcrumbs
       )
+    } catch (err) {
+      if (isLatestMetaRequest(params.id, 'move', requestId)) {
+        notify(`移动页面失败：${String(err)}`, 'error')
+      }
     }
   }
 
   // Editor callbacks
   const handleSaveBlocks = useCallback(
-    async (blocks: Block[], expectedVersion: number) => {
-      if (!activePageId) throw new Error('No active page')
+    async (pageId: string, blocks: Block[], expectedVersion: number) => {
+      if (!pageId) throw new Error('No page identity')
+      if (activePageIdRef.current === pageId) setSavingState('saving')
       try {
         const res = await notebookApi.savePageBlocks({
-          page_id: activePageId,
+          page_id: pageId,
           expected_version: expectedVersion,
           blocks,
           source: 'manual',
         })
-        setActivePageDetail((prev) =>
-          prev && prev.page.id === activePageId
-            ? { ...prev, page: { ...prev.page, version: res.version, updated_at: res.updated_at } }
-            : prev
-        )
+        if (res.page_id !== pageId) throw new Error('保存返回的页面标识不匹配')
+        // Only patch the page that acknowledged this save. Never clobber a newer external
+        // version with a late/stale acknowledgement, and keep `blocks` identity untouched so
+        // NoteEditor can distinguish metadata/ack bumps from external content replacements.
+        setActivePageDetail((prev) => {
+          if (!prev || prev.page.id !== pageId) return prev
+          if (res.version < prev.page.version) return prev
+          return {
+            ...prev,
+            page: {
+              ...prev.page,
+              version: res.version,
+              updated_at: Math.max(prev.page.updated_at, res.updated_at),
+            },
+          }
+        })
         setPages((prev) =>
-          prev.map((p) =>
-            p.id === activePageId ? { ...p, version: res.version, updated_at: res.updated_at } : p
-          )
+          prev.map((p) => {
+            if (p.id !== pageId) return p
+            if (res.version < p.version) return p
+            return { ...p, version: res.version, updated_at: Math.max(p.updated_at, res.updated_at) }
+          })
         )
-        setSavingState((prev) => (prev === 'idle' ? prev : 'idle'))
+        if (activePageIdRef.current === pageId) setSavingState('idle')
         return res
       } catch (err) {
-        setSavingState('error')
+        if (activePageIdRef.current === pageId) setSavingState('error')
         throw err
       }
     },
-    [activePageId, notify]
+    []
   )
-
   const handleLoadChildBlocks = useCallback(
     async (parentBlockId: string) => {
-      if (!activePageId) return []
-      return notebookApi.getChildBlocks(activePageId, parentBlockId)
+      const pageId = activePageIdRef.current
+      if (!pageId) return []
+      return notebookApi.getChildBlocks(pageId, parentBlockId)
     },
-    [activePageId]
+    []
   )
 
   const handleUploadAsset = useCallback(
@@ -1227,8 +1875,7 @@ export function App() {
             setAllExpandedHint(false)
           }}
           onOpenPageFind={() => {
-            setFindOpen(true)
-            setFindFocusSignal((n) => n + 1)
+            void openPageFind()
           }}
           onOpenSnapshots={() => setSnapshotsOpen(true)}
           onOpenTransfer={() => setTransferOpen(true)}
@@ -1265,12 +1912,12 @@ export function App() {
             <div
               className={cn(
                 'mx-auto w-full transition-[max-width] duration-200',
-                activePageDetail.page.full_width ? 'max-w-none px-2' : ''
+                activePageDetail.page.full_width ? 'max-w-none pr-2' : ''
               )}
               style={
                 activePageDetail.page.full_width
                   ? undefined
-                  : { maxWidth: 'var(--nb-content-max-width)' }
+                  : { maxWidth: 'calc(var(--nb-content-max-width) + 68px)' }
               }
             >
               <div className="cursor-default">
@@ -1295,6 +1942,7 @@ export function App() {
                 findQuery={findOpen ? findQuery : ''}
                 activeFindMatch={findOpen ? activeFindMatch : null}
                 onSaveBlocks={handleSaveBlocks}
+                onSaved={handleEditorSaved}
                 onLoadChildBlocks={handleLoadChildBlocks}
                 onUploadAsset={handleUploadAsset}
                 onGenerateHtmlTemplate={handleGenerateHtmlTemplate}
@@ -1401,8 +2049,18 @@ export function App() {
         glassEnabled={glassEnabled}
         page={activePageDetail?.page ?? null}
         onOpenChange={setSnapshotsOpen}
+        beforeAction={flushCurrentEditor}
         onRestored={(detail) => {
-          setActivePageDetail(detail)
+          if (
+            activePageIdRef.current === detail.page.id &&
+            activePageDetailRef.current?.page.id === detail.page.id
+          ) {
+            activePageDetailRef.current = detail
+            setActivePageDetail(detail)
+            setSavingState('idle')
+            findRevisionRef.current += 1
+            setFindRevision(findRevisionRef.current)
+          }
           setPages((prev) => prev.map((p) => (p.id === detail.page.id ? detail.page : p)))
         }}
         onNotify={notify}
@@ -1424,6 +2082,7 @@ export function App() {
         activePage={activePageDetail?.page ?? null}
         groups={groups}
         onOpenChange={setTransferOpen}
+        beforeAction={flushCurrentEditor}
         onImported={async () => {
           await loadWorkspaceTree()
         }}

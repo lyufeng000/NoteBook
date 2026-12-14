@@ -1,5 +1,5 @@
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use notebook_core::io::{infer_mime_from_path, percent_decode_path};
 use notebook_core::io::markdown::parse_markdown_to_blocks;
@@ -11,7 +11,7 @@ use serde::Serialize;
 
 use crate::cli::{GroupAction, GroupCmd, PageAction, PageCmd, PageGetFormat};
 use crate::commands::{
-    compute_page_paths, open_store, resolve_group, resolve_or_create_group,
+    compute_page_paths, open_store, open_store_existing, resolve_group, resolve_or_create_group,
 };
 use crate::error::{CliError, CliResult};
 use crate::markdown::render_page_markdown;
@@ -27,7 +27,11 @@ pub fn run_group(
     base_dir: Option<PathBuf>,
     json: bool,
 ) -> CliResult<()> {
-    let (mut store, _) = open_store(db_override, base_dir)?;
+    let (mut store, _) = if matches!(&cmd.action, GroupAction::List) {
+        open_store_existing(db_override, base_dir)?
+    } else {
+        open_store(db_override, base_dir)?
+    };
 
     match &cmd.action {
         GroupAction::List => {
@@ -103,6 +107,32 @@ pub fn run_group(
     Ok(())
 }
 
+/// Resolve a Markdown-local attachment relative to the canonical Markdown parent directory.
+/// Absolute paths, parent-directory traversal, and symlink escapes are rejected; unreadable
+/// or missing targets return None so callers skip them.
+fn resolve_local_attachment(canonical_base: &Path, relative_ref: &str) -> Option<PathBuf> {
+    let relative = Path::new(relative_ref);
+    if relative_ref.is_empty() || relative.is_absolute() {
+        return None;
+    }
+    let mut has_normal_component = false;
+    for component in relative.components() {
+        match component {
+            Component::Normal(_) => has_normal_component = true,
+            Component::CurDir => {}
+            Component::Prefix(_) | Component::RootDir | Component::ParentDir => return None,
+        }
+    }
+    if !has_normal_component {
+        return None;
+    }
+    let canonical_candidate = fs::canonicalize(canonical_base.join(relative)).ok()?;
+    if !canonical_candidate.starts_with(canonical_base) || !canonical_candidate.is_file() {
+        return None;
+    }
+    Some(canonical_candidate)
+}
+
 // ============================================================================
 // `nb page ...`
 // ============================================================================
@@ -127,7 +157,15 @@ pub fn run_page(
     base_dir: Option<PathBuf>,
     json: bool,
 ) -> CliResult<()> {
-    let (mut store, _) = open_store(db_override, base_dir)?;
+    let read_only = matches!(
+        &cmd.action,
+        PageAction::Get { .. } | PageAction::Snapshots { .. }
+    );
+    let (mut store, _) = if read_only {
+        open_store_existing(db_override, base_dir)?
+    } else {
+        open_store(db_override, base_dir)?
+    };
 
     match &cmd.action {
         PageAction::Get {
@@ -181,10 +219,15 @@ pub fn run_page(
 
             let (initial_md, md_base_dir): (Option<String>, Option<PathBuf>) =
                 match (markdown_file, markdown) {
-                    (Some(path), None) => (
-                        Some(fs::read_to_string(path)?),
-                        path.parent().map(Path::to_path_buf),
-                    ),
+                    (Some(path), None) => {
+                        let parent = path
+                            .parent()
+                            .filter(|p| !p.as_os_str().is_empty())
+                            .unwrap_or_else(|| Path::new("."));
+                        let canonical_parent = fs::canonicalize(parent)?;
+                        let content = fs::read_to_string(path)?;
+                        (Some(content), Some(canonical_parent))
+                    }
                     (None, Some(text)) => (Some(text.clone()), None),
                     _ => (None, None),
                 };
@@ -225,8 +268,7 @@ pub fn run_page(
                     let decoded = percent_decode_path(clean_ref);
                     let candidate = [decoded.as_str(), clean_ref]
                         .into_iter()
-                        .map(|rel| base.join(rel))
-                        .find(|p| p.is_file())?;
+                        .find_map(|rel| resolve_local_attachment(base, rel))?;
                     let bytes = fs::read(&candidate).ok()?;
                     let mime = infer_mime_from_path(&candidate);
                     let fname = candidate.file_name().and_then(|s| s.to_str());

@@ -104,7 +104,7 @@ nb block delete <block_id> --expected-version <N> --json
   ```bash
   nb trash list --json
   nb trash restore <id_or_name> --json
-  nb trash purge <id_or_name> --json     # 或 nb trash purge --expired
+  nb trash purge <id_or_name> --json     # 永久删除单个目标；--expired 仅用于批量清理过期项，二者不可同时传
   nb trash empty --json
   ```
 - **隐藏高级配置与空间回收**（默认保留 `data/config.json` 原子写入）：
@@ -112,8 +112,10 @@ nb block delete <block_id> --expected-version <N> --json
   nb config get [dot.path] --json
   nb config set advanced.snapshot_max_per_page 30 --json
   nb config reset --json
-  nb vacuum [--keep-snapshot-assets] --json
+  nb vacuum --json                               # 默认保留历史快照仍引用的附件，保证快照可回滚
+  nb vacuum --drop-snapshot-assets --json        # 显式放弃快照独有附件并回收空间
   ```
+- **只读查询不会创建数据库**：`tree`、`ls`、`search`、`page get`、`block list` 等只读命令遇到不存在的路径会返回退出码 3，不会生成空库。
 - **导出与导入**：
   ```bash
   nb export nb <dest.nb> [--root <target>] --json

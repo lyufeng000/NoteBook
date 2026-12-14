@@ -427,7 +427,8 @@ export interface NoteEditorHandle {
   setFindHighlight: (query: string, activeMatch: PageFindMatch | null) => void
   focus: (position?: 'start' | 'end') => void
   focusOrAppendTrailingParagraph: () => void
-  flushSave: () => Promise<void>
+  /** Flush every pending editor save. Resolves true only when the document is clean on disk. */
+  flushSave: () => Promise<boolean>
 }
 
 export interface NoteEditorProps {
@@ -438,7 +439,9 @@ export interface NoteEditorProps {
   resolvedTheme: 'light' | 'dark'
   findQuery?: string
   activeFindMatch?: PageFindMatch | null
-  onSaveBlocks: (blocks: Block[], expectedVersion: number) => Promise<SaveBlocksResult>
+  onSaveBlocks: (pageId: string, blocks: Block[], expectedVersion: number) => Promise<SaveBlocksResult>
+  /** Called after a successful save is acknowledged for the page still owned by this editor. */
+  onSaved?: (pageId: string, version: number) => void
   onLoadChildBlocks: (parentBlockId: string) => Promise<Block[]>
   onUploadAsset: (file: File) => Promise<AssetUploadResult>
   onGenerateHtmlTemplate: (req: HtmlTemplateRequest) => Promise<string>

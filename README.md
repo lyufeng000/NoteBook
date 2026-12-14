@@ -79,7 +79,7 @@ nb html attach pg_k9x2m4q1 --file widget.html --title "梯度下降演示" --hei
 # 5. 快照回滚、空间整理与导入导出
 nb page snapshots pg_k9x2m4q1 --json
 nb page rollback pg_k9x2m4q1 sn_xxxxxxxx --json
-nb vacuum --json
+nb vacuum --json  # 清理孤立附件并压缩空间；默认保留历史快照仍引用的附件
 nb export html ./out/calculus.html --root "高等数学" --json
 nb import obsidian ./my-vault --json
 ```

@@ -259,10 +259,15 @@ impl AppConfig {
         }
 
         self.advanced.snapshot_max_per_page = self.advanced.snapshot_max_per_page.clamp(1, 200);
+        // 0 disables throttle; upper bound is one year (in seconds).
+        self.advanced.manual_snapshot_interval_sec =
+            self.advanced.manual_snapshot_interval_sec.min(31_536_000);
         self.advanced.trash_retention_days = self.advanced.trash_retention_days.clamp(1, 365);
         self.advanced.html_default_width_pct = self.advanced.html_default_width_pct.clamp(20, 100);
-        self.advanced.html_default_viewport_height_pct =
-            self.advanced.html_default_viewport_height_pct.clamp(20, 100);
+        self.advanced.html_default_viewport_height_pct = self
+            .advanced
+            .html_default_viewport_height_pct
+            .clamp(20, 100);
     }
 }
 
@@ -347,13 +352,15 @@ pub fn patch_config_value(path: &Path, dot_path: &str, value: Value) -> CoreResu
     let mut cursor = &mut root;
     for seg in &segments[..segments.len() - 1] {
         cursor = cursor.get_mut(*seg).ok_or_else(|| {
-            CoreError::Config(format!("Unknown config path segment '{seg}' in '{dot_path}'"))
+            CoreError::Config(format!(
+                "Unknown config path segment '{seg}' in '{dot_path}'"
+            ))
         })?;
     }
     let leaf = segments[segments.len() - 1];
-    let obj = cursor.as_object_mut().ok_or_else(|| {
-        CoreError::Config(format!("Parent of '{dot_path}' is not a JSON object"))
-    })?;
+    let obj = cursor
+        .as_object_mut()
+        .ok_or_else(|| CoreError::Config(format!("Parent of '{dot_path}' is not a JSON object")))?;
     if !obj.contains_key(leaf) {
         return Err(CoreError::Config(format!(
             "Unknown config key '{dot_path}'"

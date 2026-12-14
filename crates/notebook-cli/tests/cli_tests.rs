@@ -817,7 +817,7 @@ fn config_trash_vacuum_and_export_nb_flows() {
             .unwrap();
     }
 
-    // With `--keep-snapshot-assets`: deletes only `pure_orphan`, preserves `snap_asset`
+    // With legacy `--keep-snapshot-assets`: deletes only `pure_orphan`, preserves `snap_asset`
     let vac_keep = parse_stdout_json(&run_nb(
         &["--json", "vacuum", "--keep-snapshot-assets"],
         Some(base),
@@ -825,10 +825,20 @@ fn config_trash_vacuum_and_export_nb_flows() {
     assert_eq!(vac_keep["deleted_assets"], json!(1));
     assert_eq!(vac_keep["vacuumed"], json!(true));
 
-    // Without `--keep-snapshot-assets`: deletes `snap_asset` too
-    let vac_all = parse_stdout_json(&run_nb(&["--json", "vacuum"], Some(base)));
-    assert_eq!(vac_all["deleted_assets"], json!(1));
-    assert_eq!(vac_all["vacuumed"], json!(true));
+    // Safe default preserves snapshot-referenced assets as well
+    let vac_default = parse_stdout_json(&run_nb(&["--json", "vacuum"], Some(base)));
+    assert_eq!(vac_default["keep_snapshot_assets"], json!(true));
+    assert_eq!(vac_default["deleted_assets"], json!(0));
+    assert_eq!(vac_default["vacuumed"], json!(true));
+
+    // Only explicit `--drop-snapshot-assets` deletes `snap_asset`
+    let vac_drop = parse_stdout_json(&run_nb(
+        &["--json", "vacuum", "--drop-snapshot-assets"],
+        Some(base),
+    ));
+    assert_eq!(vac_drop["keep_snapshot_assets"], json!(false));
+    assert_eq!(vac_drop["deleted_assets"], json!(1));
+    assert_eq!(vac_drop["vacuumed"], json!(true));
 
     // 4. `nb export nb` (full & subtree)
     let exported_nb = tmp.path().join("subtree_export.nb");

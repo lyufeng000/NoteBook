@@ -3,10 +3,8 @@ use std::fs;
 use std::path::Path;
 
 use crate::error::{CoreError, CoreResult};
-use crate::io::markdown::render_blocks_to_markdown;
-use crate::io::{
-    extension_for_mime, sanitize_filename, MarkdownExportOptions, StaticExportResult,
-};
+use crate::io::markdown::{encode_markdown_path_href, render_blocks_to_markdown};
+use crate::io::{extension_for_mime, sanitize_filename, MarkdownExportOptions, StaticExportResult};
 use crate::models::{Block, Page, PageTreeNode};
 use crate::repo::{collect_descendant_page_ids, extract_sha256_hashes};
 use crate::NotebookStore;
@@ -99,7 +97,8 @@ pub fn export_markdown(
         for hash in sorted_hashes {
             if let Ok(blob) = store.get_asset(&hash) {
                 let short = &hash[..8.min(hash.len())];
-                let filename = build_asset_export_filename(short, &blob.meta.filename, &blob.meta.mime);
+                let filename =
+                    build_asset_export_filename(short, &blob.meta.filename, &blob.meta.mime);
                 let out_path = assets_dir.join(&filename);
                 fs::write(&out_path, &blob.data)?;
                 total_bytes += blob.data.len() as u64;
@@ -122,7 +121,8 @@ pub fn export_markdown(
         let page_links: HashMap<String, (String, String)> = page_root_paths
             .iter()
             .map(|(pid, (name, target_rel))| {
-                let rel_href = compute_relative_posix(md_dir, target_rel);
+                let rel_href =
+                    encode_markdown_path_href(&compute_relative_posix(md_dir, target_rel));
                 (pid.clone(), (name.clone(), rel_href))
             })
             .collect();
@@ -130,7 +130,8 @@ pub fn export_markdown(
         let asset_hrefs: HashMap<String, String> = asset_rel_from_root
             .iter()
             .map(|(hash, target_rel)| {
-                let rel_href = compute_relative_posix(md_dir, target_rel);
+                let rel_href =
+                    encode_markdown_path_href(&compute_relative_posix(md_dir, target_rel));
                 (hash.clone(), rel_href)
             })
             .collect();
@@ -264,11 +265,20 @@ fn build_asset_export_filename(short_hash: &str, orig_name: &str, mime: &str) ->
             .and_then(|s| s.to_str())
             .map(sanitize_filename)
             .unwrap_or_else(|| "asset".to_string());
-        let ext = p
+        let raw_ext = p
             .extension()
             .and_then(|s| s.to_str())
             .filter(|e| !e.is_empty())
             .unwrap_or_else(|| extension_for_mime(mime));
+        let cleaned_ext: String = raw_ext
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .collect();
+        let ext = if cleaned_ext.is_empty() {
+            extension_for_mime(mime)
+        } else {
+            cleaned_ext.as_str()
+        };
         format!("{short_hash}_{stem}.{ext}")
     } else {
         format!("{short_hash}.{}", extension_for_mime(mime))

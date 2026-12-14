@@ -162,12 +162,18 @@ pub fn export_html(
             .unwrap_or(&[]);
         let rendered_blocks = render_blocks_html(blocks, &render_ctx);
         let hidden_attr = if idx == 0 { "" } else { " hidden" };
-        let width_cls = if page.full_width { " is-full-width" } else { "" };
+        let width_cls = if page.full_width {
+            " is-full-width"
+        } else {
+            ""
+        };
         let icon_inner = render_page_icon_inner(page.icon.as_deref(), None);
         let icon_html = if icon_inner.is_empty() {
             String::new()
         } else {
-            format!("<span class=\"nb-page-icon nb-icon-box\" aria-hidden=\"true\">{icon_inner}</span>")
+            format!(
+                "<span class=\"nb-page-icon nb-icon-box\" aria-hidden=\"true\">{icon_inner}</span>"
+            )
         };
 
         articles_html.push_str(&format!(
@@ -466,7 +472,12 @@ fn render_block_html(
             } else {
                 "ul"
             };
-            let items_html = render_list_html(&content, &block.plain_text, page_names);
+            let items_html = render_list_html(
+                &content,
+                &block.plain_text,
+                block.block_type == "ordered_list",
+                page_names,
+            );
             format!("<{tag} id=\"blk-{blk_id_attr}\" class=\"nb-list\">{items_html}</{tag}>")
         }
 
@@ -558,6 +569,10 @@ fn render_html_embed(blk_id_attr: &str, props: &Value, initial_theme: &str) -> S
         .and_then(Value::as_str)
         .unwrap_or("Interactive HTML");
     let raw_html = embed.get("html").and_then(Value::as_str).unwrap_or("");
+    let allow_external_cdn = embed
+        .get("allow_external_cdn")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let width_mode = embed
         .get("width_mode")
         .and_then(Value::as_str)
@@ -600,9 +615,9 @@ fn render_html_embed(blk_id_attr: &str, props: &Value, initial_theme: &str) -> S
         "nb-embed-wrap"
     };
 
-    let srcdoc = inject_export_iframe_bridge(raw_html, initial_theme);
+    let srcdoc = inject_export_iframe_bridge(raw_html, initial_theme, allow_external_cdn);
     format!(
-        "<section id=\"blk-{blk_id_attr}\" class=\"{wrap_cls}\" style=\"width:{width_pct}%\" data-height-mode=\"{}\"><div class=\"nb-embed-bar\"><span>{}</span><span class=\"nb-embed-meta\">{}% · {}</span></div><div class=\"nb-embed-stage\" style=\"{stage_style}\"><iframe class=\"nb-embed-iframe\" sandbox=\"allow-scripts\" srcdoc=\"{}\" title=\"{}\"></iframe></div></section>",
+        "<section id=\"blk-{blk_id_attr}\" class=\"{wrap_cls}\" style=\"width:{width_pct}%\" data-height-mode=\"{}\"><div class=\"nb-embed-bar\"><span>{}</span><span class=\"nb-embed-meta\">{}% · {}</span></div><div class=\"nb-embed-stage\" style=\"{stage_style}\"><iframe class=\"nb-embed-iframe\" sandbox=\"allow-scripts allow-forms allow-popups\" srcdoc=\"{}\" title=\"{}\"></iframe></div></section>",
         escape_html_attr(height_mode),
         escape_html(title),
         width_pct,
@@ -612,7 +627,174 @@ fn render_html_embed(blk_id_attr: &str, props: &Value, initial_theme: &str) -> S
     )
 }
 
-fn inject_export_iframe_bridge(raw_html: &str, theme: &str) -> String {
+const EMBED_OFFLINE_CSP: &str = "default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval' blob:; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; media-src data: blob:; connect-src 'none';";
+
+const EMBED_RESIZE_BRIDGE_SCRIPT: &str = r##"<script id="nb-host-resize-bridge">(function(){if(window.__nbExportResizeBridge)return;window.__nbExportResizeBridge=true;var lastH=-1;var raf=0;function report(){raf=0;try{var root=document.getElementById("nb-root")||document.body||document.documentElement;var body=document.body;var de=document.documentElement;var h=Math.ceil(Math.max(root.scrollHeight,body?body.scrollHeight:0,de?de.scrollHeight:0));if(h>0&&h!==lastH){lastH=h;window.parent.postMessage({type:"nb-html-embed-resize",height:h},"*");}}catch(_){}}function schedule(){if(!raf)raf=window.requestAnimationFrame?window.requestAnimationFrame(report):window.setTimeout(report,16);}if(typeof ResizeObserver!=="undefined"){var ro=new ResizeObserver(schedule);ro.observe(document.documentElement);if(document.body)ro.observe(document.body);}window.addEventListener("load",schedule);window.addEventListener("resize",schedule);document.addEventListener("DOMContentLoaded",schedule);schedule();})();</script>"##;
+
+#[derive(Debug, Clone)]
+enum HtmlScanToken {
+    Start { name: String, end: usize },
+    End { name: String, start: usize },
+}
+
+fn find_html_tag_end(html: &str, from: usize) -> Option<usize> {
+    let bytes = html.as_bytes();
+    let mut quote: Option<u8> = None;
+    let mut idx = from;
+    while idx < bytes.len() {
+        let b = bytes[idx];
+        if let Some(q) = quote {
+            if b == q {
+                quote = None;
+            }
+        } else if b == b'"' || b == b'\'' {
+            quote = Some(b);
+        } else if b == b'>' {
+            return Some(idx + 1);
+        }
+        idx += 1;
+    }
+    None
+}
+
+fn find_closing_raw_tag(html: &str, from: usize, name: &str) -> Option<usize> {
+    let lower = html[from..].to_ascii_lowercase();
+    let needle = format!("</{name}");
+    let bytes = lower.as_bytes();
+    let mut cursor = 0_usize;
+    while let Some(rel) = lower[cursor..].find(&needle) {
+        let pos = cursor + rel;
+        let after = pos + needle.len();
+        match bytes.get(after) {
+            None | Some(b'>') | Some(b'/') | Some(b' ') | Some(b'\t') | Some(b'\n')
+            | Some(b'\r') => {
+                return Some(from + pos);
+            }
+            _ => cursor = pos + 2,
+        }
+    }
+    None
+}
+
+/// Lightweight HTML tokenizer that ignores comments, declarations, attribute text, and the raw
+/// contents of script/style/textarea/title/iframe-like elements. Used only to locate real
+/// HEAD / closing BODY tags for safe metadata injection.
+fn scan_html_tokens(html: &str) -> Vec<HtmlScanToken> {
+    let bytes = html.as_bytes();
+    let len = bytes.len();
+    let mut tokens = Vec::new();
+    let mut i = 0_usize;
+    while i < len {
+        let Some(rel) = html[i..].find('<') else {
+            break;
+        };
+        i += rel;
+        if html[i..].starts_with("<!--") {
+            if let Some(end) = html[i + 4..].find("-->") {
+                i += 4 + end + 3;
+                continue;
+            }
+            break;
+        }
+        if html[i..].starts_with("<![CDATA[") {
+            if let Some(end) = html[i + 9..].find("]]>") {
+                i += 9 + end + 3;
+                continue;
+            }
+            break;
+        }
+        if html[i..].starts_with("<?") || html[i..].starts_with("<!") {
+            let Some(end) = find_html_tag_end(html, i + 2) else {
+                break;
+            };
+            i = end;
+            continue;
+        }
+        let closing = bytes.get(i + 1) == Some(&b'/');
+        let mut p = i + if closing { 2 } else { 1 };
+        if p >= len || !bytes[p].is_ascii_alphabetic() {
+            i += 1;
+            continue;
+        }
+        let name_start = p;
+        while p < len
+            && (bytes[p].is_ascii_alphanumeric() || matches!(bytes[p], b'-' | b':' | b'_'))
+        {
+            p += 1;
+        }
+        let name = html[name_start..p].to_ascii_lowercase();
+        let Some(end) = find_html_tag_end(html, p) else {
+            break;
+        };
+        if closing {
+            tokens.push(HtmlScanToken::End {
+                name: name.clone(),
+                start: i,
+            });
+        } else {
+            tokens.push(HtmlScanToken::Start {
+                name: name.clone(),
+                end,
+            });
+        }
+        i = end;
+        if !closing
+            && matches!(
+                name.as_str(),
+                "script"
+                    | "style"
+                    | "textarea"
+                    | "title"
+                    | "xmp"
+                    | "iframe"
+                    | "noembed"
+                    | "noframes"
+                    | "plaintext"
+            )
+        {
+            if name == "plaintext" {
+                break;
+            }
+            if let Some(pos) = find_closing_raw_tag(html, i, &name) {
+                i = pos;
+            } else {
+                break;
+            }
+        }
+    }
+    tokens
+}
+
+fn insert_resize_bridge(html: &str, script: &str) -> String {
+    let tokens = scan_html_tokens(html);
+    if let Some(tok) = tokens.iter().find_map(|t| match t {
+        HtmlScanToken::End { name, start, .. } if name == "body" => Some(*start),
+        _ => None,
+    }) {
+        let mut out = String::with_capacity(html.len() + script.len() + 2);
+        out.push_str(&html[..tok]);
+        out.push('\n');
+        out.push_str(script);
+        out.push('\n');
+        out.push_str(&html[tok..]);
+        return out;
+    }
+    if let Some(tok) = tokens.iter().rev().find_map(|t| match t {
+        HtmlScanToken::End { name, start, .. } if name == "html" => Some(*start),
+        _ => None,
+    }) {
+        let mut out = String::with_capacity(html.len() + script.len() + 2);
+        out.push_str(&html[..tok]);
+        out.push('\n');
+        out.push_str(script);
+        out.push('\n');
+        out.push_str(&html[tok..]);
+        return out;
+    }
+    format!("{html}\n{script}")
+}
+
+fn inject_export_iframe_bridge(raw_html: &str, theme: &str, allow_external_cdn: bool) -> String {
     let initial_vars = if theme == "dark" {
         "color-scheme:dark;--nb-bg:#0f172a;--nb-surface:#161b22;--nb-text:#f1f5f9;--nb-fg:#f1f5f9;--nb-muted:#94a3b8;--nb-border:rgba(148,163,184,0.24);--nb-accent:#60a5fa;"
     } else {
@@ -621,23 +803,53 @@ fn inject_export_iframe_bridge(raw_html: &str, theme: &str) -> String {
     let theme_style = format!(
         r#"<style id="nb-host-theme-vars">:root{{{initial_vars}}}:root[data-nb-theme="light"]{{color-scheme:light;--nb-bg:#ffffff;--nb-surface:#f8fafc;--nb-text:#0f172a;--nb-fg:#0f172a;--nb-muted:#475569;--nb-border:rgba(148,163,184,0.32);--nb-accent:#2563eb;}}:root[data-nb-theme="dark"]{{color-scheme:dark;--nb-bg:#0f172a;--nb-surface:#161b22;--nb-text:#f1f5f9;--nb-fg:#f1f5f9;--nb-muted:#94a3b8;--nb-border:rgba(148,163,184,0.24);--nb-accent:#60a5fa;}}</style><script id="nb-export-theme-bridge">(function(){{if(window.__nbExportThemeBridge)return;window.__nbExportThemeBridge=true;window.addEventListener("message",function(ev){{var m=ev&&ev.data;if(!m||typeof m!=="object"||m.type!=="nb:theme")return;if(m.theme==="light"||m.theme==="dark")document.documentElement.setAttribute("data-nb-theme",m.theme);if(m.tokens&&typeof m.tokens==="object"){{var st=document.documentElement.style;for(var k in m.tokens){{if(k.indexOf("--nb-")===0&&typeof m.tokens[k]==="string")st.setProperty(k,m.tokens[k]);}}}}}});}})();</script>"#
     );
+    let csp_meta = if allow_external_cdn {
+        String::new()
+    } else {
+        format!(r#"<meta http-equiv="Content-Security-Policy" content="{EMBED_OFFLINE_CSP}" />"#)
+    };
+    let head_payload = format!("{csp_meta}\n{theme_style}");
     let trimmed = raw_html.trim();
     if trimmed.is_empty() {
-        return format!("<!doctype html><html data-nb-theme=\"{theme}\"><head><meta charset=\"utf-8\"/>{theme_style}</head><body></body></html>");
+        return format!(
+            "<!doctype html><html data-nb-theme=\"{theme}\"><head><meta charset=\"utf-8\"/>{head_payload}</head><body>{EMBED_RESIZE_BRIDGE_SCRIPT}</body></html>"
+        );
     }
-    if let Some(pos) = trimmed.to_ascii_lowercase().find("<head") {
-        if let Some(gt_rel) = trimmed[pos..].find('>') {
-            let insert_at = pos + gt_rel + 1;
-            let mut out = String::with_capacity(trimmed.len() + theme_style.len() + 2);
-            out.push_str(&trimmed[..insert_at]);
-            out.push('\n');
-            out.push_str(&theme_style);
-            out.push_str(&trimmed[insert_at..]);
-            return out;
-        }
+    let with_resize = insert_resize_bridge(trimmed, EMBED_RESIZE_BRIDGE_SCRIPT);
+    let tokens = scan_html_tokens(&with_resize);
+    if let Some(head) = tokens.iter().find_map(|t| match t {
+        HtmlScanToken::Start { name, end, .. } if name == "head" => Some(*end),
+        _ => None,
+    }) {
+        let mut out = String::with_capacity(with_resize.len() + head_payload.len() + 4);
+        out.push_str(&with_resize[..head]);
+        out.push('\n');
+        out.push_str(&head_payload);
+        out.push('\n');
+        out.push_str(&with_resize[head..]);
+        return out;
+    }
+    if let Some(html_start) = tokens.iter().find_map(|t| match t {
+        HtmlScanToken::Start { name, end, .. } if name == "html" => Some(*end),
+        _ => None,
+    }) {
+        let head_block = format!("\n<head><meta charset=\"utf-8\"/>{head_payload}</head>");
+        let mut out = String::with_capacity(with_resize.len() + head_block.len());
+        out.push_str(&with_resize[..html_start]);
+        out.push_str(&head_block);
+        out.push_str(&with_resize[html_start..]);
+        return out;
+    }
+    if tokens
+        .iter()
+        .any(|t| matches!(t, HtmlScanToken::Start { name, .. } if name == "body"))
+    {
+        return format!(
+            "<!doctype html><html data-nb-theme=\"{theme}\"><head><meta charset=\"utf-8\"/>{head_payload}</head>{with_resize}</html>"
+        );
     }
     format!(
-        "<!doctype html><html data-nb-theme=\"{theme}\"><head><meta charset=\"utf-8\"/>{theme_style}</head><body>{trimmed}</body></html>"
+        "<!doctype html><html data-nb-theme=\"{theme}\"><head><meta charset=\"utf-8\"/>{head_payload}</head><body>{with_resize}</body></html>"
     )
 }
 
@@ -664,7 +876,9 @@ fn render_inline_html(
                     for mark in marks {
                         let mtype = mark.get("type").and_then(Value::as_str).unwrap_or("");
                         match mtype {
-                            "code" => piece = format!("<code class=\"nb-inline-code\">{piece}</code>"),
+                            "code" => {
+                                piece = format!("<code class=\"nb-inline-code\">{piece}</code>")
+                            }
                             "bold" => piece = format!("<strong>{piece}</strong>"),
                             "italic" => piece = format!("<em>{piece}</em>"),
                             "underline" => piece = format!("<u>{piece}</u>"),
@@ -711,7 +925,9 @@ fn render_inline_html(
                                             escape_html_attr(pid)
                                         );
                                     } else {
-                                        piece = format!("<span class=\"nb-link-broken\">{piece}</span>");
+                                        piece = format!(
+                                            "<span class=\"nb-link-broken\">{piece}</span>"
+                                        );
                                     }
                                 } else if let Some(safe_href) = sanitize_link_href(href) {
                                     piece = format!(
@@ -719,7 +935,8 @@ fn render_inline_html(
                                         escape_html_attr(safe_href)
                                     );
                                 } else {
-                                    piece = format!("<span class=\"nb-link-blocked\">{piece}</span>");
+                                    piece =
+                                        format!("<span class=\"nb-link-blocked\">{piece}</span>");
                                 }
                             }
                             _ => {}
@@ -756,38 +973,65 @@ fn render_inline_html(
     }
 }
 
-fn render_list_html(
-    content: &Value,
-    fallback: &str,
-    page_names: &HashMap<String, String>,
-) -> String {
-    let Some(arr) = content.as_array() else {
-        return fallback
-            .lines()
-            .map(|l| format!("<li>{}</li>", escape_html(l)))
-            .collect::<Vec<_>>()
-            .join("");
+fn render_list_node_html(node: &Value, page_names: &HashMap<String, String>) -> String {
+    let ordered = node.get("type").and_then(Value::as_str) == Some("orderedList");
+    let tag = if ordered { "ol" } else { "ul" };
+    let items = node.get("content").and_then(Value::as_array);
+    let inner = match items {
+        Some(list) => render_list_items_html(list, page_names),
+        None => String::new(),
     };
+    format!("<{tag} class=\"nb-list\">{inner}</{tag}>")
+}
+
+fn render_list_items_html(items: &[Value], page_names: &HashMap<String, String>) -> String {
     let mut out = String::new();
-    for item in arr {
+    for item in items {
         if item.get("type").and_then(Value::as_str) == Some("listItem") {
-            let inner = item
-                .get("content")
-                .and_then(Value::as_array)
-                .map(|children| {
-                    children
-                        .iter()
-                        .map(|c| {
-                            render_inline_html(
-                                c.get("content").unwrap_or(&Value::Null),
+            let mut inner = String::new();
+            let mut inline_buf = String::new();
+            if let Some(children) = item.get("content").and_then(Value::as_array) {
+                for child in children {
+                    match child.get("type").and_then(Value::as_str).unwrap_or("") {
+                        "bulletList" | "orderedList" => {
+                            if !inline_buf.is_empty() {
+                                inner.push_str(&inline_buf);
+                                inline_buf.clear();
+                            }
+                            inner.push_str(&render_list_node_html(child, page_names));
+                        }
+                        "text" => {
+                            let rendered = render_inline_html(
+                                &Value::Array(vec![child.clone()]),
                                 "",
                                 page_names,
-                            )
-                        })
-                        .collect::<Vec<_>>()
-                        .join(" ")
-                })
-                .unwrap_or_default();
+                            );
+                            if !rendered.is_empty() {
+                                if !inline_buf.is_empty() {
+                                    inline_buf.push(' ');
+                                }
+                                inline_buf.push_str(&rendered);
+                            }
+                        }
+                        _ => {
+                            let rendered = render_inline_html(
+                                child.get("content").unwrap_or(&Value::Null),
+                                "",
+                                page_names,
+                            );
+                            if !rendered.is_empty() {
+                                if !inline_buf.is_empty() {
+                                    inline_buf.push(' ');
+                                }
+                                inline_buf.push_str(&rendered);
+                            }
+                        }
+                    }
+                }
+            }
+            if !inline_buf.is_empty() {
+                inner.push_str(&inline_buf);
+            }
             out.push_str(&format!("<li>{inner}</li>"));
         } else {
             let inner = render_inline_html(&Value::Array(vec![item.clone()]), "", page_names);
@@ -797,6 +1041,24 @@ fn render_list_html(
         }
     }
     out
+}
+
+fn render_list_html(
+    content: &Value,
+    fallback: &str,
+    ordered: bool,
+    page_names: &HashMap<String, String>,
+) -> String {
+    let Some(arr) = content.as_array() else {
+        let tag = if ordered { "ol" } else { "ul" };
+        let items = fallback
+            .lines()
+            .map(|l| format!("<li>{}</li>", escape_html(l)))
+            .collect::<Vec<_>>()
+            .join("");
+        return format!("<{tag} class=\"nb-list\">{items}</{tag}>");
+    };
+    render_list_items_html(arr, page_names)
 }
 
 fn render_table_html(
@@ -1028,7 +1290,9 @@ fn format_bg_color_attrs(raw: Option<&str>) -> BgColorHtmlAttrs {
         },
         SanitizedBgColor::Custom(hex) => {
             let is_pastel = parse_hex_rgb(&hex)
-                .map(|(r, g, b)| rgb_to_hsl(r, g, b).2 >= 0.84 || relative_luminance(r, g, b) >= 0.76)
+                .map(|(r, g, b)| {
+                    rgb_to_hsl(r, g, b).2 >= 0.84 || relative_luminance(r, g, b) >= 0.76
+                })
                 .unwrap_or(false);
             let tone = if is_pastel { "pastel" } else { "vivid" };
             BgColorHtmlAttrs {
@@ -1172,9 +1436,7 @@ fn build_block_colors_css(cfg: &crate::config::BlockColorsConfig) -> String {
     if light_vars.is_empty() && dark_vars.is_empty() {
         return String::new();
     }
-    format!(
-        "\n:root {{{light_vars}}}\n:root[data-nb-theme=\"dark\"] {{{dark_vars}}}\n"
-    )
+    format!("\n:root {{{light_vars}}}\n:root[data-nb-theme=\"dark\"] {{{dark_vars}}}\n")
 }
 
 fn sanitize_link_href(raw: &str) -> Option<&str> {
@@ -1268,9 +1530,7 @@ fn escape_html(s: &str) -> String {
 }
 
 fn escape_html_attr(s: &str) -> String {
-    escape_html(s)
-        .replace('"', "&quot;")
-        .replace('\'', "&#39;")
+    escape_html(s).replace('"', "&quot;").replace('\'', "&#39;")
 }
 
 const STATIC_EXPORT_FAVICON_DATA_URI: &str = "data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20viewBox='0%200%20256%20256'%3E%3Crect%20x='0'%20y='0'%20width='256'%20height='256'%20rx='56'%20fill='%23161922'/%3E%3Cg%20transform='translate(35.84%2034.84)%20scale(0.72)'%3E%3Cpath%20fill='%2360A5FA'%20d='M%2024%2052.45%20A%203.5%203.5%200%200%201%2029.97%2049.97%20L%20212.03%20232.03%20A%203.5%203.5%200%200%201%20209.55%20238%20L%20173.24%20238%20A%203%203%200%200%201%20171.12%20237.12%20L%2075.12%20141.12%20A%203%203%200%200%200%2070%20143.24%20L%2070%20233%20A%205%205%200%200%201%2065%20238%20L%2036%20238%20A%2012%2012%200%200%201%2024%20226%20Z'/%3E%3Cpath%20fill='%23FFFFFF'%20d='M%20232%20203.55%20A%203.5%203.5%200%200%201%20226.03%20206.03%20L%2043.97%2023.97%20A%203.5%203.5%200%200%201%2046.45%2018%20L%2082.76%2018%20A%203%203%200%200%201%2084.88%2018.88%20L%20180.88%20114.88%20A%203%203%200%200%200%20186%20112.76%20L%20186%2023%20A%205%205%200%200%201%20191%2018%20L%20220%2018%20A%2012%2012%200%200%201%20232%2030%20Z'/%3E%3C/g%3E%3C/svg%3E";

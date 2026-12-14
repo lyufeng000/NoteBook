@@ -1,8 +1,8 @@
-import { useEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
 import { createPortal } from 'react-dom'
 import CodeBlockLowlight from '@tiptap/extension-code-block-lowlight'
 import { NodeViewContent, NodeViewWrapper, ReactNodeViewRenderer, type NodeViewProps } from '@tiptap/react'
-import { Plugin, PluginKey } from '@tiptap/pm/state'
+import { Plugin, PluginKey, TextSelection } from '@tiptap/pm/state'
 import { common, createLowlight } from 'lowlight'
 import { Check, Copy, Hash, Palette, WrapText } from 'lucide-react'
 import { isCustomHexColor, isPastelHex } from '@/lib/colors'
@@ -17,6 +17,16 @@ import {
   AdaptiveGlassSelect,
   FloatingGlassSurface,
 } from '../FloatingGlassSurface'
+import { computeCodeBlockIndent } from './codeBlockIndent'
+import { LineHeightCache } from './codeBlockMetrics'
+
+export { computeCodeBlockIndent } from './codeBlockIndent'
+export type {
+  CodeBlockIndentDirection,
+  CodeBlockIndentOptions,
+  CodeBlockIndentResult,
+  CodeBlockTextEdit,
+} from './codeBlockIndent'
 
 export const nbLowlight = createLowlight(common)
 const codeBlockDefaultsPluginKey = new PluginKey('nbCodeBlockDefaults')
@@ -56,6 +66,12 @@ function CodeBlockNodeView({ node, updateAttributes, editor }: NodeViewProps) {
   const [colorCoords, setColorCoords] = useState<{ x: number; y: number } | null>(null)
   const colorBtnWrapRef = useRef<HTMLDivElement>(null)
   const colorPopoverRef = useRef<HTMLDivElement>(null)
+  const preRef = useRef<HTMLPreElement>(null)
+  const [wrappedLineHeights, setWrappedLineHeights] = useState<number[] | null>(null)
+  const lineHeightCacheRef = useRef<LineHeightCache | null>(null)
+  const publishedLineHeightsRef = useRef<number[] | null>(null)
+  const measureFrameRef = useRef<number | null>(null)
+  const previousFontConfigRef = useRef<string | null>(null)
 
   const language = String(node.attrs.language || ctx.config.editor.default_code_language || 'plaintext')
   const showLineNumbers =
@@ -102,10 +118,170 @@ function CodeBlockNodeView({ node, updateAttributes, editor }: NodeViewProps) {
     }
   }, [colorPickerOpen])
 
-  const lineCount = useMemo(() => {
+  const codeLines = useMemo(() => {
     const text = node.textContent || ''
-    return Math.max(1, text.split('\n').length)
+    return text.split('\n')
   }, [node.textContent])
+  const lineCount = Math.max(1, codeLines.length)
+
+  useLayoutEffect(() => {
+    const publishLineHeights = (next: number[] | null) => {
+      const prev = publishedLineHeightsRef.current
+      const unchanged =
+        prev === next ||
+        (prev !== null &&
+          next !== null &&
+          prev.length === next.length &&
+          prev.every((height, index) => height === next[index]))
+      if (!unchanged) {
+        publishedLineHeightsRef.current = next
+        setWrappedLineHeights(next)
+      }
+    }
+
+    const fontConfigKey = `${ctx.config.appearance.code_font_size}|${ctx.config.appearance.code_font_family}`
+    const fontConfigChanged =
+      previousFontConfigRef.current !== null && previousFontConfigRef.current !== fontConfigKey
+    previousFontConfigRef.current = fontConfigKey
+
+    if (!showLineNumbers || !wrap) {
+      publishLineHeights(null)
+      return
+    }
+    const pre = preRef.current
+    if (!pre) {
+      publishLineHeights(null)
+      return
+    }
+
+    const cache = (lineHeightCacheRef.current ??= new LineHeightCache())
+    let disposed = false
+
+    const measure = () => {
+      const codeEl = pre.querySelector<HTMLElement>('code') ?? pre
+      const rectWidth = codeEl.getBoundingClientRect().width
+      const contentWidth = rectWidth > 0 ? rectWidth : codeEl.clientWidth
+      if (contentWidth <= 0) return
+
+      const cs = window.getComputedStyle(codeEl)
+      const parsedLh = Number.parseFloat(cs.lineHeight)
+      const baseLineH = Number.isFinite(parsedLh) && parsedLh > 0
+        ? Math.round(parsedLh)
+        : Math.round(ctx.config.appearance.code_font_size * 1.62)
+      const signature = [
+        contentWidth,
+        baseLineH,
+        cs.fontFamily,
+        cs.fontSize,
+        cs.lineHeight,
+        cs.fontWeight,
+        cs.fontStyle,
+        cs.letterSpacing,
+        cs.wordSpacing,
+        cs.tabSize,
+        cs.fontStretch,
+        cs.fontKerning,
+        cs.fontFeatureSettings,
+        cs.fontVariantLigatures,
+        cs.textTransform,
+        cs.textRendering,
+      ].join('\u001f')
+
+      // A width or computed-font change invalidates every cached line height.
+      const { missing } = cache.resolve(codeLines, signature)
+      if (missing.length > 0) {
+        const measurer = document.createElement('div')
+        measurer.setAttribute('aria-hidden', 'true')
+        const ms = measurer.style
+        ms.position = 'fixed'
+        ms.visibility = 'hidden'
+        ms.pointerEvents = 'none'
+        ms.top = '-99999px'
+        ms.left = '-99999px'
+        ms.boxSizing = 'border-box'
+        ms.width = `${contentWidth}px`
+        ms.whiteSpace = 'pre-wrap'
+        ms.wordBreak = 'break-word'
+        ms.overflowWrap = 'break-word'
+        ms.fontFamily = cs.fontFamily
+        ms.fontSize = cs.fontSize
+        ms.lineHeight = cs.lineHeight
+        ms.fontWeight = cs.fontWeight
+        ms.fontStyle = cs.fontStyle
+        ms.letterSpacing = cs.letterSpacing
+        ms.wordSpacing = cs.wordSpacing
+        ms.tabSize = cs.tabSize
+        ms.fontStretch = cs.fontStretch
+        ms.fontKerning = cs.fontKerning
+        ms.fontFeatureSettings = cs.fontFeatureSettings
+        ms.fontVariantLigatures = cs.fontVariantLigatures
+        ms.textTransform = cs.textTransform
+        ms.textRendering = cs.textRendering
+
+        // Build DOM only for distinct lines missing from the cache.
+        const lineDivs = missing.map((line) => {
+          const div = document.createElement('div')
+          div.textContent = line.length > 0 ? line : '\u200b'
+          measurer.appendChild(div)
+          return div
+        })
+
+        document.body.appendChild(measurer)
+        try {
+          for (let i = 0; i < missing.length; i += 1) {
+            const height = Math.max(baseLineH, Math.round(lineDivs[i].getBoundingClientRect().height))
+            cache.record(missing[i], height)
+          }
+        } finally {
+          measurer.remove()
+        }
+      }
+
+      cache.prune(codeLines)
+      const next = codeLines.map((line) => cache.get(line) ?? baseLineH)
+      publishLineHeights(next)
+    }
+
+    const scheduleMeasure = (invalidateCache = false) => {
+      if (invalidateCache) cache.reset()
+      if (measureFrameRef.current !== null) return
+      measureFrameRef.current = window.requestAnimationFrame(() => {
+        measureFrameRef.current = null
+        if (!disposed) measure()
+      })
+    }
+
+    measure()
+
+    const observer = typeof ResizeObserver !== 'undefined'
+      ? new ResizeObserver(() => scheduleMeasure())
+      : null
+    observer?.observe(pre)
+
+    const onFontsLoadingDone = () => scheduleMeasure(true)
+    const fonts = typeof document !== 'undefined' ? document.fonts : undefined
+    fonts?.addEventListener('loadingdone', onFontsLoadingDone)
+
+    // The app applies root CSS variables in a passive effect, after child layout effects.
+    // Re-check on the next frame so a font setting change always remeasures with the new metrics.
+    if (fontConfigChanged) scheduleMeasure()
+
+    return () => {
+      disposed = true
+      observer?.disconnect()
+      fonts?.removeEventListener('loadingdone', onFontsLoadingDone)
+      if (measureFrameRef.current !== null) {
+        window.cancelAnimationFrame(measureFrameRef.current)
+        measureFrameRef.current = null
+      }
+    }
+  }, [
+    showLineNumbers,
+    wrap,
+    codeLines,
+    ctx.config.appearance.code_font_size,
+    ctx.config.appearance.code_font_family,
+  ])
 
   const handleCopy = async () => {
     try {
@@ -205,14 +381,21 @@ function CodeBlockNodeView({ node, updateAttributes, editor }: NodeViewProps) {
       <div className="nb-code-block-body">
         {showLineNumbers && (
           <div className="nb-code-gutter" aria-hidden="true" contentEditable={false}>
-            {Array.from({ length: lineCount }, (_, idx) => (
-              <span key={idx} className="nb-code-line-no">
-                {idx + 1}
-              </span>
-            ))}
+            {Array.from({ length: lineCount }, (_, idx) => {
+              const lineH = wrap && wrappedLineHeights?.[idx] ? wrappedLineHeights[idx] : undefined
+              return (
+                <span
+                  key={idx}
+                  className="nb-code-line-no"
+                  style={lineH ? { height: `${lineH}px` } : undefined}
+                >
+                  {idx + 1}
+                </span>
+              )
+            })}
           </div>
         )}
-        <pre className="nb-code-pre">
+        <pre ref={preRef} className="nb-code-pre">
           <NodeViewContent as="code" className={`language-${language}`} />
         </pre>
       </div>
@@ -333,15 +516,125 @@ export const NbCodeBlock = CodeBlockLowlight.extend({
   },
 
   addKeyboardShortcuts() {
+    const parentShortcuts = this.parent?.() ?? {}
+    const blockTypeName = this.name
+
+    const handleCodeBlockEnter = (editor: Parameters<NonNullable<typeof parentShortcuts.Enter>>[0]['editor']) => {
+      const { selection, schema } = editor.state
+      const { $from, $to } = selection
+      if ($from.parent.type.name !== blockTypeName || !$from.sameParent($to)) {
+        return false
+      }
+
+      const blockText = $from.parent.textContent
+      const fromOffset = $from.parentOffset
+      const toOffset = $to.parentOffset
+
+      // Preserve triple-Enter at end of block to exit back into body paragraph
+      if (selection.empty && fromOffset === blockText.length && blockText.endsWith('\n\n')) {
+        return parentShortcuts.Enter?.({ editor }) ?? false
+      }
+
+      const lineStart = fromOffset <= 0 ? 0 : blockText.lastIndexOf('\n', fromOffset - 1) + 1
+      const lineEndIdx = blockText.indexOf('\n', toOffset)
+      const lineEnd = lineEndIdx === -1 ? blockText.length : lineEndIdx
+
+      const textBeforeCursor = blockText.slice(lineStart, fromOffset)
+      const textAfterCursor = blockText.slice(toOffset, lineEnd)
+      const baseIndent = textBeforeCursor.match(/^[ \t]*/)?.[0] ?? ''
+      const indentUnit = ' '.repeat(codeBlockRuntimeConfig.tabSize)
+
+      const trimmedBefore = textBeforeCursor.trimEnd()
+      const trimmedAfter = textAfterCursor.trimStart()
+      const leadingSpacesAfter = textAfterCursor.length - trimmedAfter.length
+
+      const lastChar = trimmedBefore.slice(-1)
+      const nextChar = trimmedAfter.slice(0, 1)
+      const isBracketPair =
+        (lastChar === '{' && nextChar === '}') ||
+        (lastChar === '[' && nextChar === ']') ||
+        (lastChar === '(' && nextChar === ')')
+
+      const trimmedLineStart = textBeforeCursor.trimStart()
+      const isCommentLine =
+        trimmedLineStart.startsWith('//') ||
+        trimmedLineStart.startsWith('#') ||
+        trimmedLineStart.startsWith('*')
+      const opensBlock =
+        !isCommentLine &&
+        (lastChar === '{' || lastChar === '[' || lastChar === '(' || lastChar === ':')
+
+      const tr = editor.state.tr
+      if (isBracketPair) {
+        const insert = `\n${baseIndent}${indentUnit}\n${baseIndent}`
+        tr.replaceWith(selection.from, selection.to + leadingSpacesAfter, schema.text(insert))
+        const caretPos = selection.from + 1 + baseIndent.length + indentUnit.length
+        tr.setSelection(TextSelection.create(tr.doc, caretPos))
+      } else {
+        const nextIndent = opensBlock ? `${baseIndent}${indentUnit}` : baseIndent
+        const insert = `\n${nextIndent}`
+        tr.replaceWith(selection.from, selection.to, schema.text(insert))
+        tr.setSelection(TextSelection.create(tr.doc, selection.from + insert.length))
+      }
+
+      editor.view.dispatch(tr.scrollIntoView())
+      return true
+    }
+
+    const adjustCodeBlockIndent = (
+      editor: Parameters<NonNullable<typeof parentShortcuts.Tab>>[0]['editor'],
+      direction: 'indent' | 'outdent'
+    ) => {
+      const { selection, schema } = editor.state
+      const { $from, $to } = selection
+      if ($from.parent.type.name !== blockTypeName || !$from.sameParent($to)) {
+        return false
+      }
+
+      const blockStart = $from.start()
+      const result = computeCodeBlockIndent({
+        text: $from.parent.textContent,
+        from: $from.parentOffset,
+        to: $to.parentOffset,
+        direction,
+        tabSize: codeBlockRuntimeConfig.tabSize,
+        backward: selection.anchor > selection.head,
+      })
+      if (!result.changed) return true
+
+      const tr = editor.state.tr
+      // Apply back-to-front so every edit address remains in original block coordinates.
+      for (let i = result.edits.length - 1; i >= 0; i -= 1) {
+        const edit = result.edits[i]
+        const editFrom = blockStart + edit.from
+        const editTo = blockStart + edit.to
+        if (editTo > editFrom) {
+          if (edit.insert.length > 0) {
+            tr.replaceWith(editFrom, editTo, schema.text(edit.insert))
+          } else {
+            tr.delete(editFrom, editTo)
+          }
+        } else if (edit.insert.length > 0) {
+          tr.insert(editFrom, schema.text(edit.insert))
+        }
+      }
+
+      const fromPos = blockStart + result.selection.from
+      const toPos = blockStart + result.selection.to
+      const anchorPos = result.selection.backward ? toPos : fromPos
+      const headPos = result.selection.backward ? fromPos : toPos
+      tr.setSelection(TextSelection.create(tr.doc, anchorPos, headPos))
+      editor.view.dispatch(tr.scrollIntoView())
+      return true
+    }
+
     return {
-      ...this.parent?.(),
-      Tab: ({ editor }) => {
-        if (!editor.isActive('codeBlock')) return false
-        const indent = ' '.repeat(codeBlockRuntimeConfig.tabSize)
-        return editor.commands.insertContent(indent)
-      },
+      ...parentShortcuts,
+      Enter: ({ editor }) => handleCodeBlockEnter(editor),
+      Tab: ({ editor }) => adjustCodeBlockIndent(editor, 'indent'),
+      'Shift-Tab': ({ editor }) => adjustCodeBlockIndent(editor, 'outdent'),
       'Mod-Enter': ({ editor }) => {
-        if (!editor.isActive('codeBlock')) return false
+        if (!editor.isActive(blockTypeName)) return false
         return editor.commands.exitCode()
       },
     }

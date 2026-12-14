@@ -9,7 +9,7 @@ use std::process::ExitCode;
 use clap::Parser;
 
 use crate::cli::{Cli, Command};
-use crate::error::{CliResult, EXIT_OK};
+use crate::error::{CliError, CliResult, EXIT_OK};
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
@@ -33,6 +33,7 @@ fn main() -> ExitCode {
 }
 
 fn dispatch(cli: &Cli) -> CliResult<()> {
+    cli.validate_db_overrides().map_err(CliError::Validation)?;
     let base_dir = cli.base_dir.clone();
     let json = cli.json;
 

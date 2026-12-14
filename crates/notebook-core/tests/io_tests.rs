@@ -26,10 +26,7 @@ fn notion_hex_id_stripper_handles_valid_and_normal_names() {
         strip_notion_hex_id("Linear_Algebra_a1b2c3d4e5f678901234567890abcdef"),
         "Linear_Algebra"
     );
-    assert_eq!(
-        strip_notion_hex_id("普通页面 2026"),
-        "普通页面 2026"
-    );
+    assert_eq!(strip_notion_hex_id("普通页面 2026"), "普通页面 2026");
 }
 
 #[test]
@@ -90,8 +87,11 @@ def grad(f, x):
 ```
 "#;
 
-        zip.start_file("Export-root/考研数学 11112222333344445555666677778888.md", opt)
-            .unwrap();
+        zip.start_file(
+            "Export-root/考研数学 11112222333344445555666677778888.md",
+            opt,
+        )
+        .unwrap();
         zip.write_all(root_md.as_bytes()).unwrap();
 
         zip.start_file(
@@ -157,12 +157,14 @@ def grad(f, x):
     // Internal .md links rewritten to child_page.id (both inline link and standalone subpage_link)!
     assert!(root_blocks.iter().any(|b| {
         b.block_type == "subpage_link"
-            && b.props_value().get("target_page_id").and_then(|v| v.as_str())
+            && b.props_value()
+                .get("target_page_id")
+                .and_then(|v| v.as_str())
                 == Some(child_page.id.as_str())
     }));
-    assert!(root_blocks
-        .iter()
-        .any(|b| b.content_json.contains(&format!("nb-page://{}", child_page.id))));
+    assert!(root_blocks.iter().any(|b| b
+        .content_json
+        .contains(&format!("nb-page://{}", child_page.id))));
 
     // Child page image packed into `asset_blobs` (SHA-256 deduplicated) & code block preserved!
     let child_blocks = store.get_page_blocks(&child_page.id).unwrap();
@@ -285,25 +287,36 @@ $$
         .find(|b| b.block_type == "callout")
         .unwrap();
     assert_eq!(
-        callout.props_value().get("bg_color").and_then(|v| v.as_str()),
+        callout
+            .props_value()
+            .get("bg_color")
+            .and_then(|v| v.as_str()),
         Some("yellow")
     );
     assert_eq!(
-        callout.props_value().get("collapsed").and_then(|v| v.as_bool()),
+        callout
+            .props_value()
+            .get("collapsed")
+            .and_then(|v| v.as_bool()),
         Some(true)
     );
-    assert!(la_blocks
-        .iter()
-        .any(|b| b.content_json.contains(&format!("nb-page://{}", p_eigen.id))));
+    assert!(la_blocks.iter().any(|b| b
+        .content_json
+        .contains(&format!("nb-page://{}", p_eigen.id))));
     assert!(la_blocks.iter().any(|b| {
         b.block_type == "subpage_link"
-            && b.props_value().get("target_page_id").and_then(|v| v.as_str())
+            && b.props_value()
+                .get("target_page_id")
+                .and_then(|v| v.as_str())
                 == Some(p_eigen.id.as_str())
     }));
 
     // Embedded `![[eigen.png]]` resolved from vault `attachments/` directory & table with `|A|` math preserved!
     let eigen_blocks = store.get_page_blocks(&p_eigen.id).unwrap();
-    let img = eigen_blocks.iter().find(|b| b.block_type == "image").unwrap();
+    let img = eigen_blocks
+        .iter()
+        .find(|b| b.block_type == "image")
+        .unwrap();
     let hash = img
         .props_value()
         .get("asset_hash")
@@ -311,7 +324,10 @@ $$
         .unwrap()
         .to_string();
     assert_eq!(store.get_asset(&hash).unwrap().data, img_bytes);
-    let tbl = eigen_blocks.iter().find(|b| b.block_type == "table").unwrap();
+    let tbl = eigen_blocks
+        .iter()
+        .find(|b| b.block_type == "table")
+        .unwrap();
     assert!(tbl.plain_text.contains("|A|"));
 }
 
@@ -433,7 +449,10 @@ fn import_external_nb_remaps_all_ids_rewrites_internal_links_and_dedups_assets()
     assert_eq!(imp1.imported_assets, 1);
 
     let new_root_id = imp1.root_page_ids[0].clone();
-    assert_ne!(new_root_id, orig_parent_id, "page_id must be freshly remapped");
+    assert_ne!(
+        new_root_id, orig_parent_id,
+        "page_id must be freshly remapped"
+    );
     let new_root = dest.get_page(&new_root_id).unwrap();
     assert_eq!(new_root.parent_id.as_deref(), Some(host_page.id.as_str()));
     assert!(new_root.full_width);
@@ -443,8 +462,14 @@ fn import_external_nb_remaps_all_ids_rewrites_internal_links_and_dedups_assets()
 
     // Internal links inside imported blocks must point to `new_child.id`, NOT `orig_child_id`!
     let blocks = dest.get_page_blocks(&new_root.id).unwrap();
-    assert!(!blocks.iter().any(|b| b.id == "bk_orig_link"), "block_id must be remapped");
-    let link_blk = blocks.iter().find(|b| b.block_type == "subpage_link").unwrap();
+    assert!(
+        !blocks.iter().any(|b| b.id == "bk_orig_link"),
+        "block_id must be remapped"
+    );
+    let link_blk = blocks
+        .iter()
+        .find(|b| b.block_type == "subpage_link")
+        .unwrap();
     assert_eq!(
         link_blk
             .props_value()
@@ -505,7 +530,9 @@ fn export_markdown_and_standalone_offline_html_preserve_all_blocks_assets_and_em
         .unwrap();
 
     let png = b"\x89PNG\r\n\x1a\nSIGNAL_SPECTRUM_BYTES";
-    let asset = store.put_asset(png, "image/png", Some("spectrum.png")).unwrap();
+    let asset = store
+        .put_asset(png, "image/png", Some("spectrum.png"))
+        .unwrap();
     let html_tpl = store
         .generate_html_template(&HtmlTemplateRequest {
             title: Some("正弦波演示".into()),
@@ -629,7 +656,9 @@ fn export_markdown_and_standalone_offline_html_preserve_all_blocks_assets_and_em
 
     let html_content = fs::read_to_string(&html_file).unwrap();
     assert!(html_content.contains("<!DOCTYPE html>"));
-    assert!(html_content.contains(r#"<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,"#));
+    assert!(
+        html_content.contains(r#"<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,"#)
+    );
     assert!(html_content.contains("fill='%23161922'"));
     assert!(html_content.contains("fill='%2360A5FA'"));
     assert!(html_content.contains(r#"<span class="nb-brand"><svg class="nb-brand-mark""#));
@@ -639,7 +668,7 @@ fn export_markdown_and_standalone_offline_html_preserve_all_blocks_assets_and_em
     assert!(html_content.contains("<details id=\"blk-bk_th\""));
     assert!(html_content.contains("data-latex="));
     assert!(html_content.contains("data:image/png;base64,"));
-    assert!(html_content.contains(r#"sandbox="allow-scripts""#));
+    assert!(html_content.contains(r#"sandbox="allow-scripts allow-forms allow-popups""#));
     assert!(html_content.contains("srcdoc="));
     assert!(!html_content.contains("allow-same-origin"));
 }
@@ -741,7 +770,10 @@ fn stress_benchmark_100kb_math_note_zero_data_loss() {
         .count();
     assert_eq!(math_block_count, 200, "Zero math_blocks lost");
     assert_eq!(table_block_count, 40, "Zero tables lost");
-    assert_eq!(h4_toggle_count, 40, "All 40 4th-level nested toggle headings preserved");
+    assert_eq!(
+        h4_toggle_count, 40,
+        "All 40 4th-level nested toggle headings preserved"
+    );
 
     // 2. Measure lazy-load open (all 10 top-level H1 toggle headings collapsed -> loads only roots!).
     let t_lazy = Instant::now();
@@ -812,7 +844,10 @@ fn stress_benchmark_100kb_math_note_zero_data_loss() {
     // Sanity upper bounds ensuring snappy local performance.
     assert!(lazy_ms < 200, "Lazy open took too long: {lazy_ms}ms");
     assert!(fts_ms < 500, "FTS5 search took too long: {fts_ms}ms");
-    assert!(inpage_ms < 500, "In-page search took too long: {inpage_ms}ms");
+    assert!(
+        inpage_ms < 500,
+        "In-page search took too long: {inpage_ms}ms"
+    );
 }
 
 #[test]
@@ -1058,8 +1093,9 @@ fn export_html_renders_safe_http_icons_as_square_img_and_blocks_dangerous_icon_s
                     parent_block_id: None,
                     block_type: "subpage_link".into(),
                     sort_order: 1000.0,
-                    props_json: json!({ "target_page_id": p_http.id, "target_page_name": p_http.name })
-                        .to_string(),
+                    props_json:
+                        json!({ "target_page_id": p_http.id, "target_page_name": p_http.name })
+                            .to_string(),
                     content_json: json!([{ "type": "text", "text": "HTTP子页面" }]).to_string(),
                     plain_text: None,
                 },
@@ -1078,8 +1114,9 @@ fn export_html_renders_safe_http_icons_as_square_img_and_blocks_dangerous_icon_s
                     parent_block_id: None,
                     block_type: "subpage_link".into(),
                     sort_order: 3000.0,
-                    props_json: json!({ "target_page_id": p_data.id, "target_page_name": p_data.name })
-                        .to_string(),
+                    props_json:
+                        json!({ "target_page_id": p_data.id, "target_page_name": p_data.name })
+                            .to_string(),
                     content_json: json!([{ "type": "text", "text": "Data协议页" }]).to_string(),
                     plain_text: None,
                 },
@@ -1272,7 +1309,9 @@ fn export_html_preserves_custom_highlight_and_block_bg_colors() {
         "Exported HTML quote should use symmetric border-radius + ::before left bar"
     );
     assert!(
-        html.contains(r#"<mark class="nb-mark" style="background-color:rgba(16, 185, 129, 0.34)">"#),
+        html.contains(
+            r#"<mark class="nb-mark" style="background-color:rgba(16, 185, 129, 0.34)">"#
+        ),
         "Custom highlight background color should be preserved on <mark>"
     );
     assert!(
@@ -1280,11 +1319,15 @@ fn export_html_preserves_custom_highlight_and_block_bg_colors() {
         "Custom text color should be preserved on <span>"
     );
     assert!(
-        html.contains(r#"class="nb-callout nb-bg-custom" data-bg-tone="vivid" style="--nb-custom-bg:#8b5cf6""#),
+        html.contains(
+            r#"class="nb-callout nb-bg-custom" data-bg-tone="vivid" style="--nb-custom-bg:#8b5cf6""#
+        ),
         "Custom vivid callout hex bg_color should export cleanly"
     );
     assert!(
-        html.contains(r#"class="nb-quote nb-bg-custom" data-bg-tone="pastel" style="--nb-custom-bg:#fef08a""#),
+        html.contains(
+            r#"class="nb-quote nb-bg-custom" data-bg-tone="pastel" style="--nb-custom-bg:#fef08a""#
+        ),
         "Custom pastel quote hex bg_color should export cleanly"
     );
     assert!(

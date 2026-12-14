@@ -12,7 +12,7 @@ use notebook_core::{
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
 use tauri::ipc::{InvokeBody, Request};
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_dialog::{DialogExt, FilePath};
 use tauri_plugin_updater::UpdaterExt;
 
@@ -602,6 +602,55 @@ pub fn get_page(
     })
 }
 
+/// Apply a page metadata update and optional move through one atomic core transaction.
+fn apply_update_page(store: &mut NotebookStore, params: UpdatePageParams) -> Result<Page, String> {
+    let need_move = params.group_id.is_some() || params.parent_id.is_some();
+    let need_meta = params.name.is_some()
+        || params.icon.is_some()
+        || params.full_width.is_some()
+        || params.sort_order.is_some();
+    if !need_move && !need_meta {
+        // Preserve the historical command contract: an empty patch is a pure read (no version bump).
+        return store.get_page(&params.id).map_err(map_err);
+    }
+    let move_input = if need_move {
+        // Read-only lookup for filling target defaults (current group / parent).
+        let existing = store.get_page(&params.id).map_err(map_err)?;
+        Some(MovePageInput {
+            page_id: params.id.clone(),
+            target_group_id: params
+                .group_id
+                .clone()
+                .unwrap_or_else(|| existing.group_id.clone()),
+            target_parent_id: match params.parent_id.clone() {
+                Some(explicit) => explicit,
+                None => existing.parent_id.clone(),
+            },
+            sort_order: params.sort_order,
+        })
+    } else {
+        None
+    };
+
+    let meta = UpdatePageInput {
+        name: params.name.clone(),
+        icon: params.icon.clone(),
+        full_width: params.full_width,
+        sort_order: if need_move { None } else { params.sort_order },
+        expected_version: None,
+    };
+
+    // One core transaction validates every metadata and move constraint before writing, so a
+    // failure never leaves a moved page with partially applied metadata (or vice versa).
+    notebook_core::repo::pages::update_page_with_move(
+        store.db_mut().conn_mut(),
+        &params.id,
+        meta,
+        move_input,
+    )
+    .map_err(map_err)
+}
+
 #[tauri::command]
 pub fn update_page(state: State<'_, AppState>, request: Request<'_>) -> Result<Page, String> {
     let params: UpdatePageParams = match request.body() {
@@ -613,45 +662,7 @@ pub fn update_page(state: State<'_, AppState>, request: Request<'_>) -> Result<P
     };
 
     with_store(&state, |store| {
-        let mut page = store.get_page(&params.id).map_err(map_err)?;
-
-        let need_move = params.group_id.is_some() || params.parent_id.is_some();
-        if need_move {
-            let target_group_id = params.group_id.unwrap_or_else(|| page.group_id.clone());
-            let target_parent_id = match params.parent_id {
-                Some(explicit) => explicit,
-                None => page.parent_id.clone(),
-            };
-            page = store
-                .move_page(MovePageInput {
-                    page_id: params.id.clone(),
-                    target_group_id,
-                    target_parent_id,
-                    sort_order: params.sort_order,
-                })
-                .map_err(map_err)?;
-        }
-
-        let need_meta = params.name.is_some()
-            || params.icon.is_some()
-            || params.full_width.is_some()
-            || (!need_move && params.sort_order.is_some());
-
-        if need_meta {
-            page = store
-                .update_page(
-                    &params.id,
-                    UpdatePageInput {
-                        name: params.name,
-                        icon: params.icon,
-                        full_width: params.full_width,
-                        sort_order: if need_move { None } else { params.sort_order },
-                        expected_version: None,
-                    },
-                )
-                .map_err(map_err)?;
-        }
-
+        let page = apply_update_page(store, params)?;
         state.record_page_state(&page.id, page.version, page.updated_at);
         Ok(page)
     })
@@ -1507,15 +1518,61 @@ pub async fn install_update(app: AppHandle, state: State<'_, AppState>) -> Resul
         Some("正在安装新版本并重启 NoteBook…".into()),
     );
 
-    update.install(&bytes).map_err(|err| {
-        let msg = format!("[UPDATE_ERROR] 安装更新失败: {err}");
+    if let Err(err) = update.install(&bytes) {
+        // The renderer still has live IPC handles to this AppState: reopen the portable store and
+        // restart the watcher before reporting the failure so the running app stays usable.
+        let app_for_recovery = app.clone();
+        let recovery = state.recover_after_failed_shutdown(move |store, enabled| {
+            crate::watcher::DbWatcher::start(app_for_recovery, store, enabled)
+        });
+        let msg = format_install_failure(&err.to_string(), &recovery);
         emit_update_progress(&app, final_done, final_total, "error", Some(msg.clone()));
-        msg
-    })?;
+        return Err(msg);
+    }
 
     // On Windows NSIS passive install, `update.install` exits the process automatically.
     // On other platforms (or if `install` returns cleanly), trigger a clean restart.
     app.restart();
+}
+
+/// Build the user-visible failure message for a failed install attempt, including whether the
+/// in-process store/watcher were restored.
+fn format_install_failure(install_error: &str, recovery: &Result<(), String>) -> String {
+    match recovery {
+        Ok(()) => format!(
+            "[UPDATE_ERROR] 安装更新失败: {install_error}（已恢复当前会话的数据访问，可继续使用或重试更新）"
+        ),
+        Err(recover_err) => format!(
+            "[UPDATE_ERROR] 安装更新失败: {install_error}；恢复当前会话失败: {recover_err}"
+        ),
+    }
+}
+
+// ============================================================================
+// Native Window Close Handshake Commands
+// ============================================================================
+
+/// Complete the two-phase close handshake: after the frontend has flushed pending edits it calls
+/// this command; we checkpoint the WAL and destroy the main window directly (which bypasses the
+/// `CloseRequested` interception that only guards user/OS-initiated closes).
+#[tauri::command]
+pub fn confirm_close(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    state.clear_close_request();
+    state.checkpoint_now();
+    if let Some(window) = app.get_webview_window("main") {
+        return window
+            .destroy()
+            .map_err(|err| format!("[CLOSE_ERROR] Failed to destroy main window: {err}"));
+    }
+    Ok(())
+}
+
+/// Abort a pending close handshake (e.g. the frontend flush failed and the window must stay
+/// open), clearing the pending flag so the next close request emits `nb://close-requested` again.
+#[tauri::command]
+pub fn cancel_close(state: State<'_, AppState>) -> Result<(), String> {
+    state.clear_close_request();
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1727,5 +1784,167 @@ mod tests {
         assert_eq!(prog_json["downloaded"], 1024);
         assert_eq!(prog_json["total"], 4096);
         assert_eq!(prog_json["stage"], "downloading");
+    }
+
+    fn mk_page(store: &mut NotebookStore, group_id: &str, name: &str) -> Page {
+        store
+            .create_page(CreatePageInput {
+                name: name.to_string(),
+                group_id: group_id.to_string(),
+                parent_id: None,
+                sort_order: Some(1000.0),
+                icon: Some("📓".to_string()),
+                full_width: Some(false),
+            })
+            .unwrap()
+    }
+
+    #[test]
+    fn update_page_helper_is_atomic_across_move_and_metadata() {
+        let mut store = NotebookStore::open_in_memory().unwrap();
+        let ga = store
+            .create_group(CreateGroupInput {
+                name: "A".into(),
+                sort_order: None,
+            })
+            .unwrap();
+        let gb = store
+            .create_group(CreateGroupInput {
+                name: "B".into(),
+                sort_order: None,
+            })
+            .unwrap();
+        let parent_b = mk_page(&mut store, &gb.id, "Parent B");
+        let page = mk_page(&mut store, &ga.id, "Doc");
+        let before = store.get_page(&page.id).unwrap();
+
+        // Invalid metadata (blank name) together with a valid move: nothing is applied.
+        let err = apply_update_page(
+            &mut store,
+            UpdatePageParams {
+                id: page.id.clone(),
+                name: Some("   ".into()),
+                group_id: Some(gb.id.clone()),
+                parent_id: Some(Some(parent_b.id.clone())),
+                sort_order: Some(250.0),
+                icon: Some(Some("🔥".into())),
+                full_width: Some(true),
+            },
+        )
+        .unwrap_err();
+        assert!(err.contains("Page name cannot be empty"), "unexpected error: {err}");
+        assert_eq!(before, store.get_page(&page.id).unwrap());
+
+        // Invalid move (self-parent cycle) together with valid metadata: nothing is applied.
+        let err = apply_update_page(
+            &mut store,
+            UpdatePageParams {
+                id: page.id.clone(),
+                name: Some("Should not stick".into()),
+                group_id: None,
+                parent_id: Some(Some(page.id.clone())),
+                sort_order: Some(30.0),
+                icon: None,
+                full_width: None,
+            },
+        )
+        .unwrap_err();
+        assert!(err.contains("Cannot move a page into itself"), "unexpected error: {err}");
+        assert_eq!(before, store.get_page(&page.id).unwrap());
+
+        // Valid combined move + metadata commits once and bumps the version exactly once.
+        let updated = apply_update_page(
+            &mut store,
+            UpdatePageParams {
+                id: page.id.clone(),
+                name: Some("  Renamed  ".into()),
+                group_id: Some(gb.id.clone()),
+                parent_id: Some(Some(parent_b.id.clone())),
+                sort_order: Some(250.0),
+                icon: Some(Some("🔥".into())),
+                full_width: Some(true),
+            },
+        )
+        .unwrap();
+        assert_eq!(updated.version, before.version + 1);
+        assert_eq!(updated.name, "Renamed");
+        assert_eq!(updated.icon.as_deref(), Some("🔥"));
+        assert!(updated.full_width);
+        assert_eq!(updated.group_id, gb.id);
+        assert_eq!(updated.parent_id.as_deref(), Some(parent_b.id.as_str()));
+        assert_eq!(updated.sort_order, 250.0);
+        assert_eq!(store.get_page(&page.id).unwrap(), updated);
+
+        // Metadata only: placement stays untouched, version bumps once.
+        let meta_only = apply_update_page(
+            &mut store,
+            UpdatePageParams {
+                id: page.id.clone(),
+                name: Some("Meta only".into()),
+                group_id: None,
+                parent_id: None,
+                sort_order: Some(777.0),
+                icon: Some(None),
+                full_width: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(meta_only.version, updated.version + 1);
+        assert_eq!(meta_only.name, "Meta only");
+        assert_eq!(meta_only.icon, None);
+        assert_eq!(meta_only.group_id, gb.id);
+        assert_eq!(meta_only.parent_id.as_deref(), Some(parent_b.id.as_str()));
+        assert_eq!(meta_only.sort_order, 777.0);
+
+        // Parent-only reparent keeps the current group (group_id omitted by caller).
+        let parent_b2 = mk_page(&mut store, &gb.id, "Parent B2");
+        let reparented = apply_update_page(
+            &mut store,
+            UpdatePageParams {
+                id: page.id.clone(),
+                name: None,
+                group_id: None,
+                parent_id: Some(Some(parent_b2.id.clone())),
+                sort_order: Some(111.0),
+                icon: None,
+                full_width: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(reparented.version, meta_only.version + 1);
+        assert_eq!(reparented.group_id, gb.id);
+        assert_eq!(reparented.parent_id.as_deref(), Some(parent_b2.id.as_str()));
+        assert_eq!(reparented.sort_order, 111.0);
+        assert_eq!(reparented.name, "Meta only");
+
+        // Empty patch remains a read-only no-op (no version bump, no writes).
+        let untouched = apply_update_page(
+            &mut store,
+            UpdatePageParams {
+                id: page.id.clone(),
+                name: None,
+                group_id: None,
+                parent_id: None,
+                sort_order: None,
+                icon: None,
+                full_width: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(untouched, reparented);
+        assert_eq!(store.get_page(&page.id).unwrap(), reparented);
+    }
+
+    #[test]
+    fn install_failure_message_reflects_recovery_outcome() {
+        let recovered = format_install_failure("disk full", &Ok(()));
+        assert!(recovered.contains("disk full"));
+        assert!(recovered.contains("已恢复当前会话的数据访问"));
+
+        let unrecovered =
+            format_install_failure("disk full", &Err("[RECOVERY_ERROR] db locked".into()));
+        assert!(unrecovered.contains("disk full"));
+        assert!(unrecovered.contains("恢复当前会话失败"));
+        assert!(unrecovered.contains("db locked"));
     }
 }

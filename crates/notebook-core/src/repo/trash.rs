@@ -217,7 +217,12 @@ pub fn restore_page(conn: &mut Connection, page_id: &str) -> CoreResult<Page> {
         return Err(CoreError::Validation("Page is not in trash".into()));
     };
 
-    // If owning group is in trash, restore it so the restored page is visible.
+    let mut to_restore: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+
+    // If the owning group is in trash, restore it together with every page that was deleted
+    // in the group's own trash batch (same deleted_at timestamp), so the group never comes
+    // back partially populated while sibling pages from that batch linger in trash.
     let group_deleted: Option<i64> = tx
         .query_row(
             "SELECT deleted_at FROM groups WHERE id = ?1",
@@ -226,32 +231,35 @@ pub fn restore_page(conn: &mut Connection, page_id: &str) -> CoreResult<Page> {
         )
         .optional()?
         .flatten();
-    if group_deleted.is_some() {
+    if let Some(group_deleted_ts) = group_deleted {
         tx.execute(
             "UPDATE groups SET deleted_at = NULL, updated_at = ?1 WHERE id = ?2",
             params![now, &page.group_id],
         )?;
-    }
-
-    // If parent page is still in trash (or missing), promote restored page to root of its group.
-    let mut detach_parent = false;
-    if let Some(ref pid) = page.parent_id {
-        let parent_deleted: Option<Option<i64>> = tx
-            .query_row(
-                "SELECT deleted_at FROM pages WHERE id = ?1",
-                [pid],
-                |row| row.get(0),
-            )
-            .optional()?;
-        match parent_deleted {
-            None | Some(Some(_)) => detach_parent = true,
-            Some(None) => {}
+        let group_batch_ids: Vec<String> = {
+            let mut stmt = tx.prepare(
+                "SELECT id FROM pages
+                 WHERE group_id = ?1 AND deleted_at = ?2
+                 ORDER BY sort_order ASC, id ASC",
+            )?;
+            let rows = stmt
+                .query_map(params![&page.group_id, group_deleted_ts], |row| row.get(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            rows
+        };
+        for pid in group_batch_ids {
+            if seen.insert(pid.clone()) {
+                to_restore.push(pid);
+            }
         }
     }
 
-    // Collect descendants that were soft-deleted together at `deleted_ts`.
+    // Preserve this page's own restore batch semantics: the page itself and all descendants
+    // that were soft-deleted together with it at `deleted_ts` are restored.
+    if seen.insert(page.id.clone()) {
+        to_restore.push(page.id.clone());
+    }
     let all_descendants = collect_descendant_page_ids(&tx, &page.id, false)?;
-    let mut to_restore = vec![page.id.clone()];
     for desc_id in all_descendants {
         let desc_del: Option<i64> = tx
             .query_row(
@@ -261,28 +269,44 @@ pub fn restore_page(conn: &mut Connection, page_id: &str) -> CoreResult<Page> {
             )
             .optional()?
             .flatten();
-        if desc_del == Some(deleted_ts) {
+        if desc_del == Some(deleted_ts) && seen.insert(desc_id.clone()) {
             to_restore.push(desc_id);
         }
     }
 
-    if detach_parent {
-        tx.execute(
-            "UPDATE pages SET parent_id = NULL, deleted_at = NULL, updated_at = ?1 WHERE id = ?2",
-            params![now, &page.id],
-        )?;
-    } else {
-        tx.execute(
-            "UPDATE pages SET deleted_at = NULL, updated_at = ?1 WHERE id = ?2",
-            params![now, &page.id],
-        )?;
+    // Decide detachment against the post-restore state: promote the requested page to a group
+    // root only when its parent is missing or remains in trash after this restore. If the
+    // parent is restored by this same operation (group batch or own batch), keep the link.
+    let mut detach_parent = false;
+    if let Some(ref pid) = page.parent_id {
+        let parent_deleted: Option<Option<i64>> = tx
+            .query_row("SELECT deleted_at FROM pages WHERE id = ?1", [pid], |row| {
+                row.get(0)
+            })
+            .optional()?;
+        match parent_deleted {
+            None => detach_parent = true,
+            Some(None) => {}
+            Some(Some(_)) => {
+                if !seen.contains(pid) {
+                    detach_parent = true;
+                }
+            }
+        }
     }
 
-    for pid in &to_restore[1..] {
-        tx.execute(
-            "UPDATE pages SET deleted_at = NULL, updated_at = ?1 WHERE id = ?2",
-            params![now, pid],
-        )?;
+    for pid in &to_restore {
+        if detach_parent && pid == &page.id {
+            tx.execute(
+                "UPDATE pages SET parent_id = NULL, deleted_at = NULL, updated_at = ?1 WHERE id = ?2",
+                params![now, pid],
+            )?;
+        } else {
+            tx.execute(
+                "UPDATE pages SET deleted_at = NULL, updated_at = ?1 WHERE id = ?2",
+                params![now, pid],
+            )?;
+        }
     }
 
     for pid in &to_restore {
@@ -376,10 +400,7 @@ pub fn permanently_delete_group(conn: &mut Connection, group_id: &str) -> CoreRe
 }
 
 /// Permanently empty all items in the trash, optionally running orphan asset GC + VACUUM.
-pub fn empty_trash(
-    conn: &mut Connection,
-    run_gc_and_vacuum: bool,
-) -> CoreResult<EmptyTrashResult> {
+pub fn empty_trash(conn: &mut Connection, run_gc_and_vacuum: bool) -> CoreResult<EmptyTrashResult> {
     let (purged_groups, purged_pages) = {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 

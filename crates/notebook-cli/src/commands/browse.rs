@@ -5,8 +5,8 @@ use notebook_core::{CoreError, PageTreeNode, SearchOptions};
 use serde::Serialize;
 
 use crate::cli::{LsArgs, SearchArgs, TreeArgs};
-use crate::commands::{open_store, resolve_group};
-use crate::error::CliResult;
+use crate::commands::{open_store_existing, resolve_group};
+use crate::error::{CliError, CliResult};
 use crate::output::{
     print_json, truncate_preview, TreeGroupView, TreeOutput, TreePageView,
 };
@@ -21,7 +21,7 @@ pub fn run_tree(
     base_dir: Option<PathBuf>,
     json: bool,
 ) -> CliResult<()> {
-    let (store, _) = open_store(db_override, base_dir)?;
+    let (store, _) = open_store_existing(db_override, base_dir)?;
     let filter_group_id = match args.group.as_deref() {
         Some(g) => Some(resolve_group(&store, g)?.id),
         None => None,
@@ -145,8 +145,13 @@ pub fn run_ls(
     base_dir: Option<PathBuf>,
     json: bool,
 ) -> CliResult<()> {
-    let (store, _) = open_store(db_override, base_dir)?;
+    let (store, _) = open_store_existing(db_override, base_dir)?;
     let tree = store.get_workspace_tree()?;
+    let requested_group = args
+        .group
+        .as_deref()
+        .map(|group_query| resolve_group(&store, group_query))
+        .transpose()?;
 
     let mut group_names: HashMap<String, String> = HashMap::new();
     let mut node_map: HashMap<String, (&PageTreeNode, String, String)> = HashMap::new();
@@ -161,6 +166,22 @@ pub fn run_ls(
     let output = if let Some(ref parent_query) = args.parent {
         match store.resolve_page(parent_query) {
             Ok(parent_page) => {
+                if let Some(requested_group) = requested_group.as_ref() {
+                    if requested_group.id != parent_page.group_id {
+                        let actual_group = group_names
+                            .get(&parent_page.group_id)
+                            .cloned()
+                            .unwrap_or_else(|| parent_page.group_id.clone());
+                        return Err(CliError::Validation(format!(
+                            "Parent page '{}' belongs to group '{}' ({}), not --group '{}' ({})",
+                            parent_page.name,
+                            actual_group,
+                            parent_page.group_id,
+                            requested_group.name,
+                            requested_group.id
+                        )));
+                    }
+                }
                 let mut items = Vec::new();
                 if let Some((parent_node, _, _)) = node_map.get(&parent_page.id) {
                     for child in &parent_node.children {
@@ -192,6 +213,14 @@ pub fn run_ls(
                 // Fall back to resolving `parent` as a group id or exact group name.
                 match resolve_group(&store, parent_query) {
                     Ok(group) => {
+                        if let Some(requested_group) = requested_group.as_ref() {
+                            if requested_group.id != group.id {
+                                return Err(CliError::Validation(format!(
+                                    "Parent group '{}' ({}) does not match --group '{}' ({})",
+                                    group.name, group.id, requested_group.name, requested_group.id
+                                )));
+                            }
+                        }
                         let items = collect_group_root_entries(&tree, &group.id, &node_map);
                         LsOutput {
                             scope: format!("group:{}", group.name),
@@ -209,12 +238,11 @@ pub fn run_ls(
             }
             Err(err) => return Err(err.into()),
         }
-    } else if let Some(ref group_query) = args.group {
-        let group = resolve_group(&store, group_query)?;
+    } else if let Some(group) = requested_group.as_ref() {
         let items = collect_group_root_entries(&tree, &group.id, &node_map);
         LsOutput {
             scope: format!("group:{}", group.name),
-            parent_id: Some(group.id),
+            parent_id: Some(group.id.clone()),
             items,
         }
     } else {
@@ -334,23 +362,49 @@ pub fn run_search(
     base_dir: Option<PathBuf>,
     json: bool,
 ) -> CliResult<()> {
-    let (store, _) = open_store(db_override, base_dir)?;
+    let (store, _) = open_store_existing(db_override, base_dir)?;
+    let requested_group = args
+        .group
+        .as_deref()
+        .map(|group_query| resolve_group(&store, group_query))
+        .transpose()?;
 
     if let Some(ref page_target) = args.page {
         let page = store.resolve_page(page_target)?;
-        let res = store.search_in_page(&page.id, &args.query, args.case_sensitive)?;
+        if let Some(requested_group) = requested_group.as_ref() {
+            if requested_group.id != page.group_id {
+                return Err(CliError::Validation(format!(
+                    "Page '{}' ({}) belongs to group '{}', not --group '{}' ({})",
+                    page.name, page.id, page.group_id, requested_group.name, requested_group.id
+                )));
+            }
+        }
+        let mut res = store.search_in_page(&page.id, &args.query, args.case_sensitive)?;
+        // total_matches always reflects every match found in the page; --limit only caps returned matches.
+        res.matches.truncate(args.limit);
         if json {
             print_json(&res)?;
             return Ok(());
         }
-        if res.matches.is_empty() {
+        if res.total_matches == 0 {
             println!("No matches in page '{}' ({}).", page.name, page.id);
             return Ok(());
         }
-        println!(
-            "Found {} match(es) in '{}' ({}):",
-            res.total_matches, page.name, page.id
-        );
+        if res.matches.len() < res.total_matches {
+            println!(
+                "Found {} match(es) in '{}' ({}); showing {} (--limit {}):",
+                res.total_matches,
+                page.name,
+                page.id,
+                res.matches.len(),
+                args.limit
+            );
+        } else {
+            println!(
+                "Found {} match(es) in '{}' ({}):",
+                res.total_matches, page.name, page.id
+            );
+        }
         for m in &res.matches {
             let collapsed = if m.inside_collapsed { " [collapsed]" } else { "" };
             println!(
@@ -364,18 +418,19 @@ pub fn run_search(
         return Ok(());
     }
 
-    let group_id = match args.group.as_deref() {
-        Some(g) => Some(resolve_group(&store, g)?.id),
-        None => None,
-    };
+    let group_id = requested_group.map(|group| group.id);
 
-    let hits = store.search_global(
-        &args.query,
-        SearchOptions {
-            limit: args.limit.max(1),
-            group_id,
-        },
-    )?;
+    let hits = if args.limit == 0 {
+        Vec::new()
+    } else {
+        store.search_global(
+            &args.query,
+            SearchOptions {
+                limit: args.limit.min(200),
+                group_id,
+            },
+        )?
+    };
 
     if json {
         let out = SearchOutput {

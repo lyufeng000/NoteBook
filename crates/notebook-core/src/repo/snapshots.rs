@@ -63,18 +63,28 @@ pub(crate) fn decompress_snapshot_payload(compressed: &[u8]) -> CoreResult<Snaps
     Ok(payload)
 }
 
-fn prune_snapshots_in_tx(conn: &Connection, page_id: &str, max_keep: u32) -> CoreResult<()> {
+fn prune_snapshots_in_tx(
+    conn: &Connection,
+    page_id: &str,
+    max_keep: u32,
+    protected_id: &str,
+) -> CoreResult<()> {
+    // The snapshot that was just inserted (or the pre-rollback backup) always survives its own
+    // prune, even when its timestamp is older than existing snapshots (e.g. tests/clock skew).
     let keep = max_keep.max(1) as i64;
+    let keep_others = (keep - 1).max(0);
     conn.execute(
         "DELETE FROM page_snapshots
          WHERE page_id = ?1
+           AND id != ?3
            AND id NOT IN (
                SELECT id FROM page_snapshots
                WHERE page_id = ?1
+                  AND id != ?3
                ORDER BY created_at DESC, rowid DESC
                LIMIT ?2
            )",
-        params![page_id, keep],
+        params![page_id, keep_others, protected_id],
     )?;
     Ok(())
 }
@@ -103,17 +113,10 @@ fn insert_snapshot_in_tx(
     conn.execute(
         "INSERT INTO page_snapshots (id, page_id, source, note, blocks_zstd, created_at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-        params![
-            id,
-            page.id,
-            source.as_str(),
-            note,
-            compressed,
-            created_at
-        ],
+        params![id, page.id, source.as_str(), note, compressed, created_at],
     )?;
 
-    prune_snapshots_in_tx(conn, &page.id, max_keep)?;
+    prune_snapshots_in_tx(conn, &page.id, max_keep, &id)?;
 
     Ok(SnapshotMeta {
         id,
@@ -174,8 +177,11 @@ pub(crate) fn maybe_create_prewrite_snapshot_in_tx(
             match latest {
                 None => !current_blocks.is_empty(),
                 Some((last_ts, last_blob)) => {
-                    let interval_ms = (advanced.manual_snapshot_interval_sec as i64) * 1000;
-                    if now - last_ts < interval_ms {
+                    let interval_ms = advanced
+                        .manual_snapshot_interval_sec
+                        .min(31_536_000)
+                        .saturating_mul(1000) as i64;
+                    if interval_ms > 0 && now.saturating_sub(last_ts) < interval_ms {
                         false
                     } else {
                         match decompress_snapshot_payload(&last_blob) {

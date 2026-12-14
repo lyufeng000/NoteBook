@@ -245,16 +245,40 @@ function findBlockNodePos(doc: ProseMirrorNode, blockId: string): { pos: number;
   return found
 }
 
-function findParentToggleFromSummary(doc: ProseMirrorNode, summaryPos: number): {
+function isValidNodeViewPosition(pos: unknown): pos is number {
+  return typeof pos === 'number' && Number.isSafeInteger(pos) && pos >= 0
+}
+
+/**
+ * Reads a NodeView `getPos()` without letting an unmounted/stale view crash React render.
+ * Tiptap may return `undefined` (or throw after teardown); only finite non-negative
+ * integer positions are accepted here. Document bounds are checked before resolving.
+ */
+export function getValidNodeViewPos(getPos?: (() => unknown) | null): number | null {
+  if (typeof getPos !== 'function') return null
+  try {
+    const pos = getPos()
+    return isValidNodeViewPosition(pos) ? pos : null
+  } catch {
+    return null
+  }
+}
+
+export function findParentToggleFromSummary(doc: ProseMirrorNode, summaryPos: number): {
   parentPos: number
   parentNode: ProseMirrorNode
 } | null {
-  const $pos = doc.resolve(summaryPos)
-  for (let d = $pos.depth; d >= 0; d--) {
-    const n = $pos.node(d)
-    if (n.type.name === 'toggleHeading' || n.type.name === 'toggleBlock') {
-      return { parentPos: d === 0 ? 0 : $pos.before(d), parentNode: n }
+  if (!isValidNodeViewPosition(summaryPos) || summaryPos > doc.content.size) return null
+  try {
+    const $pos = doc.resolve(summaryPos)
+    for (let d = $pos.depth; d >= 0; d--) {
+      const n = $pos.node(d)
+      if (n.type.name === 'toggleHeading' || n.type.name === 'toggleBlock') {
+        return { parentPos: d === 0 ? 0 : $pos.before(d), parentNode: n }
+      }
     }
+  } catch {
+    return null
   }
   return null
 }
@@ -515,7 +539,7 @@ export function collapseAllCollapsibles(editor: Editor, onPersist?: () => void):
 
 function ToggleSummaryView({ editor, getPos, node }: NodeViewProps) {
   const ctx = useEditorContext()
-  const pos = typeof getPos === 'function' ? getPos() : null
+  const pos = getValidNodeViewPos(getPos)
   const parentInfo = pos !== null ? findParentToggleFromSummary(editor.state.doc, pos) : null
   const parentNode = parentInfo?.parentNode ?? null
   const blockId = typeof parentNode?.attrs.blockId === 'string' ? parentNode.attrs.blockId : ''

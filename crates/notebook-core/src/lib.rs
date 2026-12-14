@@ -58,7 +58,35 @@ impl NotebookStore {
     }
 
     /// Open a specific `.nb` database file with an optional `config.json` path.
-    pub fn open_file(
+    pub fn open_file(db_path: impl AsRef<Path>, config_path: Option<PathBuf>) -> CoreResult<Self> {
+        let config = match &config_path {
+            Some(p) => config::load_config(p)?,
+            None => AppConfig::default(),
+        };
+        let db = NotebookDb::open_file(db_path)?;
+        Ok(Self {
+            db,
+            paths: None,
+            config_path,
+            config,
+        })
+    }
+
+    /// Open an existing `.nb` database strictly read-only without creating or migrating anything.
+    /// Uses the default in-memory app config and never touches a config file.
+    pub fn open_file_read_only(db_path: impl AsRef<Path>) -> CoreResult<Self> {
+        let db = NotebookDb::open_file_read_only(db_path)?;
+        Ok(Self {
+            db,
+            paths: None,
+            config_path: None,
+            config: AppConfig::default(),
+        })
+    }
+
+    /// Like [`NotebookStore::open_file_read_only`], but also loads an existing `config.json`
+    /// (read-only) so read-only commands can honor user preferences.
+    pub fn open_file_read_only_with_config(
         db_path: impl AsRef<Path>,
         config_path: Option<PathBuf>,
     ) -> CoreResult<Self> {
@@ -66,7 +94,7 @@ impl NotebookStore {
             Some(p) => config::load_config(p)?,
             None => AppConfig::default(),
         };
-        let db = NotebookDb::open_file(db_path)?;
+        let db = NotebookDb::open_file_read_only(db_path)?;
         Ok(Self {
             db,
             paths: None,
@@ -158,7 +186,9 @@ impl NotebookStore {
                     CoreError::Config(format!("Parent of '{dot_path}' is not a JSON object"))
                 })?;
                 if !obj.contains_key(leaf) {
-                    return Err(CoreError::Config(format!("Unknown config key '{dot_path}'")));
+                    return Err(CoreError::Config(format!(
+                        "Unknown config key '{dot_path}'"
+                    )));
                 }
                 obj.insert(leaf.to_string(), value);
                 let mut updated: AppConfig = serde_json::from_value(root)?;
@@ -281,11 +311,7 @@ impl NotebookStore {
         repo::pages::get_page_breadcrumbs(self.db.conn(), page_id)
     }
 
-    pub fn get_page_with_blocks(
-        &self,
-        identifier: &str,
-        lazy: bool,
-    ) -> CoreResult<PageWithBlocks> {
+    pub fn get_page_with_blocks(&self, identifier: &str, lazy: bool) -> CoreResult<PageWithBlocks> {
         let page = self.resolve_page(identifier)?;
         let breadcrumbs = self.get_page_breadcrumbs(&page.id)?;
         let blocks = if lazy {
@@ -341,11 +367,7 @@ impl NotebookStore {
         )
     }
 
-    pub fn get_block_ancestor_ids(
-        &self,
-        page_id: &str,
-        block_id: &str,
-    ) -> CoreResult<Vec<String>> {
+    pub fn get_block_ancestor_ids(&self, page_id: &str, block_id: &str) -> CoreResult<Vec<String>> {
         repo::blocks::get_block_ancestor_ids(self.db.conn(), page_id, block_id)
     }
 
@@ -353,7 +375,10 @@ impl NotebookStore {
         repo::blocks::get_page_toc(self.db.conn(), page_id)
     }
 
-    pub fn save_page_blocks(&mut self, input: SavePageBlocksInput) -> CoreResult<SavePageBlocksResult> {
+    pub fn save_page_blocks(
+        &mut self,
+        input: SavePageBlocksInput,
+    ) -> CoreResult<SavePageBlocksResult> {
         let adv = self.config.advanced.clone();
         repo::blocks::save_page_blocks(self.db.conn_mut(), input, &adv, None)
     }
@@ -405,11 +430,7 @@ impl NotebookStore {
 
     // ---- Search ----
 
-    pub fn search_global(
-        &self,
-        query: &str,
-        options: SearchOptions,
-    ) -> CoreResult<Vec<SearchHit>> {
+    pub fn search_global(&self, query: &str, options: SearchOptions) -> CoreResult<Vec<SearchHit>> {
         repo::search::search_global(self.db.conn(), query, &options)
     }
 
@@ -475,13 +496,7 @@ impl NotebookStore {
         snapshot_id: &str,
     ) -> CoreResult<RollbackResult> {
         let max_keep = self.config.advanced.snapshot_max_per_page;
-        repo::snapshots::rollback_snapshot(
-            self.db.conn_mut(),
-            page_id,
-            snapshot_id,
-            max_keep,
-            None,
-        )
+        repo::snapshots::rollback_snapshot(self.db.conn_mut(), page_id, snapshot_id, max_keep, None)
     }
 
     pub fn rollback_snapshot_at(
@@ -527,7 +542,10 @@ impl NotebookStore {
         repo::trash::empty_trash(self.db.conn_mut(), run_gc)
     }
 
-    pub fn purge_expired_trash(&mut self, now_override: Option<i64>) -> CoreResult<EmptyTrashResult> {
+    pub fn purge_expired_trash(
+        &mut self,
+        now_override: Option<i64>,
+    ) -> CoreResult<EmptyTrashResult> {
         let retention = self.config.advanced.trash_retention_days;
         let run_gc = self.config.advanced.auto_gc_on_empty_trash;
         repo::trash::purge_expired_trash(self.db.conn_mut(), retention, now_override, run_gc)

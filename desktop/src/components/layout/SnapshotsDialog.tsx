@@ -16,6 +16,8 @@ export interface SnapshotsDialogProps {
   onOpenChange: (open: boolean) => void
   onRestored: (detail: PageDetail) => void
   onNotify: (msg: string, variant?: 'info' | 'success' | 'warning' | 'error') => void
+  /** Flush pending editor edits before snapshotting or rolling back; false aborts the action. */
+  beforeAction?: () => Promise<boolean>
 }
 
 export function SnapshotsDialog({
@@ -25,6 +27,7 @@ export function SnapshotsDialog({
   onOpenChange,
   onRestored,
   onNotify,
+  beforeAction,
 }: SnapshotsDialogProps) {
   const [snapshots, setSnapshots] = useState<PageSnapshot[]>([])
   const [loading, setLoading] = useState(false)
@@ -50,6 +53,14 @@ export function SnapshotsDialog({
 
   const handleCreateManual = async () => {
     if (!page) return
+    if (beforeAction) {
+      const saved = await beforeAction().catch(() => false)
+      if (!saved) {
+        const message = '当前页面存在未保存的修改，已取消创建快照'
+        onNotify(message, 'error')
+        throw new Error(message)
+      }
+    }
     try {
       await notebookApi.createSnapshot(page.id, '手动创建的恢复点')
       await refresh()
@@ -62,6 +73,14 @@ export function SnapshotsDialog({
 
   const handleRestore = async (snapshotId: string) => {
     if (!page) return
+    if (beforeAction) {
+      const saved = await beforeAction().catch(() => false)
+      if (!saved) {
+        const message = '当前页面存在未保存的修改，已取消回滚历史快照'
+        onNotify(message, 'error')
+        throw new Error(message)
+      }
+    }
     try {
       const detail = await notebookApi.restoreSnapshot(page.id, snapshotId)
       onRestored(detail)

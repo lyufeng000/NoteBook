@@ -1,6 +1,6 @@
-use rusqlite::{Connection, TransactionBehavior};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 
-use crate::error::CoreResult;
+use crate::error::{CoreError, CoreResult};
 use crate::id::now_ms;
 
 pub const FORMAT_ID: &str = "notebook_v1";
@@ -100,13 +100,171 @@ pub fn configure_connection(conn: &Connection, enable_wal: bool) -> CoreResult<(
     conn.pragma_update(None, "foreign_keys", "ON")?;
     conn.pragma_update(None, "busy_timeout", 5000_i64)?;
     if enable_wal {
-        let _: String = conn.pragma_update_and_check(None, "journal_mode", "WAL", |row| {
-            row.get(0)
-        })?;
+        let _: String =
+            conn.pragma_update_and_check(None, "journal_mode", "WAL", |row| row.get(0))?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
     }
     conn.pragma_update(None, "temp_store", "MEMORY")?;
     Ok(())
+}
+
+/// Configure an already-open read-only connection without touching journal mode or schema.
+pub fn configure_read_only_connection(conn: &Connection) -> CoreResult<()> {
+    conn.pragma_update(None, "foreign_keys", "ON")?;
+    conn.pragma_update(None, "busy_timeout", 5000_i64)?;
+    conn.pragma_update(None, "query_only", "ON")?;
+    Ok(())
+}
+
+/// Validate that an existing database has the expected NoteBook format and schema.
+/// Never migrates, creates tables, or writes to the database.
+pub fn validate_existing_schema(conn: &Connection) -> CoreResult<()> {
+    validate_existing_schema_inner(conn).map_err(|err| match err {
+        CoreError::Database(db_err) => {
+            CoreError::Validation(format!("Invalid NoteBook database: {db_err}"))
+        }
+        other => other,
+    })
+}
+
+fn validate_existing_schema_inner(conn: &Connection) -> CoreResult<()> {
+    let required_columns: &[(&str, &[&str])] = &[
+        (
+            "groups",
+            &[
+                "id",
+                "name",
+                "sort_order",
+                "collapsed",
+                "deleted_at",
+                "created_at",
+                "updated_at",
+            ],
+        ),
+        (
+            "pages",
+            &[
+                "id",
+                "name",
+                "group_id",
+                "parent_id",
+                "sort_order",
+                "icon",
+                "full_width",
+                "version",
+                "deleted_at",
+                "created_at",
+                "updated_at",
+            ],
+        ),
+        (
+            "blocks",
+            &[
+                "id",
+                "page_id",
+                "parent_block_id",
+                "type",
+                "sort_order",
+                "props_json",
+                "content_json",
+                "plain_text",
+                "updated_at",
+            ],
+        ),
+        (
+            "asset_blobs",
+            &[
+                "hash",
+                "mime",
+                "filename",
+                "size_bytes",
+                "data",
+                "created_at",
+            ],
+        ),
+        (
+            "page_snapshots",
+            &[
+                "id",
+                "page_id",
+                "source",
+                "note",
+                "blocks_zstd",
+                "created_at",
+            ],
+        ),
+        (
+            "search_fts",
+            &["page_id", "block_id", "page_name", "plain_text"],
+        ),
+        ("app_meta", &["key", "value"]),
+    ];
+
+    let tables: std::collections::HashSet<String> = {
+        let mut stmt = conn
+            .prepare("SELECT name FROM sqlite_master WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite_%'")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        rows.collect::<Result<_, _>>()?
+    };
+    for (table, cols) in required_columns {
+        if !tables.contains(*table) {
+            return Err(CoreError::Validation(format!(
+                "Invalid NoteBook database: missing required table '{table}'"
+            )));
+        }
+        let existing_cols: std::collections::HashSet<String> = {
+            let mut stmt = conn.prepare(&format!("PRAGMA table_info('{table}')"))?;
+            let rows = stmt.query_map([], |row| row.get::<_, String>(1))?;
+            rows.collect::<Result<_, _>>()?
+        };
+        for col in *cols {
+            if !existing_cols.contains(*col) {
+                return Err(CoreError::Validation(format!(
+                    "Invalid NoteBook database: table '{table}' is missing required column '{col}'"
+                )));
+            }
+        }
+    }
+
+    let format_id: Option<String> = conn
+        .query_row(
+            "SELECT value FROM app_meta WHERE key = 'format_id'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    match format_id.as_deref() {
+        Some(fmt) if fmt == FORMAT_ID => {}
+        Some(fmt) => {
+            return Err(CoreError::Validation(format!(
+                "Unsupported .nb format_id '{fmt}' (expected '{FORMAT_ID}')"
+            )))
+        }
+        None => {
+            return Err(CoreError::Validation(format!(
+                "Invalid NoteBook database: missing format_id (expected '{FORMAT_ID}')"
+            )))
+        }
+    }
+    let version: Option<String> = conn
+        .query_row(
+            "SELECT value FROM app_meta WHERE key = 'schema_version'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    match version
+        .as_deref()
+        .and_then(|v| v.trim().parse::<u32>().ok())
+    {
+        Some(v) if v == CURRENT_SCHEMA_VERSION => Ok(()),
+        Some(v) => Err(CoreError::Validation(format!(
+            "Unsupported NoteBook schema_version {v} (supported: {CURRENT_SCHEMA_VERSION})"
+        ))),
+        None => Err(CoreError::Validation(
+            "Invalid NoteBook database: missing or invalid schema_version".into(),
+        )),
+    }
 }
 
 /// Run idempotent schema initialization / migration creating all 7 NoteBook tables.

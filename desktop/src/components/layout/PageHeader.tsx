@@ -514,7 +514,7 @@ export function PageTitleBanner({
   )
 
   return (
-    <div data-page-title-banner="true" className="mb-5 pt-7">
+    <div data-page-title-banner="true" className="mb-5 pt-7 pl-[68px]">
       <div className="relative flex items-center gap-3">
         <div ref={triggerRef} className="shrink-0">
           <AdaptiveGlassButton

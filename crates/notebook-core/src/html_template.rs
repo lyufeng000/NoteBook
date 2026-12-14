@@ -110,12 +110,14 @@ pub fn validate_aspect_ratio(raw: &str) -> CoreResult<(u32, u32, String)> {
             "Invalid aspect_ratio '{raw}': expected format 'W:H' such as '16:9'"
         )));
     }
-    let w: u32 = parts[0].trim().parse().map_err(|_| {
-        CoreError::Validation(format!("Invalid aspect_ratio width in '{raw}'"))
-    })?;
-    let h: u32 = parts[1].trim().parse().map_err(|_| {
-        CoreError::Validation(format!("Invalid aspect_ratio height in '{raw}'"))
-    })?;
+    let w: u32 = parts[0]
+        .trim()
+        .parse()
+        .map_err(|_| CoreError::Validation(format!("Invalid aspect_ratio width in '{raw}'")))?;
+    let h: u32 = parts[1]
+        .trim()
+        .parse()
+        .map_err(|_| CoreError::Validation(format!("Invalid aspect_ratio height in '{raw}'")))?;
     if w == 0 || h == 0 || w > 100 || h > 100 {
         return Err(CoreError::Validation(format!(
             "aspect_ratio values in '{raw}' must be between 1 and 100"

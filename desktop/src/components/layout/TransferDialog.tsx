@@ -29,6 +29,8 @@ export interface TransferDialogProps {
   onOpenChange: (open: boolean) => void
   onImported: () => Promise<void>
   onNotify: (msg: string, variant?: 'info' | 'success' | 'warning' | 'error') => void
+  /** Flush pending editor edits before exporting; false aborts the action. */
+  beforeAction?: () => Promise<boolean>
 }
 
 function sanitizeFilename(name: string, fallback: string): string {
@@ -48,6 +50,7 @@ export function TransferDialog({
   onOpenChange,
   onImported,
   onNotify,
+  beforeAction,
 }: TransferDialogProps) {
   const [tab, setTab] = useState<'export' | 'import'>('export')
   const [busy, setBusy] = useState(false)
@@ -74,6 +77,10 @@ export function TransferDialog({
     setBusy(true)
     setLastResult(null)
     try {
+      if (beforeAction) {
+        const saved = await beforeAction().catch(() => false)
+        if (!saved) throw new Error('当前编辑尚未保存，已取消导出')
+      }
       const useSubtree =
         format === 'nb_subtree' ||
         ((format === 'markdown' || format === 'html') && exportScope === 'subtree')

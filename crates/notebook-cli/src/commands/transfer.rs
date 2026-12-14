@@ -5,7 +5,7 @@ use notebook_core::{
 };
 
 use crate::cli::{ExportAction, ExportCmd, ImportAction, ImportCmd, ThemeArg};
-use crate::commands::{open_store, resolve_group};
+use crate::commands::{open_store, open_store_existing, open_store_existing_writable, resolve_group};
 use crate::error::{CliError, CliResult};
 use crate::output::print_json;
 
@@ -15,7 +15,12 @@ pub fn run_export(
     base_dir: Option<PathBuf>,
     json_out: bool,
 ) -> CliResult<()> {
-    let (store, _) = open_store(db_override, base_dir)?;
+    // `.nb` export uses SQLite `VACUUM INTO`, which needs a read-write connection; Markdown and
+    // static HTML export stay on the strictly read-only path. Both require an existing database.
+    let (store, _) = match &cmd.action {
+        ExportAction::Nb { .. } => open_store_existing_writable(db_override, base_dir)?,
+        _ => open_store_existing(db_override, base_dir)?,
+    };
 
     match &cmd.action {
         ExportAction::Nb { dest, root } => {

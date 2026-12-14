@@ -371,27 +371,8 @@ fn extract_raw_code(content: &Value, fallback: &str) -> String {
 
 fn render_list_block(content: &Value, fallback: &str, ordered: bool, indent: &str) -> String {
     let mut buf = String::new();
-    if let Some(arr) = content.as_array() {
-        let is_list_items = arr
-            .first()
-            .and_then(|v| v.get("type"))
-            .and_then(Value::as_str)
-            == Some("listItem");
-        if is_list_items {
-            for (idx, item) in arr.iter().enumerate() {
-                let marker = if ordered {
-                    format!("{}. ", idx + 1)
-                } else {
-                    "- ".to_string()
-                };
-                let item_text = item
-                    .get("content")
-                    .map(|c| render_inline_nodes(c, ""))
-                    .unwrap_or_default();
-                buf.push_str(&format!("{indent}{marker}{item_text}\n"));
-            }
-            return buf;
-        }
+    if render_tiptap_list(content, ordered, indent, &mut buf) {
+        return buf;
     }
     let text = render_inline_nodes(content, fallback);
     for (idx, line) in text.lines().enumerate() {
@@ -403,6 +384,64 @@ fn render_list_block(content: &Value, fallback: &str, ordered: bool, indent: &st
         buf.push_str(&format!("{indent}{marker}{line}\n"));
     }
     buf
+}
+
+
+/// Render TipTap `listItem[]` JSON recursively so nested lists keep their hierarchy instead
+/// of flattening all descendants into the parent item's text.
+fn render_tiptap_list(content: &Value, ordered: bool, indent: &str, out: &mut String) -> bool {
+    let Some(items) = content.as_array() else {
+        return false;
+    };
+    if items.is_empty()
+        || items.iter().any(|item| {
+            item.get("type").and_then(Value::as_str) != Some("listItem")
+        })
+    {
+        return false;
+    }
+
+    for (idx, item) in items.iter().enumerate() {
+        let marker = if ordered {
+            format!("{}. ", idx + 1)
+        } else {
+            "- ".to_string()
+        };
+        let child_indent = format!("{indent}  ");
+        let mut first_line_written = false;
+        if let Some(children) = item.get("content").and_then(Value::as_array) {
+            for child in children {
+                let child_type = child.get("type").and_then(Value::as_str).unwrap_or("");
+                if child_type == "bulletList" || child_type == "orderedList" {
+                    let nested_ordered = child_type == "orderedList";
+                    if let Some(nested) = child.get("content") {
+                        if render_tiptap_list(nested, nested_ordered, &child_indent, out) {
+                            continue;
+                        }
+                    }
+                }
+                let text = render_inline_nodes(child.get("content").unwrap_or(&Value::Null), "");
+                if !first_line_written {
+                    let mut lines = text.split('\n');
+                    let first = lines.next().unwrap_or("");
+                    out.push_str(&format!("{indent}{marker}{first}\n"));
+                    let continuation = format!("{indent}{}", " ".repeat(marker.len()));
+                    for line in lines {
+                        out.push_str(&format!("{continuation}{line}\n"));
+                    }
+                    first_line_written = true;
+                } else {
+                    for line in text.split('\n') {
+                        out.push_str(&format!("{child_indent}{line}\n"));
+                    }
+                }
+            }
+        }
+        if !first_line_written {
+            out.push_str(&format!("{indent}{marker}\n"));
+        }
+    }
+    true
 }
 
 fn render_table_block(props: &Value, content: &Value, fallback: &str, indent: &str) -> String {
@@ -469,4 +508,36 @@ fn render_table_block(props: &Value, content: &Value, fallback: &str, indent: &s
         }
     }
     buf
+}
+
+#[cfg(test)]
+mod tests {
+    use super::render_list_block;
+    use serde_json::json;
+
+    fn item(text: &str, children: Vec<serde_json::Value>) -> serde_json::Value {
+        let mut content = vec![json!({"type": "paragraph", "content": [{"type": "text", "text": text}]})];
+        content.extend(children);
+        json!({"type": "listItem", "content": content})
+    }
+
+    #[test]
+    fn renders_nested_lists_with_indentation_and_mixed_markers() {
+        let nested_ordered = json!({
+            "type": "orderedList",
+            "content": [
+                item("second", vec![json!({"type": "bulletList", "content": [item("third", vec![])]})]),
+                item("second-b", vec![])
+            ]
+        });
+        let content = json!([
+            item("first", vec![nested_ordered]),
+            item("sibling", vec![])
+        ]);
+        let rendered = render_list_block(&content, "", false, "");
+        assert_eq!(
+            rendered,
+            "- first\n  1. second\n    - third\n  2. second-b\n- sibling\n"
+        );
+    }
 }

@@ -12,7 +12,12 @@ import {
   type CustomColorBucket,
 } from '@/lib/colors'
 import { notebookApi } from '@/lib/ipc'
-import { eventToShortcutString, formatShortcutDisplay } from '@/lib/shortcuts'
+import {
+  eventToShortcutString,
+  findShortcutConflict,
+  formatShortcutDisplay,
+  isModifierKey,
+} from '@/lib/shortcuts'
 import {
   DEFAULT_APP_CONFIG,
   type AppConfig,
@@ -68,6 +73,10 @@ const SHORTCUT_ITEMS: Array<{ key: keyof ShortcutConfig; label: string; desc: st
   { key: 'toggle_toc', label: '切换目录大纲', desc: '显示或隐藏右侧 H1–H4 自动目录' },
 ]
 
+function getShortcutLabel(key: keyof ShortcutConfig): string {
+  return SHORTCUT_ITEMS.find((item) => item.key === key)?.label ?? key
+}
+
 const CODE_LANGUAGES = [
   'plaintext',
   'typescript',
@@ -106,15 +115,18 @@ export function SettingsDialog({
   const [tab, setTab] = useState<SettingsTab>(initialTab)
   const [systemFonts, setSystemFonts] = useState<string[]>([])
   const [recordingKey, setRecordingKey] = useState<keyof ShortcutConfig | null>(null)
+  const [shortcutError, setShortcutError] = useState<string | null>(null)
 
   const glassEnabled = config.appearance.liquid_glass_enabled
 
   useEffect(() => {
     if (!open) {
       setRecordingKey(null)
+      setShortcutError(null)
       return
     }
     setTab(initialTab)
+    setShortcutError(null)
     void notebookApi.listSystemFonts().then(setSystemFonts)
   }, [open, initialTab])
 
@@ -125,19 +137,50 @@ export function SettingsDialog({
       e.stopPropagation()
       if (e.key === 'Escape') {
         setRecordingKey(null)
+        setShortcutError(null)
         return
       }
+      if (isModifierKey(e.key)) return
       const combo = eventToShortcutString(e)
-      if (!combo) return
+      if (!combo) {
+        setShortcutError(
+          '请使用 Ctrl、Alt 或 Meta 组合键；Shift 单独修饰普通字符无效。F1–F24 可直接设置。'
+        )
+        return
+      }
+      const conflictKey = findShortcutConflict(combo, config.shortcuts, recordingKey)
+      if (conflictKey) {
+        setShortcutError(
+          `快捷键 ${formatShortcutDisplay(combo)} 已被「${getShortcutLabel(conflictKey)}」占用，未保存更改。请换一个组合键，或按 Esc 取消。`
+        )
+        return
+      }
       onChangeConfig({
         ...config,
         shortcuts: { ...config.shortcuts, [recordingKey]: combo },
       })
+      setShortcutError(null)
       setRecordingKey(null)
     }
     window.addEventListener('keydown', handleKeyDown, { capture: true })
     return () => window.removeEventListener('keydown', handleKeyDown, { capture: true })
   }, [recordingKey, config, onChangeConfig])
+
+  const restoreShortcut = (key: keyof ShortcutConfig) => {
+    const fallback = DEFAULT_APP_CONFIG.shortcuts[key]
+    const conflictKey = findShortcutConflict(fallback, config.shortcuts, key)
+    if (conflictKey) {
+      setShortcutError(
+        `默认快捷键 ${formatShortcutDisplay(fallback)} 已被「${getShortcutLabel(conflictKey)}」占用，此项未恢复。请先为占用它的动作更换快捷键。`
+      )
+      return
+    }
+    setShortcutError(null)
+    onChangeConfig({
+      ...config,
+      shortcuts: { ...config.shortcuts, [key]: fallback },
+    })
+  }
 
   const mathPreviewHtml = useMemo(() => {
     try {
@@ -563,15 +606,7 @@ export function SettingsDialog({
                       <button
                         type="button"
                         title="恢复该项默认快捷键"
-                        onClick={() =>
-                          onChangeConfig({
-                            ...config,
-                            shortcuts: {
-                              ...config.shortcuts,
-                              [item.key]: DEFAULT_APP_CONFIG.shortcuts[item.key],
-                            },
-                          })
-                        }
+                        onClick={() => restoreShortcut(item.key)}
                         className="flex h-7 w-7 cursor-pointer items-center justify-center rounded-md text-[var(--nb-muted)] hover:bg-black/8 hover:text-[var(--nb-text)] dark:hover:bg-white/10"
                       >
                         <RotateCcw className="size-3.5" />
@@ -579,7 +614,10 @@ export function SettingsDialog({
                     )}
                     <button
                       type="button"
-                      onClick={() => setRecordingKey(isRecording ? null : item.key)}
+                      onClick={() => {
+                        setShortcutError(null)
+                        setRecordingKey(isRecording ? null : item.key)
+                      }}
                       className={cn(
                         'min-w-[104px] cursor-pointer rounded-lg border px-2.5 py-1 font-mono text-xs transition-colors',
                         isRecording
@@ -594,6 +632,16 @@ export function SettingsDialog({
               )
             })}
           </div>
+
+          {shortcutError && (
+            <div
+              role="alert"
+              aria-live="assertive"
+              className="min-w-0 rounded-2xl border border-red-500/20 bg-[#fef2f2] px-3.5 py-2.5 text-xs leading-relaxed break-words text-red-600 dark:border-red-400/20 dark:bg-[#2a1b1f] dark:text-red-300"
+            >
+              {shortcutError}
+            </div>
+          )}
 
           {/* Official Liquid GlassSlideToConfirm for destructive Reset Defaults */}
           <div className="min-w-0 space-y-3 rounded-2xl border border-red-500/20 bg-[#fef2f2] px-4 py-3.5 dark:border-red-400/20 dark:bg-[#2a1b1f]">

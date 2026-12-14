@@ -7,9 +7,12 @@ pub mod watcher;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use notebook_core::{NotebookStore, PortablePaths, ThemeMode};
-use tauri::{AppHandle, Manager, RunEvent, Theme, WebviewUrl, WebviewWindowBuilder, WindowEvent};
+use tauri::{
+    AppHandle, Emitter, Manager, RunEvent, Theme, WebviewUrl, WebviewWindowBuilder, WindowEvent,
+};
 
 use crate::watcher::DbWatcher;
 
@@ -246,11 +249,70 @@ fn sync_windows_window_icons(
     }
 }
 
+/// Event emitted to the renderer when the user or OS asks to close the main window. The close is
+/// intercepted; the renderer flushes pending edits and then invokes the `confirm_close` command.
+pub const CLOSE_REQUESTED_EVENT: &str = "nb://close-requested";
+/// Coalesce rapid duplicate close requests / re-emits within this window.
+const CLOSE_DEBOUNCE: Duration = Duration::from_millis(400);
+/// If the renderer never acknowledges (crash/hang), a repeated user close attempt after this grace
+/// period forces the window down after a final checkpoint instead of leaving an unclosable window.
+const CLOSE_FORCE_AFTER: Duration = Duration::from_secs(5);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CloseAction {
+    /// Emit `nb://close-requested` to let the renderer flush and call `confirm_close`.
+    Emit,
+    /// Coalesced duplicate within the debounce window: keep waiting, do not re-prompt.
+    Ignore,
+    /// A second explicit close attempt after the grace period: checkpoint and destroy directly.
+    ForceClose,
+}
+
+#[derive(Debug, Default)]
+struct CloseState {
+    pending_since: Option<Instant>,
+    last_emit: Option<Instant>,
+}
+
+impl CloseState {
+    fn request(&mut self, now: Instant, debounce: Duration, force_after: Duration) -> CloseAction {
+        match self.pending_since {
+            None => {
+                self.pending_since = Some(now);
+                self.last_emit = Some(now);
+                CloseAction::Emit
+            }
+            Some(since) => {
+                if now.saturating_duration_since(since) >= force_after {
+                    CloseAction::ForceClose
+                } else {
+                    let since_last_emit = self
+                        .last_emit
+                        .map(|t| now.saturating_duration_since(t))
+                        .unwrap_or(force_after);
+                    if since_last_emit < debounce {
+                        CloseAction::Ignore
+                    } else {
+                        self.last_emit = Some(now);
+                        CloseAction::Emit
+                    }
+                }
+            }
+        }
+    }
+
+    fn clear(&mut self) {
+        self.pending_since = None;
+        self.last_emit = None;
+    }
+}
+
 /// Shared desktop host state owned by Tauri.
 pub struct AppState {
     pub paths: PortablePaths,
     pub store: Arc<Mutex<Option<NotebookStore>>>,
     watcher: Mutex<Option<DbWatcher>>,
+    close: Mutex<CloseState>,
     #[cfg(target_os = "windows")]
     window_icons: Mutex<Option<WindowsWindowIcons>>,
 }
@@ -261,8 +323,25 @@ impl AppState {
             paths,
             store: Arc::new(Mutex::new(Some(store))),
             watcher: Mutex::new(None),
+            close: Mutex::new(CloseState::default()),
             #[cfg(target_os = "windows")]
             window_icons: Mutex::new(None),
+        }
+    }
+
+    /// Record a native close request and decide whether to notify the renderer, coalesce it, or
+    /// force-close after the renderer failed to acknowledge for too long.
+    fn request_close(&self, now: Instant) -> CloseAction {
+        match self.close.lock() {
+            Ok(mut guard) => guard.request(now, CLOSE_DEBOUNCE, CLOSE_FORCE_AFTER),
+            Err(_) => CloseAction::ForceClose,
+        }
+    }
+
+    /// Clear a pending close handshake (called by `confirm_close` and `cancel_close`).
+    pub fn clear_close_request(&self) {
+        if let Ok(mut guard) = self.close.lock() {
+            guard.clear();
         }
     }
 
@@ -327,6 +406,38 @@ impl AppState {
                 let _ = store.checkpoint_truncate();
             }
         }
+    }
+
+    /// Recover from a pre-install shutdown that was followed by an installer failure: reopen the
+    /// portable store at the saved paths and restart the watcher with the persisted hot-reload
+    /// setting so the running process keeps serving IPC calls.
+    ///
+    /// `start_watcher` receives the shared store slot and the persisted enabled flag, and returns
+    /// a running watcher (in production: `DbWatcher::start(app, store, enabled)`).
+    pub fn recover_after_failed_shutdown<F>(&self, start_watcher: F) -> Result<(), String>
+    where
+        F: FnOnce(Arc<Mutex<Option<NotebookStore>>>, bool) -> DbWatcher,
+    {
+        // Stop any stale watcher before swapping the connection underneath the shared slot.
+        if let Ok(mut w_guard) = self.watcher.lock() {
+            if let Some(w) = w_guard.take() {
+                w.stop();
+            }
+        }
+        let store = NotebookStore::open_portable(self.paths.clone())
+            .map_err(|err| format!("[RECOVERY_ERROR] {err}"))?;
+        let hot_reload_enabled = store.config().advanced.hot_reload_enabled;
+        {
+            let mut s_guard = self
+                .store
+                .lock()
+                .map_err(|_| "[RECOVERY_ERROR] Store mutex poisoned".to_string())?;
+            *s_guard = Some(store);
+        }
+        let watcher = start_watcher(Arc::clone(&self.store), hot_reload_enabled);
+        watcher.set_enabled(hot_reload_enabled);
+        self.set_watcher(watcher);
+        Ok(())
     }
 
     /// Stop background watcher, execute `PRAGMA wal_checkpoint(TRUNCATE)`, and drop the SQLite
@@ -400,6 +511,22 @@ pub fn resolve_runtime_paths() -> PortablePaths {
     }
 
     PortablePaths::from_base_dir(PathBuf::from("."))
+}
+
+/// Force-close fallback used only when the renderer cannot receive or acknowledge the close
+/// handshake. Checkpoints the WAL, clears the pending flag, destroys the main window, and as a
+/// final resort exits the process directly.
+fn force_close_main_window(handle: &AppHandle) {
+    if let Some(state) = handle.try_state::<AppState>() {
+        state.clear_close_request();
+        state.checkpoint_now();
+    }
+    if let Some(window) = handle.get_webview_window("main") {
+        if window.destroy().is_ok() {
+            return;
+        }
+    }
+    handle.exit(0);
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -487,15 +614,36 @@ pub fn run() {
             }
 
             let handle_for_close = app.handle().clone();
-            main_window.on_window_event(move |event| {
-                if matches!(
-                    event,
-                    WindowEvent::CloseRequested { .. } | WindowEvent::Destroyed
-                ) {
+            main_window.on_window_event(move |event| match event {
+                WindowEvent::CloseRequested { api, .. } => {
+                    // Always intercept the native close first: the renderer flushes pending edits
+                    // to SQLite and then invokes `confirm_close`, which destroys the window.
+                    api.prevent_close();
+                    let action = match handle_for_close.try_state::<AppState>() {
+                        Some(state) => state.request_close(Instant::now()),
+                        None => CloseAction::ForceClose,
+                    };
+                    match action {
+                        CloseAction::Ignore => {}
+                        CloseAction::Emit => {
+                            if handle_for_close.emit(CLOSE_REQUESTED_EVENT, ()).is_err() {
+                                // Renderer unavailable: do not strand the user in an unclosable window.
+                                force_close_main_window(&handle_for_close);
+                            }
+                        }
+                        CloseAction::ForceClose => {
+                            // The renderer never acknowledged within the grace period and the user
+                            // asked to close again: checkpoint and force the window down.
+                            force_close_main_window(&handle_for_close);
+                        }
+                    }
+                }
+                WindowEvent::Destroyed => {
                     if let Some(state) = handle_for_close.try_state::<AppState>() {
                         state.checkpoint_now();
                     }
                 }
+                _ => {}
             });
 
             // Start PRAGMA data_version watcher for external `nb` CLI hot reload.
@@ -547,6 +695,8 @@ pub fn run() {
             commands::get_app_info,
             commands::check_for_updates,
             commands::install_update,
+            commands::confirm_close,
+            commands::cancel_close,
         ])
         .build(tauri::generate_context!())
         .expect("error while building NoteBook Tauri application");
@@ -722,5 +872,169 @@ mod tests {
                 && content.contains(r#""$SYSDIR\ie4uinit.exe" -show"#),
             "POSTINSTALL hook must invoke WOW64-safe ie4uinit.exe -show"
         );
+    }
+
+    #[test]
+    fn close_request_state_machine_debounces_and_forces_stalled_renderer() {
+        assert_eq!(CLOSE_REQUESTED_EVENT, "nb://close-requested");
+        let base = Instant::now();
+        let mut state = CloseState::default();
+
+        // First native close request: intercept and ask the renderer to flush.
+        assert_eq!(
+            state.request(base, CLOSE_DEBOUNCE, CLOSE_FORCE_AFTER),
+            CloseAction::Emit
+        );
+        // Rapid duplicate (double click) is coalesced into the pending handshake.
+        assert_eq!(
+            state.request(base + Duration::from_millis(100), CLOSE_DEBOUNCE, CLOSE_FORCE_AFTER),
+            CloseAction::Ignore
+        );
+        // A later deliberate click while the renderer is still flushing re-emits once after the
+        // debounce, then suppresses another immediate duplicate.
+        assert_eq!(
+            state.request(base + Duration::from_millis(500), CLOSE_DEBOUNCE, CLOSE_FORCE_AFTER),
+            CloseAction::Emit
+        );
+        assert_eq!(
+            state.request(base + Duration::from_millis(600), CLOSE_DEBOUNCE, CLOSE_FORCE_AFTER),
+            CloseAction::Ignore
+        );
+        // Renderer hung past the grace period and user insists: force close after checkpoint.
+        assert_eq!(
+            state.request(base + CLOSE_FORCE_AFTER, CLOSE_DEBOUNCE, CLOSE_FORCE_AFTER),
+            CloseAction::ForceClose
+        );
+    }
+
+    #[test]
+    fn confirm_or_cancel_close_resets_pending_handshake() {
+        let base = Instant::now();
+        let mut state = CloseState::default();
+        assert_eq!(
+            state.request(base, CLOSE_DEBOUNCE, CLOSE_FORCE_AFTER),
+            CloseAction::Emit
+        );
+
+        // `confirm_close` / `cancel_close` clear the pending flag; a fresh close right away must
+        // emit again instead of being swallowed by the debounce.
+        state.clear();
+        assert_eq!(
+            state.request(base + Duration::from_millis(10), CLOSE_DEBOUNCE, CLOSE_FORCE_AFTER),
+            CloseAction::Emit
+        );
+        state.clear();
+        assert_eq!(
+            state.request(base + Duration::from_millis(20), CLOSE_DEBOUNCE, CLOSE_FORCE_AFTER),
+            CloseAction::Emit
+        );
+    }
+
+    #[test]
+    fn recover_after_failed_update_restores_store_and_watcher() {
+        use notebook_core::{CreateGroupInput, CreatePageInput};
+        use std::sync::mpsc;
+
+        let dir = std::env::temp_dir().join(format!(
+            "nb_recover_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let paths = PortablePaths::from_base_dir(&dir);
+        let mut store = NotebookStore::open_portable(paths.clone()).unwrap();
+        let group = store
+            .create_group(CreateGroupInput {
+                name: "Recovery".into(),
+                sort_order: None,
+            })
+            .unwrap();
+        let page = store
+            .create_page(CreatePageInput {
+                name: "Persisted".into(),
+                group_id: group.id.clone(),
+                parent_id: None,
+                sort_order: None,
+                icon: None,
+                full_width: None,
+            })
+            .unwrap();
+        let state = AppState::new(paths.clone(), store);
+
+        // Simulate the pre-install shutdown before `update.install` fails.
+        state.shutdown();
+        assert!(state.store.lock().unwrap().is_none());
+
+        let (tx, rx) = mpsc::channel::<(String, Vec<String>)>();
+        let tx = Mutex::new(tx);
+        let result = state.recover_after_failed_shutdown(move |store, enabled| {
+            DbWatcher::start_with_emitter(store, enabled, move |event, payload| {
+                let _ = tx.lock().unwrap().send((event.to_string(), payload.page_ids));
+            })
+        });
+        assert!(result.is_ok(), "recovery failed: {result:?}");
+        assert!(
+            state.watcher.lock().unwrap().is_some(),
+            "watcher must be reinstalled after recovery"
+        );
+
+        // The reopened store still exposes persisted data and accepts mutations (IPC path).
+        let created = {
+            let mut guard = state.store.lock().unwrap();
+            let reopened = guard.as_mut().expect("store must be reopened");
+            assert_eq!(reopened.get_page(&page.id).unwrap().name, "Persisted");
+            assert!(reopened.config().advanced.hot_reload_enabled);
+            reopened
+                .create_page(CreatePageInput {
+                    name: "After recovery".into(),
+                    group_id: group.id.clone(),
+                    parent_id: None,
+                    sort_order: None,
+                    icon: None,
+                    full_width: None,
+                })
+                .unwrap()
+        };
+        assert_eq!(created.name, "After recovery");
+
+        // An external CLI write must trigger the restarted watcher (proves enabled flag is live).
+        let mut cli = NotebookStore::open_portable(paths.clone()).unwrap();
+        let external = cli
+            .create_page(CreatePageInput {
+                name: "From CLI".into(),
+                group_id: group.id.clone(),
+                parent_id: None,
+                sort_order: None,
+                icon: None,
+                full_width: None,
+            })
+            .unwrap();
+        drop(cli);
+
+        let mut saw_external = false;
+        let deadline = Instant::now() + Duration::from_secs(6);
+        while Instant::now() < deadline {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            match rx.recv_timeout(remaining.min(Duration::from_millis(500))) {
+                Ok((event, page_ids)) => {
+                    assert_eq!(event, watcher::DB_CHANGED_EVENT);
+                    if page_ids.iter().any(|id| id == &external.id) {
+                        saw_external = true;
+                        break;
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        assert!(
+            saw_external,
+            "restarted watcher must emit external CLI changes after recovery"
+        );
+
+        state.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

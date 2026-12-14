@@ -5,6 +5,7 @@ import {
   useCallback,
   useEffect,
   useImperativeHandle,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -37,6 +38,7 @@ import {
   tocSignature,
 } from './serializer'
 import { looksLikeRichMarkdown, parseMarkdownToTipTapNodes } from './markdownParser'
+import { insertPastedBlockNodes } from './pasteInsertion'
 import { BlockIdExtension } from './extensions/blockId'
 import { QuoteBlock } from './extensions/quoteBlock'
 import { CalloutBlock } from './extensions/callout'
@@ -82,6 +84,7 @@ export const NoteEditor = forwardRef<NoteEditorHandle, NoteEditorProps>(function
     findQuery = '',
     activeFindMatch = null,
     onSaveBlocks,
+    onSaved,
     onLoadChildBlocks,
     onUploadAsset,
     onGenerateHtmlTemplate,
@@ -108,7 +111,10 @@ export const NoteEditor = forwardRef<NoteEditorHandle, NoteEditorProps>(function
   const pageVersionRef = useRef(page.version)
   const lastSavedVersionRef = useRef(page.version)
   const dirtyRef = useRef(false)
-  const savingRef = useRef(false)
+  const inFlightRef = useRef<Promise<boolean> | null>(null)
+  const conflictVersionRef = useRef<number | null>(null)
+  const lastPropBlocksRef = useRef(blocks)
+  const mountedRef = useRef(true)
   const saveTimerRef = useRef<number | null>(null)
   const suppressSaveRef = useRef(false)
   const lastTocSigRef = useRef('')
@@ -117,6 +123,8 @@ export const NoteEditor = forwardRef<NoteEditorHandle, NoteEditorProps>(function
   configRef.current = config
   const onSaveBlocksRef = useRef(onSaveBlocks)
   onSaveBlocksRef.current = onSaveBlocks
+  const onSavedRef = useRef(onSaved)
+  onSavedRef.current = onSaved
   const onUploadAssetRef = useRef(onUploadAsset)
   onUploadAssetRef.current = onUploadAsset
   const onNotifyRef = useRef(onNotify)
@@ -179,7 +187,6 @@ export const NoteEditor = forwardRef<NoteEditorHandle, NoteEditorProps>(function
 
   const initialDoc = useMemo(() => blocksToTipTapDoc(blocks), [])
 
-  const performSaveRef = useRef<() => Promise<void>>(async () => {})
   const scheduleSaveRef = useRef<() => void>(() => {})
 
   const editor = useEditor({
@@ -316,15 +323,9 @@ export const NoteEditor = forwardRef<NoteEditorHandle, NoteEditorProps>(function
               })
               .filter((n): n is NonNullable<typeof n> => n !== null)
             if (pmNodes.length > 0) {
-              let tr = view.state.tr.deleteSelection()
-              const insertAt = tr.selection.from
-              // If inside an empty paragraph, replace that paragraph cleanly
-              const $ins = tr.doc.resolve(insertAt)
-              if ($ins.parent.type.name === 'paragraph' && $ins.parent.content.size === 0) {
-                tr = tr.replaceWith($ins.before(), $ins.after(), pmNodes)
-              } else {
-                tr = tr.insert(insertAt, pmNodes)
-              }
+              // Block nodes pasted inside an inline-only toggle title are moved after the owning
+              // toggle instead of letting ProseMirror split the toggle (and duplicate its attrs).
+              const tr = insertPastedBlockNodes(view.state, pmNodes)
               view.dispatch(tr.scrollIntoView())
               return true
             }
@@ -396,36 +397,95 @@ export const NoteEditor = forwardRef<NoteEditorHandle, NoteEditorProps>(function
     }
   }, [editor, config.editor, config.appearance.reduced_motion])
 
-  // Implement save & debounced auto-save
-  const performSave = useCallback(async () => {
-    if (!editor || editor.isDestroyed || !dirtyRef.current || savingRef.current) return
+  // Serialized save coordinator: at most one request is in flight, and the loop keeps draining
+  // snapshots while edits continue to arrive. A rejected save leaves the page dirty for retry.
+  const performSave = useCallback((): Promise<boolean> => {
     if (saveTimerRef.current !== null) {
       window.clearTimeout(saveTimerRef.current)
       saveTimerRef.current = null
     }
-    savingRef.current = true
-    dirtyRef.current = false
-    const serialized = tipTapDocToBlocks(editor.state.doc, pageIdRef.current)
-    try {
-      const res = await onSaveBlocksRef.current(serialized, pageVersionRef.current)
-      pageVersionRef.current = res.version
-      lastSavedVersionRef.current = res.version
-    } catch (err) {
-      dirtyRef.current = true
-      onNotifyRef.current?.(
-        `保存页面失败：${err instanceof Error ? err.message : String(err)}`,
-        'error'
-      )
-    } finally {
-      savingRef.current = false
-      // If another edit arrived while saving, schedule follow-up save
-      if (dirtyRef.current) {
-        scheduleSaveRef.current()
+    const existing = inFlightRef.current
+    if (existing) return existing
+    if (conflictVersionRef.current !== null) return Promise.resolve(false)
+    if (!dirtyRef.current) return Promise.resolve(true)
+    if (!editor || editor.isDestroyed) return Promise.resolve(false)
+
+    const task = (async (): Promise<boolean> => {
+      // Yield once so `inFlightRef` is assigned before any synchronous failure can hit `finally`.
+      await Promise.resolve()
+      let ok = true
+      try {
+        while (dirtyRef.current) {
+          if (conflictVersionRef.current !== null) {
+            ok = false
+            break
+          }
+          if (!editor || editor.isDestroyed) {
+            ok = false
+            break
+          }
+          if (saveTimerRef.current !== null) {
+            window.clearTimeout(saveTimerRef.current)
+            saveTimerRef.current = null
+          }
+          const savePageId = pageIdRef.current
+          const expectedVersion = pageVersionRef.current
+          dirtyRef.current = false
+          try {
+            const serialized = tipTapDocToBlocks(editor.state.doc, savePageId)
+            const res = await onSaveBlocksRef.current(savePageId, serialized, expectedVersion)
+            if (res.page_id !== savePageId) {
+              throw new Error('保存返回的页面标识与当前页面不一致')
+            }
+            // Never apply a late result to a different page or after an external conflict appeared.
+            if (pageIdRef.current !== savePageId) {
+              ok = false
+              break
+            }
+            if (conflictVersionRef.current !== null) {
+              dirtyRef.current = true
+              ok = false
+              break
+            }
+            pageVersionRef.current = Math.max(pageVersionRef.current, res.version)
+            lastSavedVersionRef.current = Math.max(lastSavedVersionRef.current, res.version)
+            onSavedRef.current?.(savePageId, res.version)
+          } catch (err) {
+            dirtyRef.current = true
+            ok = false
+            if (
+              conflictVersionRef.current === null &&
+              pageIdRef.current === savePageId &&
+              mountedRef.current
+            ) {
+              onNotifyRef.current?.(
+                `保存页面失败：${err instanceof Error ? err.message : String(err)}`,
+                'error'
+              )
+            }
+            break
+          }
+        }
+        return ok && !dirtyRef.current && conflictVersionRef.current === null
+      } catch (err) {
+        dirtyRef.current = true
+        if (mountedRef.current) {
+          onNotifyRef.current?.(
+            `保存页面失败：${err instanceof Error ? err.message : String(err)}`,
+            'error'
+          )
+        }
+        return false
+      } finally {
+        inFlightRef.current = null
       }
-    }
+    })()
+    inFlightRef.current = task
+    return task
   }, [editor])
 
   const scheduleSave = useCallback(() => {
+    if (conflictVersionRef.current !== null) return
     if (saveTimerRef.current !== null) {
       window.clearTimeout(saveTimerRef.current)
     }
@@ -435,8 +495,44 @@ export const NoteEditor = forwardRef<NoteEditorHandle, NoteEditorProps>(function
     }, AUTO_SAVE_DELAY_MS)
   }, [performSave])
 
-  performSaveRef.current = performSave
   scheduleSaveRef.current = scheduleSave
+
+  const flushSave = useCallback(async (): Promise<boolean> => {
+    if (saveTimerRef.current !== null) {
+      window.clearTimeout(saveTimerRef.current)
+      saveTimerRef.current = null
+    }
+    while (true) {
+      if (conflictVersionRef.current !== null) return false
+      const existing = inFlightRef.current
+      if (existing) {
+        const ok = await existing
+        if (!ok) return false
+        continue
+      }
+      if (!dirtyRef.current) return true
+      if (!editor || editor.isDestroyed) return false
+      const ok = await performSave()
+      if (!ok) return false
+      if (!dirtyRef.current && inFlightRef.current === null) return true
+    }
+  }, [editor, performSave])
+
+  const markExternalConflict = useCallback((externalVersion: number) => {
+    if (conflictVersionRef.current === externalVersion) return
+    conflictVersionRef.current = externalVersion
+    dirtyRef.current = true
+    if (saveTimerRef.current !== null) {
+      window.clearTimeout(saveTimerRef.current)
+      saveTimerRef.current = null
+    }
+    if (mountedRef.current) {
+      onNotifyRef.current?.(
+        '检测到当前页面已有外部更新：本地编辑已保留且未覆盖外部版本，请先复制需要的本地修改，再刷新页面载入最新内容。',
+        'error'
+      )
+    }
+  }, [])
 
   const onToggleFoldPersist = useCallback(() => {
     if (configRef.current.editor.remember_fold_state) {
@@ -454,49 +550,64 @@ export const NoteEditor = forwardRef<NoteEditorHandle, NoteEditorProps>(function
     onTocChangeRef.current(items)
   }, [editor])
 
-  // Synchronize external page changes or hot-reload (`nb://db-changed` / snapshot rollback)
-  useEffect(() => {
+  // Synchronize external page changes or hot-reload (`nb://db-changed` / snapshot rollback).
+  // A new `blocks` reference means external content; a metadata/ack version bump keeps the
+  // same blocks reference. External content never silently replaces local dirty/saving work.
+  useLayoutEffect(() => {
     if (!editor || editor.isDestroyed) return
     const isDifferentPage = page.id !== pageIdRef.current
-    const isExternalVersionBump =
-      page.id === pageIdRef.current &&
-      page.version > lastSavedVersionRef.current &&
-      !dirtyRef.current &&
-      !savingRef.current
+    const blocksChanged = isDifferentPage || blocks !== lastPropBlocksRef.current
 
-    if (isDifferentPage || isExternalVersionBump) {
-      pageIdRef.current = page.id
-      pageVersionRef.current = page.version
-      lastSavedVersionRef.current = page.version
-      dirtyRef.current = false
-      if (saveTimerRef.current !== null) {
-        window.clearTimeout(saveTimerRef.current)
-        saveTimerRef.current = null
+    if (!blocksChanged) {
+      if (page.version > pageVersionRef.current) {
+        // Own metadata updates and save acknowledgements bump the backend version without
+        // replacing document content; follow that version so the next save keeps its lock.
+        if (conflictVersionRef.current !== null) return
+        pageVersionRef.current = page.version
+        lastSavedVersionRef.current = Math.max(lastSavedVersionRef.current, page.version)
       }
-      suppressSaveRef.current = true
-      try {
-        editor.commands.setContent(blocksToTipTapDoc(blocks), false)
-        const items = extractTocItemsFromDoc(editor.state.doc)
-        lastTocSigRef.current = tocSignature(items)
-        setTocItems(items)
-        onTocChangeRef.current(items)
-      } finally {
-        suppressSaveRef.current = false
-      }
-    } else if (page.version > pageVersionRef.current) {
-      pageVersionRef.current = page.version
+      return
     }
-  }, [editor, page.id, page.version, blocks])
 
-  // Flush pending save on unmount
+    if (!isDifferentPage && (dirtyRef.current || inFlightRef.current !== null)) {
+      // Do not advance pageVersionRef here: the in-memory document must never be written under
+      // an external version it does not contain.
+      lastPropBlocksRef.current = blocks
+      markExternalConflict(page.version)
+      return
+    }
+
+    lastPropBlocksRef.current = blocks
+    pageIdRef.current = page.id
+    pageVersionRef.current = page.version
+    lastSavedVersionRef.current = page.version
+    dirtyRef.current = false
+    conflictVersionRef.current = null
+    if (saveTimerRef.current !== null) {
+      window.clearTimeout(saveTimerRef.current)
+      saveTimerRef.current = null
+    }
+    suppressSaveRef.current = true
+    try {
+      editor.commands.setContent(blocksToTipTapDoc(blocks), false)
+      const items = extractTocItemsFromDoc(editor.state.doc)
+      lastTocSigRef.current = tocSignature(items)
+      setTocItems(items)
+      onTocChangeRef.current(items)
+    } finally {
+      suppressSaveRef.current = false
+    }
+  }, [editor, page.id, page.version, blocks, markExternalConflict])
+
+  // Unmount only cancels the debounce timer. Closing/switching is driven by the shell, which
+  // awaits flushSave() before proceeding and keeps the current page/window when it fails.
   useEffect(() => {
+    mountedRef.current = true
     return () => {
+      mountedRef.current = false
       if (saveTimerRef.current !== null) {
         window.clearTimeout(saveTimerRef.current)
         saveTimerRef.current = null
-      }
-      if (dirtyRef.current) {
-        void performSaveRef.current()
       }
     }
   }, [])
@@ -695,9 +806,7 @@ export const NoteEditor = forwardRef<NoteEditorHandle, NoteEditorProps>(function
         editor.commands.focus(position)
       },
       focusOrAppendTrailingParagraph,
-      async flushSave() {
-        await performSave()
-      },
+      flushSave,
     }),
     [
       editor,
@@ -708,6 +817,7 @@ export const NoteEditor = forwardRef<NoteEditorHandle, NoteEditorProps>(function
       setFindHighlight,
       focusOrAppendTrailingParagraph,
       performSave,
+      flushSave,
     ]
   )
 
@@ -789,7 +899,7 @@ export const NoteEditor = forwardRef<NoteEditorHandle, NoteEditorProps>(function
         onClick={handleRootBlankClick}
         className="nb-editor-root nb-editor-canvas"
       >
-        <div ref={surfaceRef} className="nb-editor-surface pl-8 sm:pl-6">
+        <div ref={surfaceRef} className="nb-editor-surface pl-[68px]">
           {editor && <BlockGutterControls editor={editor} surfaceRef={surfaceRef} />}
           <EditorContent editor={editor} />
         </div>

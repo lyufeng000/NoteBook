@@ -24,7 +24,9 @@ pub fn put_asset(
 ) -> CoreResult<AssetMeta> {
     let mime_trimmed = mime.trim();
     if mime_trimmed.is_empty() {
-        return Err(CoreError::Validation("Asset MIME type cannot be empty".into()));
+        return Err(CoreError::Validation(
+            "Asset MIME type cannot be empty".into(),
+        ));
     }
     let hash = sha256_hex(data);
     let now = now_ms();
@@ -137,72 +139,68 @@ pub fn list_assets(conn: &Connection) -> CoreResult<Vec<AssetMeta>> {
 
 /// Garbage-collect unreferenced `asset_blobs` and optionally run `VACUUM` + `wal_checkpoint(TRUNCATE)`.
 pub fn gc_orphan_assets(conn: &mut Connection, options: GcOptions) -> CoreResult<GcResult> {
-    let mut all_assets: Vec<(String, i64)> = {
-        let mut stmt = conn.prepare("SELECT hash, size_bytes FROM asset_blobs")?;
-        let rows = stmt
-            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
-            .collect::<Result<Vec<_>, _>>()?;
-        rows
-    };
+    // Hold a single write transaction (BEGIN IMMEDIATE) across asset enumeration, reference
+    // scanning (blocks + optional snapshots), and deletion. A concurrent writer either commits
+    // its reference before our scan starts, or waits until GC has committed.
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
-    if all_assets.is_empty() {
-        let vacuumed = if options.run_vacuum {
-            conn.execute_batch("VACUUM;")?;
-            let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
-            true
-        } else {
-            false
-        };
-        return Ok(GcResult {
-            deleted_assets: 0,
-            reclaimed_bytes: 0,
-            vacuumed,
-        });
-    }
-
-    let mut referenced: HashSet<String> = HashSet::new();
-
-    // 1. Scan all blocks (`props_json` & `content_json`) including blocks of trashed pages
-    //    so pages still inside the 30-day trash keep their images intact.
+    let mut orphans: Vec<(String, i64)> = Vec::new();
     {
-        let mut stmt = conn.prepare("SELECT props_json, content_json FROM blocks")?;
-        let mut rows = stmt.query([])?;
-        while let Some(row) = rows.next()? {
-            let props: String = row.get(0)?;
-            let content: String = row.get(1)?;
-            extract_sha256_hashes(&props, &mut referenced);
-            extract_sha256_hashes(&content, &mut referenced);
-        }
-    }
+        let all_assets: Vec<(String, i64)> = {
+            let mut stmt = tx.prepare("SELECT hash, size_bytes FROM asset_blobs")?;
+            let rows = stmt
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+                .collect::<Result<Vec<_>, _>>()?;
+            rows
+        };
 
-    // 2. Optionally preserve assets referenced inside zstd-compressed page snapshots.
-    if options.keep_snapshot_refs {
-        let mut stmt = conn.prepare("SELECT blocks_zstd FROM page_snapshots")?;
-        let mut rows = stmt.query([])?;
-        while let Some(row) = rows.next()? {
-            let blob: Vec<u8> = row.get(0)?;
-            if let Ok(decoded) = zstd::decode_all(blob.as_slice()) {
-                let text = String::from_utf8_lossy(&decoded);
-                extract_sha256_hashes(&text, &mut referenced);
+        if !all_assets.is_empty() {
+            let mut referenced: HashSet<String> = HashSet::new();
+
+            // 1. Scan all blocks (`props_json` & `content_json`) including blocks of trashed pages
+            //    so pages still inside the 30-day trash keep their images intact.
+            {
+                let mut stmt = tx.prepare("SELECT props_json, content_json FROM blocks")?;
+                let mut rows = stmt.query([])?;
+                while let Some(row) = rows.next()? {
+                    let props: String = row.get(0)?;
+                    let content: String = row.get(1)?;
+                    extract_sha256_hashes(&props, &mut referenced);
+                    extract_sha256_hashes(&content, &mut referenced);
+                }
+            }
+
+            // 2. Optionally preserve assets referenced inside zstd-compressed page snapshots.
+            if options.keep_snapshot_refs {
+                let mut stmt = tx.prepare("SELECT blocks_zstd FROM page_snapshots")?;
+                let mut rows = stmt.query([])?;
+                while let Some(row) = rows.next()? {
+                    let blob: Vec<u8> = row.get(0)?;
+                    if let Ok(decoded) = zstd::decode_all(blob.as_slice()) {
+                        let text = String::from_utf8_lossy(&decoded);
+                        extract_sha256_hashes(&text, &mut referenced);
+                    }
+                }
+            }
+
+            orphans = all_assets
+                .into_iter()
+                .filter(|(h, _)| !referenced.contains(h))
+                .collect();
+
+            if !orphans.is_empty() {
+                let mut del_stmt = tx.prepare("DELETE FROM asset_blobs WHERE hash = ?1")?;
+                for (hash, _) in &orphans {
+                    del_stmt.execute([hash])?;
+                }
             }
         }
     }
 
-    all_assets.retain(|(h, _)| !referenced.contains(h));
+    tx.commit()?;
 
-    let deleted_assets = all_assets.len();
-    let reclaimed_bytes: i64 = all_assets.iter().map(|(_, sz)| *sz).sum();
-
-    if deleted_assets > 0 {
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        {
-            let mut del_stmt = tx.prepare("DELETE FROM asset_blobs WHERE hash = ?1")?;
-            for (hash, _) in &all_assets {
-                del_stmt.execute([hash])?;
-            }
-        }
-        tx.commit()?;
-    }
+    let deleted_assets = orphans.len();
+    let reclaimed_bytes: i64 = orphans.iter().map(|(_, sz)| *sz).sum();
 
     let vacuumed = if options.run_vacuum {
         conn.execute_batch("VACUUM;")?;

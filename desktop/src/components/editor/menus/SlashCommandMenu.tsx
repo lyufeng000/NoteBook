@@ -537,6 +537,8 @@ export function SlashCommandMenu({ editor }: SlashCommandMenuProps) {
   useEffect(() => {
     if (!slash.open) return
     const onKeyDown = (e: KeyboardEvent) => {
+      // IME composition owns Enter/Arrow/Escape until the text is committed.
+      if (e.isComposing || e.keyCode === 229) return
       if (e.key === 'ArrowDown') {
         e.preventDefault()
         e.stopPropagation()

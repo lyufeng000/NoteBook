@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 
-use crate::error::CoreResult;
+use crate::error::{CoreError, CoreResult};
 use crate::schema;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -19,6 +19,18 @@ pub struct CheckpointStats {
 pub struct NotebookDb {
     conn: Connection,
     path: Option<PathBuf>,
+    read_only: bool,
+    _temp_dir: Option<TempImportDir>,
+}
+
+struct TempImportDir {
+    path: PathBuf,
+}
+
+impl Drop for TempImportDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
 }
 
 impl NotebookDb {
@@ -39,6 +51,94 @@ impl NotebookDb {
         Ok(Self {
             conn,
             path: Some(path),
+            read_only: false,
+            _temp_dir: None,
+        })
+    }
+
+    /// Open an existing `.nb` database strictly read-only.
+    ///
+    /// The file is never created, migrated, switched to WAL, or checkpointed. Format id,
+    /// schema version and required table columns are validated instead of running migrations.
+    pub fn open_file_read_only(path: impl AsRef<Path>) -> CoreResult<Self> {
+        let path = path.as_ref().to_path_buf();
+        if !path.exists() {
+            return Err(CoreError::Validation(format!(
+                "Notebook file does not exist: {}",
+                path.display()
+            )));
+        }
+        if !path.is_file() {
+            return Err(CoreError::Validation(format!(
+                "Notebook path is not a file: {}",
+                path.display()
+            )));
+        }
+        let has_live_sidecar = ["-wal", "-shm", "-journal"].iter().any(|suffix| {
+            let side = PathBuf::from(format!("{}{suffix}", path.to_string_lossy()));
+            fs::metadata(&side).map(|m| m.len() > 0).unwrap_or(false)
+        });
+        if has_live_sidecar {
+            // Uncheckpointed WAL/journal contents live in sidecar files. Work on a private copy
+            // so SQLite recovery can include them without creating/modifying any source sidecar.
+            let temp_dir = std::env::temp_dir().join(format!(
+                "notebook-readonly-{}-{:016x}",
+                std::process::id(),
+                rand::random::<u64>()
+            ));
+            fs::create_dir_all(&temp_dir)?;
+            let copy_main = temp_dir.join("snapshot.nb");
+            fs::copy(&path, &copy_main)?;
+            for suffix in ["-wal", "-shm", "-journal"] {
+                let side = PathBuf::from(format!("{}{suffix}", path.to_string_lossy()));
+                if side.exists() {
+                    let dest = PathBuf::from(format!("{}{suffix}", copy_main.to_string_lossy()));
+                    fs::copy(&side, dest)?;
+                }
+            }
+            let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+            let mut conn = Connection::open_with_flags(&copy_main, flags).map_err(|e| {
+                let _ = fs::remove_dir_all(&temp_dir);
+                CoreError::Validation(format!(
+                    "Unable to open notebook read-only {}: {e}",
+                    path.display()
+                ))
+            })?;
+            if let Err(err) = (|| -> CoreResult<()> {
+                schema::configure_connection(&conn, true)?;
+                schema::validate_existing_schema(&conn)?;
+                Ok(())
+            })() {
+                let _ = fs::remove_dir_all(&temp_dir);
+                return Err(err);
+            }
+            let _ = &mut conn;
+            return Ok(Self {
+                conn,
+                path: Some(path),
+                read_only: true,
+                _temp_dir: Some(TempImportDir { path: temp_dir }),
+            });
+        }
+        // Single self-contained file: SQLite immutable=1 opens it without locks, WAL recovery
+        // sidecars, or journal writes even if the database header records journal_mode=WAL.
+        let uri = sqlite_immutable_uri(&path);
+        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX
+            | OpenFlags::SQLITE_OPEN_URI;
+        let conn = Connection::open_with_flags(&uri, flags).map_err(|e| {
+            CoreError::Validation(format!(
+                "Unable to open notebook read-only {}: {e}",
+                path.display()
+            ))
+        })?;
+        schema::configure_read_only_connection(&conn)?;
+        schema::validate_existing_schema(&conn)?;
+        Ok(Self {
+            conn,
+            path: Some(path),
+            read_only: true,
+            _temp_dir: None,
         })
     }
 
@@ -47,7 +147,12 @@ impl NotebookDb {
         let mut conn = Connection::open_in_memory()?;
         schema::configure_connection(&conn, false)?;
         schema::migrate(&mut conn)?;
-        Ok(Self { conn, path: None })
+        Ok(Self {
+            conn,
+            path: None,
+            read_only: false,
+            _temp_dir: None,
+        })
     }
 
     pub fn conn(&self) -> &Connection {
@@ -94,17 +199,15 @@ impl NotebookDb {
 
     /// Execute `PRAGMA wal_checkpoint(TRUNCATE)` so idle/exiting storage stays a clean single `.nb` file.
     pub fn checkpoint_truncate(&self) -> CoreResult<CheckpointStats> {
-        let stats = self.conn.query_row(
-            "PRAGMA wal_checkpoint(TRUNCATE)",
-            [],
-            |row| {
+        let stats = self
+            .conn
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
                 Ok(CheckpointStats {
                     busy: row.get(0)?,
                     log_frames: row.get(1)?,
                     checkpointed_frames: row.get(2)?,
                 })
-            },
-        )?;
+            })?;
         Ok(stats)
     }
 
@@ -119,7 +222,7 @@ impl NotebookDb {
 
     /// Explicitly checkpoint and close the database connection.
     pub fn close(self) -> CoreResult<()> {
-        if self.path.is_some() {
+        if self.path.is_some() && !self.read_only {
             let _ = self.checkpoint_truncate();
         }
         Ok(())
@@ -128,8 +231,26 @@ impl NotebookDb {
 
 impl Drop for NotebookDb {
     fn drop(&mut self) {
-        if self.path.is_some() {
+        if self.path.is_some() && !self.read_only {
             let _ = self.checkpoint_truncate();
         }
     }
+}
+
+fn sqlite_immutable_uri(path: &Path) -> String {
+    let abs = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let raw = abs.to_string_lossy().replace('\\', "/");
+    let raw = raw.strip_prefix("//?/").unwrap_or(&raw);
+    let mut encoded = String::with_capacity(raw.len() + 8);
+    for b in raw.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(*b, b'/' | b':' | b'-' | b'_' | b'.' | b'~') {
+            encoded.push(*b as char);
+        } else {
+            encoded.push_str(&format!("%{b:02X}"));
+        }
+    }
+    format!(
+        "file:///{}?mode=ro&immutable=1",
+        encoded.trim_start_matches('/')
+    )
 }

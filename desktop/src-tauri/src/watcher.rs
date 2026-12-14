@@ -68,6 +68,20 @@ impl DbWatcher {
         store: Arc<Mutex<Option<NotebookStore>>>,
         hot_reload_enabled: bool,
     ) -> Self {
+        Self::start_with_emitter(store, hot_reload_enabled, move |event, payload| {
+            let _ = app.emit(event, payload);
+        })
+    }
+
+    /// Testable constructor with an injectable event sink instead of a concrete Tauri handle.
+    pub fn start_with_emitter<F>(
+        store: Arc<Mutex<Option<NotebookStore>>>,
+        hot_reload_enabled: bool,
+        emit: F,
+    ) -> Self
+    where
+        F: Fn(&str, DbChangedPayload) + Send + 'static,
+    {
         let stop = Arc::new(AtomicBool::new(false));
         let enabled = Arc::new(AtomicBool::new(hot_reload_enabled));
 
@@ -141,7 +155,7 @@ impl DbWatcher {
 
                         if last_emit.elapsed() >= MIN_EMIT_INTERVAL {
                             last_emit = Instant::now();
-                            let _ = app.emit(
+                            emit(
                                 DB_CHANGED_EVENT,
                                 DbChangedPayload {
                                     page_ids: changed_ids,
