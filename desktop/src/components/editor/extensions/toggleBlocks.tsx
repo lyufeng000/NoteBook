@@ -553,7 +553,7 @@ function ToggleSummaryView({ editor, getPos, node }: NodeViewProps) {
         className={`nb-toggle-chevron nb-glass-micro ${collapsed ? '' : 'is-open'}`}
       >
         {isLoading ? (
-          <Loader2 className="h-3.5 w-3.5 animate-spin text-blue-500" />
+          <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--nb-accent)]" />
         ) : (
           <ChevronRight className="h-4 w-4 transition-transform duration-150" />
         )}

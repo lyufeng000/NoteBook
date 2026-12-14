@@ -1,13 +1,7 @@
 import type { JSONContent } from '@tiptap/core'
 import type { Node as ProseMirrorNode } from '@tiptap/pm/model'
-import type {
-  Block,
-  BlockBgColor,
-  BlockProps,
-  BlockType,
-  HtmlEmbedProps,
-  TocItem,
-} from '@/lib/types'
+import type { Block, BlockBgColor, BlockProps, BlockType, HtmlEmbedProps, TocItem } from '@/lib/types'
+import { NAMED_BLOCK_BG_COLORS, normalizeHexColor } from '@/lib/colors'
 import { generateShortId } from '@/lib/utils'
 
 const INLINE_NODE_TYPES = new Set(['text', 'inlineMath', 'hardBreak'])
@@ -20,20 +14,15 @@ export function clampHeadingLevel(level: unknown): 1 | 2 | 3 | 4 {
 }
 
 export function normalizeBgColor(color: unknown): BlockBgColor {
-  const valid: BlockBgColor[] = [
-    'default',
-    'gray',
-    'brown',
-    'orange',
-    'yellow',
-    'green',
-    'blue',
-    'purple',
-    'pink',
-    'red',
-  ]
-  if (typeof color === 'string' && valid.includes(color as BlockBgColor)) {
-    return color as BlockBgColor
+  if (typeof color === 'string') {
+    const trimmed = color.trim()
+    if ((NAMED_BLOCK_BG_COLORS as ReadonlyArray<string>).includes(trimmed)) {
+      return trimmed as BlockBgColor
+    }
+    const hex = normalizeHexColor(trimmed)
+    if (hex) {
+      return hex as BlockBgColor
+    }
   }
   return 'default'
 }
@@ -329,7 +318,7 @@ export function blockToTipTapNode(block: Block): JSONContent {
         attrs: {
           blockId: id,
           icon: typeof props.icon === 'string' && props.icon.length > 0 ? props.icon : '✦',
-          bgColor: normalizeBgColor(props.bg_color ?? 'blue'),
+          bgColor: normalizeBgColor(props.bg_color ?? 'default'),
         },
         content: normalizeContainerChildren(block),
       }
@@ -358,6 +347,7 @@ export function blockToTipTapNode(block: Block): JSONContent {
           language: typeof props.language === 'string' && props.language.length > 0 ? props.language : null,
           showLineNumbers: typeof props.show_line_numbers === 'boolean' ? props.show_line_numbers : null,
           wrap: typeof props.wrap === 'boolean' ? props.wrap : null,
+          bgColor: normalizeBgColor(props.bg_color),
         },
         content: codeText.length > 0 ? [{ type: 'text', text: codeText }] : [],
       }
@@ -369,6 +359,7 @@ export function blockToTipTapNode(block: Block): JSONContent {
         attrs: {
           blockId: id,
           latex: typeof props.latex === 'string' ? props.latex : block.plain_text || '',
+          bgColor: normalizeBgColor(props.bg_color),
         },
       }
 
@@ -663,6 +654,7 @@ function serializeNodeToBlock(
 
     case 'codeBlock': {
       const code = node.textContent
+      const bgColor = normalizeBgColor(node.attrs.bgColor)
       const props: BlockProps = {
         language: typeof node.attrs.language === 'string' && node.attrs.language ? node.attrs.language : 'plaintext',
       }
@@ -671,6 +663,9 @@ function serializeNodeToBlock(
       }
       if (typeof node.attrs.wrap === 'boolean') {
         props.wrap = node.attrs.wrap
+      }
+      if (bgColor !== 'default') {
+        props.bg_color = bgColor
       }
       return {
         id: blockId,
@@ -687,13 +682,18 @@ function serializeNodeToBlock(
 
     case 'mathBlock': {
       const latex = String(node.attrs.latex ?? '')
+      const bgColor = normalizeBgColor(node.attrs.bgColor)
+      const props: BlockProps = { latex }
+      if (bgColor !== 'default') {
+        props.bg_color = bgColor
+      }
       return {
         id: blockId,
         page_id: pageId,
         parent_block_id: parentBlockId,
         type: 'math_block',
         sort_order: sortOrder,
-        props: { latex },
+        props,
         content: [],
         plain_text: latex,
         updated_at: now,

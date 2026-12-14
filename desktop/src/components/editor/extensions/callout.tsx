@@ -1,9 +1,11 @@
-import { useState, useRef, useEffect } from 'react'
+import { useState, useRef, useEffect, type CSSProperties } from 'react'
 import { createPortal } from 'react-dom'
 import { Node, mergeAttributes, wrappingInputRule } from '@tiptap/core'
 import { NodeViewContent, NodeViewWrapper, ReactNodeViewRenderer, type NodeViewProps } from '@tiptap/react'
+import { isCustomHexColor, isPastelHex } from '@/lib/colors'
 import type { BlockBgColor } from '@/lib/types'
-import { BLOCK_BG_COLORS } from './quoteBlock'
+import { normalizeBgColor } from '../serializer'
+import { BlockBgColorPalette } from '../menus/BlockColorPicker'
 import { useEditorContext } from '../EditorContext'
 import { FloatingGlassSurface } from '../FloatingGlassSurface'
 
@@ -16,7 +18,9 @@ function CalloutNodeView({ node, updateAttributes, editor }: NodeViewProps) {
   const triggerRef = useRef<HTMLDivElement>(null)
   const popoverRef = useRef<HTMLDivElement>(null)
   const icon = String(node.attrs.icon || '✦')
-  const bgColor = (node.attrs.bgColor as BlockBgColor) || 'blue'
+  const rawBg = node.attrs.bgColor
+  const bgColor = (rawBg ? normalizeBgColor(rawBg) : 'default') as BlockBgColor
+  const isCustomBg = isCustomHexColor(bgColor)
   const blockId = typeof node.attrs.blockId === 'string' ? node.attrs.blockId : undefined
 
   useEffect(() => {
@@ -26,9 +30,10 @@ function CalloutNodeView({ node, updateAttributes, editor }: NodeViewProps) {
     }
     const rect = triggerRef.current?.getBoundingClientRect()
     if (rect) {
-      const w = 236
+      const w = 260
+      const h = 290
       const x = Math.max(12, Math.min(window.innerWidth - w - 12, rect.left))
-      const y = rect.bottom + 8 + 180 < window.innerHeight ? rect.bottom + 8 : Math.max(12, rect.top - 180)
+      const y = rect.bottom + 8 + h < window.innerHeight ? rect.bottom + 8 : Math.max(12, rect.top - h)
       setCoords({ x, y })
     }
     const handlePointerDown = (e: MouseEvent) => {
@@ -51,7 +56,9 @@ function CalloutNodeView({ node, updateAttributes, editor }: NodeViewProps) {
       data-type="callout"
       data-block-id={blockId}
       data-bg-color={bgColor}
-      className={`nb-callout nb-bg-${bgColor}`}
+      data-bg-tone={isCustomBg ? (isPastelHex(bgColor) ? 'pastel' : 'vivid') : undefined}
+      style={isCustomBg ? ({ '--nb-custom-bg': bgColor } as CSSProperties) : undefined}
+      className={`nb-callout ${isCustomBg ? 'nb-bg-custom' : `nb-bg-${bgColor}`}`}
     >
       <div className="nb-callout-icon-wrap" contentEditable={false} ref={triggerRef}>
         <button
@@ -77,7 +84,7 @@ function CalloutNodeView({ node, updateAttributes, editor }: NodeViewProps) {
               <FloatingGlassSurface
                 enabled={ctx.config.appearance.liquid_glass_enabled}
                 blur={4}
-                className="w-[236px] p-3"
+                className="w-[260px] p-3"
               >
                 <div className="mb-1.5 text-[11px] font-medium opacity-65">
                   选择图标
@@ -93,7 +100,7 @@ function CalloutNodeView({ node, updateAttributes, editor }: NodeViewProps) {
                       }}
                       className={`flex h-7 w-7 cursor-pointer items-center justify-center rounded-lg text-sm transition-colors ${
                         sym === icon
-                          ? 'nb-glass-active text-[#1d4ed8] dark:text-[#bfdbfe]'
+                          ? 'nb-glass-active text-[var(--nb-accent-text)]'
                           : 'nb-glass-micro'
                       }`}
                     >
@@ -101,25 +108,13 @@ function CalloutNodeView({ node, updateAttributes, editor }: NodeViewProps) {
                     </button>
                   ))}
                 </div>
-                <div className="mb-1.5 text-[11px] font-medium opacity-65">
-                  背景底色
-                </div>
-                <div className="flex flex-wrap gap-1.5">
-                  {BLOCK_BG_COLORS.map((c) => (
-                    <button
-                      key={c.value}
-                      type="button"
-                      title={c.label}
-                      onClick={() => {
-                        updateAttributes({ bgColor: c.value })
-                        setPickerOpen(false)
-                      }}
-                      className={`h-5 w-5 cursor-pointer rounded-full border transition-transform hover:scale-110 ${c.swatchClass} ${
-                        bgColor === c.value ? 'ring-2 ring-blue-500 ring-offset-1 dark:ring-offset-neutral-900' : ''
-                      }`}
-                    />
-                  ))}
-                </div>
+                <BlockBgColorPalette
+                  value={bgColor}
+                  onSelect={(nextBg) => {
+                    updateAttributes({ bgColor: nextBg })
+                    setPickerOpen(false)
+                  }}
+                />
               </FloatingGlassSurface>
             </div>,
             document.body
@@ -145,9 +140,22 @@ export const CalloutBlock = Node.create({
         renderHTML: (attrs) => ({ 'data-icon': attrs.icon || '✦' }),
       },
       bgColor: {
-        default: 'blue' as BlockBgColor,
-        parseHTML: (el) => (el.getAttribute('data-bg-color') as BlockBgColor) || 'blue',
-        renderHTML: (attrs) => ({ 'data-bg-color': attrs.bgColor || 'blue' }),
+        default: 'default' as BlockBgColor,
+        parseHTML: (el) => {
+          const raw = el.getAttribute('data-bg-color')
+          return raw ? normalizeBgColor(raw) : ('default' as BlockBgColor)
+        },
+        renderHTML: (attrs) => {
+          const val = attrs.bgColor ? normalizeBgColor(attrs.bgColor) : ('default' as BlockBgColor)
+          if (isCustomHexColor(val)) {
+            return {
+              'data-bg-color': val,
+              'data-bg-tone': isPastelHex(val) ? 'pastel' : 'vivid',
+              style: `--nb-custom-bg: ${val}`,
+            }
+          }
+          return { 'data-bg-color': val }
+        },
       },
     }
   },
@@ -157,11 +165,13 @@ export const CalloutBlock = Node.create({
   },
 
   renderHTML({ HTMLAttributes }) {
+    const val = HTMLAttributes['data-bg-color']
+    const isCustom = isCustomHexColor(val)
     return [
       'aside',
       mergeAttributes(HTMLAttributes, {
         'data-type': 'callout',
-        class: `nb-callout nb-bg-${HTMLAttributes['data-bg-color'] || 'blue'}`,
+        class: `nb-callout ${isCustom ? 'nb-bg-custom' : `nb-bg-${val || 'default'}`}`,
       }),
       0,
     ]
@@ -176,7 +186,7 @@ export const CalloutBlock = Node.create({
       wrappingInputRule({
         find: /^::callout\s$/,
         type: this.type,
-        getAttributes: () => ({ icon: '✦', bgColor: 'blue' }),
+        getAttributes: () => ({ icon: '✦', bgColor: 'default' }),
       }),
     ]
   },

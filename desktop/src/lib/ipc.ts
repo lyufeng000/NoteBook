@@ -68,6 +68,7 @@ function loadMockConfig(): AppConfig {
     const parsed = JSON.parse(raw) as Partial<AppConfig>
     return {
       appearance: { ...DEFAULT_APP_CONFIG.appearance, ...(parsed.appearance ?? {}) },
+      block_colors: { ...DEFAULT_APP_CONFIG.block_colors, ...(parsed.block_colors ?? {}) },
       editor: { ...DEFAULT_APP_CONFIG.editor, ...(parsed.editor ?? {}) },
       shortcuts: { ...DEFAULT_APP_CONFIG.shortcuts, ...(parsed.shortcuts ?? {}) },
       advanced: { ...DEFAULT_APP_CONFIG.advanced, ...(parsed.advanced ?? {}) },
@@ -859,7 +860,7 @@ export const notebookApi = {
 
   async getAppInfo(): Promise<AppInfo> {
     const fallbackInfo: AppInfo = {
-      version: '0.1.5',
+      version: '0.1.6',
       update_endpoint:
         'https://github.com/lyufeng000/NoteBook/releases/latest/download/latest.json',
       repo_url: 'https://github.com/lyufeng000/NoteBook',
@@ -878,8 +879,8 @@ export const notebookApi = {
     if (!isTauriEnv()) {
       return {
         available: false,
-        current_version: '0.1.5',
-        latest_version: '0.1.5',
+        current_version: '0.1.6',
+        latest_version: '0.1.6',
         body: null,
         date: null,
       }
@@ -889,7 +890,7 @@ export const notebookApi = {
     } catch (err) {
       return {
         available: false,
-        current_version: '0.1.5',
+        current_version: '0.1.6',
         latest_version: null,
         body: null,
         date: null,

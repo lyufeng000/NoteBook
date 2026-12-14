@@ -1,6 +1,8 @@
 use std::fs;
 
-use notebook_core::config::{AppConfig, CaretBlinkStyle, LineHeightDensity, ThemeMode};
+use notebook_core::config::{
+    normalize_hex_color, AppConfig, CaretBlinkStyle, LineHeightDensity, ThemeMode,
+};
 use notebook_core::html_template::{
     generate_responsive_html_template, HtmlHeightMode, HtmlTemplateRequest, HtmlWidthMode,
 };
@@ -1218,6 +1220,49 @@ fn config_read_write_sanitize_patch_and_reset() {
     let reset = store.reset_config().unwrap();
     assert_eq!(reset, AppConfig::default());
     assert_eq!(reset.appearance.theme, ThemeMode::Light);
+}
+
+#[test]
+fn block_colors_config_sanitization_patch_and_reset() {
+    let dir = tempdir().unwrap();
+    let paths = PortablePaths::from_base_dir(dir.path());
+    let mut store = NotebookStore::open_portable(paths).unwrap();
+
+    assert_eq!(store.config().block_colors.quote_bg, "");
+    assert_eq!(store.config().block_colors.code_bg, "");
+
+    let mut cfg = store.config().clone();
+    cfg.block_colors.quote_bg = " #AbC ".into();
+    cfg.block_colors.code_bg = "#10B981".into();
+    cfg.block_colors.math_bg = "javascript:alert(1)".into();
+    cfg.block_colors.highlight_bg = "red;x:1".into();
+    let saved = store.save_config(cfg).unwrap();
+    assert_eq!(saved.block_colors.quote_bg, "#aabbcc");
+    assert_eq!(saved.block_colors.code_bg, "#10b981");
+    assert_eq!(saved.block_colors.math_bg, "");
+    assert_eq!(saved.block_colors.highlight_bg, "");
+
+    let patched = store
+        .patch_config("block_colors.callout_bg", json!("#8b5cf6"))
+        .unwrap();
+    assert_eq!(patched.block_colors.callout_bg, "#8b5cf6");
+    let reloaded = store.reload_config().unwrap();
+    assert_eq!(reloaded.block_colors.callout_bg, "#8b5cf6");
+    assert_eq!(reloaded.block_colors.code_bg, "#10b981");
+
+    let reset = store.reset_config().unwrap();
+    assert_eq!(reset.block_colors.callout_bg, "");
+    assert_eq!(reset.block_colors.code_bg, "");
+}
+
+#[test]
+fn normalize_hex_color_validates_and_expands_shorthand() {
+    assert_eq!(normalize_hex_color("#2563EB"), Some("#2563eb".into()));
+    assert_eq!(normalize_hex_color(" #AbC "), Some("#aabbcc".into()));
+    assert_eq!(normalize_hex_color("f0a"), Some("#ff00aa".into()));
+    assert_eq!(normalize_hex_color("javascript:alert(1)"), None);
+    assert_eq!(normalize_hex_color("red;x:1"), None);
+    assert_eq!(normalize_hex_color("#12345"), None);
 }
 
 #[test]

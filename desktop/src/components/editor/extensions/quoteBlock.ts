@@ -1,5 +1,7 @@
 import Blockquote from '@tiptap/extension-blockquote'
+import { isCustomHexColor, isPastelHex } from '@/lib/colors'
 import type { BlockBgColor } from '@/lib/types'
+import { normalizeBgColor } from '../serializer'
 
 export const BLOCK_BG_COLORS: ReadonlyArray<{
   value: BlockBgColor
@@ -20,7 +22,7 @@ export const BLOCK_BG_COLORS: ReadonlyArray<{
 
 /**
  * Extended semantic `<blockquote>` supporting optional subtle background tints
- * (`bg_color`) for highlighting key points, pitfalls, and summaries.
+ * (`bg_color`, preset or custom hex) for highlighting key points, pitfalls, and summaries.
  */
 export const QuoteBlock = Blockquote.extend({
   addAttributes() {
@@ -28,11 +30,22 @@ export const QuoteBlock = Blockquote.extend({
       ...this.parent?.(),
       bgColor: {
         default: 'default' as BlockBgColor,
-        parseHTML: (el) => (el.getAttribute('data-bg-color') as BlockBgColor) || 'default',
-        renderHTML: (attrs) => ({
-          'data-bg-color': attrs.bgColor || 'default',
-          class: `nb-quote nb-bg-${attrs.bgColor || 'default'}`,
-        }),
+        parseHTML: (el) => normalizeBgColor(el.getAttribute('data-bg-color')),
+        renderHTML: (attrs) => {
+          const val = normalizeBgColor(attrs.bgColor)
+          if (isCustomHexColor(val)) {
+            return {
+              'data-bg-color': val,
+              'data-bg-tone': isPastelHex(val) ? 'pastel' : 'vivid',
+              class: 'nb-quote nb-bg-custom',
+              style: `--nb-custom-bg: ${val}`,
+            }
+          }
+          return {
+            'data-bg-color': val,
+            class: `nb-quote nb-bg-${val}`,
+          }
+        },
       },
     }
   },

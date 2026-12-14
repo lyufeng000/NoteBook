@@ -250,9 +250,9 @@ export function AdaptiveGlassButtonGroupItem({
 }: { active?: boolean } & GlassButtonGroupItemProps) {
   const glassEnabled = useContext(GroupGlassContext)
   const focusCls =
-    'focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-[#3291FF]/80 focus-visible:bg-black/[0.06] dark:focus-visible:bg-white/[0.11]'
+    'focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-[var(--nb-accent)]/80 focus-visible:bg-black/[0.06] dark:focus-visible:bg-white/[0.11]'
   const activeCls = active
-    ? 'bg-blue-500/15 text-blue-600 dark:bg-blue-400/20 dark:text-blue-300'
+    ? 'bg-[var(--nb-accent-soft)] text-[var(--nb-accent-text)]'
     : ''
 
   if (!glassEnabled) {
@@ -308,7 +308,7 @@ export function AdaptiveGlassButton({
   ...rest
 }: { glassEnabled: boolean } & GlassButtonProps) {
   const focusCls =
-    'focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-[#3291FF]/80 focus-visible:ring-offset-0'
+    'focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-[var(--nb-accent)]/80 focus-visible:ring-offset-0'
 
   if (!glassEnabled) {
     const sizeCls =
@@ -881,7 +881,9 @@ export function AdaptiveGlassDialog({
               <X className="size-4" />
             </button>
           </div>
-          <div className="nb-scroll min-h-0 flex-1 overflow-y-auto px-6 py-4">{children}</div>
+          <div className="nb-scroll min-h-0 flex-1 overflow-x-hidden overflow-y-auto">
+            <div className="min-w-0 overflow-x-clip px-6 py-4">{children}</div>
+          </div>
           {footer && (
             <div className="flex items-center justify-end gap-2 border-t border-[var(--nb-border)] px-6 py-3.5">
               {footer}
@@ -929,8 +931,8 @@ export function AdaptiveGlassDialog({
               <X className="size-4" />
             </AdaptiveGlassButton>
           </div>
-          <div className="nb-scroll min-h-0 flex-1 overflow-y-auto px-6 py-4">
-            {children}
+          <div className="nb-scroll min-h-0 flex-1 overflow-x-hidden overflow-y-auto">
+            <div className="min-w-0 overflow-x-clip px-6 py-4">{children}</div>
           </div>
           {footer && (
             <GlassDialogFooter
@@ -978,7 +980,7 @@ export function AdaptiveActionButton({
       disabled={disabled}
       title={title}
       className={cn(
-        variant === 'primary' && 'bg-blue-600 text-white hover:brightness-105',
+        variant === 'primary' && 'bg-[var(--nb-accent)] text-[var(--nb-accent-contrast)] hover:brightness-105',
         variant === 'danger' && 'text-red-600 dark:text-red-400',
         className
       )}

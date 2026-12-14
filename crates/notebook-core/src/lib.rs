@@ -14,9 +14,9 @@ use std::path::{Path, PathBuf};
 use serde_json::Value;
 
 pub use config::{
-    load_config, load_or_create_config, patch_config_value, reset_config, save_config,
-    AdvancedConfig, AppConfig, AppearanceConfig, CaretBlinkStyle, EditorConfig, LineHeightDensity,
-    ParagraphDensity, ShortcutsConfig, ThemeMode,
+    load_config, load_or_create_config, normalize_hex_color, patch_config_value, reset_config,
+    save_config, AdvancedConfig, AppConfig, AppearanceConfig, BlockColorsConfig, CaretBlinkStyle,
+    EditorConfig, LineHeightDensity, ParagraphDensity, ShortcutsConfig, ThemeMode,
 };
 pub use db::{CheckpointStats, NotebookDb};
 pub use error::{CoreError, CoreResult, ErrorPayload};

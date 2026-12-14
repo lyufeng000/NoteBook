@@ -1,14 +1,23 @@
 import katex from 'katex'
-import { Download, Keyboard, Palette, RefreshCw, RotateCcw, Sliders } from 'lucide-react'
+import { Download, Keyboard, Paintbrush, Palette, RefreshCw, RotateCcw, Sliders } from 'lucide-react'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { RangeSlider } from '@/components/liquid-glass/controls/RangeSlider'
 import { Switch } from '@/components/liquid-glass/controls/Switch'
+import {
+  BLOCK_COLOR_PRESETS,
+  hexToHighlightRgba,
+  normalizeHexColor,
+  resolveBlockBgVars,
+  resolveReadableAccentHex,
+  type CustomColorBucket,
+} from '@/lib/colors'
 import { notebookApi } from '@/lib/ipc'
 import { eventToShortcutString, formatShortcutDisplay } from '@/lib/shortcuts'
 import {
   DEFAULT_APP_CONFIG,
   type AppConfig,
   type AppInfo,
+  type BlockColorsConfig,
   type CaretBlinkStyle,
   type LineHeightDensity,
   type ShortcutConfig,
@@ -18,6 +27,7 @@ import {
 } from '@/lib/types'
 import { cn } from '@/lib/utils'
 import { BrandMark } from './BrandMark'
+import { CustomColorControl } from './CustomColorControl'
 import {
   AdaptiveGlassActionButton,
   AdaptiveGlassButton,
@@ -27,7 +37,7 @@ import {
   AdaptiveGlassTabs,
 } from './GlassSurface'
 
-export type SettingsTab = 'appearance' | 'editor' | 'shortcuts'
+export type SettingsTab = 'appearance' | 'colors' | 'editor' | 'shortcuts'
 
 export interface SettingsDialogProps {
   open: boolean
@@ -160,6 +170,25 @@ export function SettingsDialog({
     })
   }
 
+  const blockColors = config.block_colors ?? DEFAULT_APP_CONFIG.block_colors
+
+  const updateBlockColor = <K extends keyof BlockColorsConfig>(key: K, value: string) => {
+    onChangeConfig({
+      ...config,
+      block_colors: {
+        ...blockColors,
+        [key]: value,
+      },
+    })
+  }
+
+  const resetAllBlockColors = () => {
+    onChangeConfig({
+      ...config,
+      block_colors: { ...DEFAULT_APP_CONFIG.block_colors },
+    })
+  }
+
   const fontSelectOptions = useMemo(() => {
     const base = new Set<string>(['system-ui', config.appearance.font_family, ...systemFonts])
     return Array.from(base)
@@ -210,7 +239,7 @@ export function SettingsDialog({
         </AdaptiveGlassButton>
       }
     >
-      {/* Strict 3-Group Official GlassTabs */}
+      {/* Official GlassTabs */}
       <div className="mb-5 flex justify-center">
         <AdaptiveGlassTabs
           glassEnabled={glassEnabled}
@@ -219,6 +248,7 @@ export function SettingsDialog({
           onValueChange={setTab}
           options={[
             { value: 'appearance', label: '外观与排版', icon: <Palette className="size-3.5" /> },
+            { value: 'colors', label: '重点颜色', icon: <Paintbrush className="size-3.5" /> },
             { value: 'editor', label: '编辑器手感', icon: <Sliders className="size-3.5" /> },
             { value: 'shortcuts', label: '快捷键与重置', icon: <Keyboard className="size-3.5" /> },
           ]}
@@ -227,7 +257,7 @@ export function SettingsDialog({
 
       {/* Group 1: 外观与排版 */}
       {tab === 'appearance' && (
-        <div className="space-y-4">
+        <div className="min-w-0 space-y-4">
           <SettingRow label="主题模式" desc="浅色（默认） / 深色 / 自动跟随 Windows 系统">
             <AdaptiveGlassTabs<ThemeMode>
               glassEnabled={glassEnabled}
@@ -244,7 +274,7 @@ export function SettingsDialog({
           </SettingRow>
 
           {/* Official Liquid GlassSelect for system body & code fonts */}
-          <div className="grid grid-cols-1 gap-3.5 rounded-2xl border border-black/8 bg-[#f5f7fb] p-4 sm:grid-cols-2 dark:border-white/10 dark:bg-[#1e222b]">
+          <div className="grid min-w-0 grid-cols-1 gap-3.5 rounded-2xl border border-black/8 bg-[#f5f7fb] p-4 sm:grid-cols-2 dark:border-white/10 dark:bg-[#1e222b]">
             <AdaptiveGlassSelect
               glassEnabled={glassEnabled}
               label="正文字体（已枚举本机系统字体）"
@@ -263,7 +293,7 @@ export function SettingsDialog({
             />
           </div>
 
-          <div className="rounded-2xl border border-black/8 bg-[#f5f7fb] p-3.5 dark:border-white/10 dark:bg-[#1e222b]">
+          <div className="min-w-0 rounded-2xl border border-black/8 bg-[#f5f7fb] p-3.5 dark:border-white/10 dark:bg-[#1e222b]">
             <SettingSlider
               glassEnabled={glassEnabled}
               theme={resolvedTheme}
@@ -373,9 +403,20 @@ export function SettingsDialog({
         </div>
       )}
 
-      {/* Group 2: 编辑器与写作手感 */}
+      {/* Group 2: 重点颜色 */}
+      {tab === 'colors' && (
+        <BlockColorsSettingsPanel
+          glassEnabled={glassEnabled}
+          theme={resolvedTheme}
+          blockColors={blockColors}
+          onUpdateColor={updateBlockColor}
+          onResetAll={resetAllBlockColors}
+        />
+      )}
+
+      {/* Group 3: 编辑器与写作手感 */}
       {tab === 'editor' && (
-        <div className="space-y-4">
+        <div className="min-w-0 space-y-4">
           <SettingToggleRow
             glassEnabled={glassEnabled}
             theme={resolvedTheme}
@@ -386,7 +427,7 @@ export function SettingsDialog({
           />
 
           {config.editor.smooth_caret_enabled && (
-            <div className="space-y-3 rounded-2xl border border-black/8 bg-[#f5f7fb] p-3.5 dark:border-white/10 dark:bg-[#1e222b]">
+            <div className="min-w-0 space-y-3 rounded-2xl border border-black/8 bg-[#f5f7fb] p-3.5 dark:border-white/10 dark:bg-[#1e222b]">
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                 <SettingSlider
                   glassEnabled={glassEnabled}
@@ -435,7 +476,7 @@ export function SettingsDialog({
             onChange={(v) => updateEditor('auto_pair_math', v)}
           />
 
-          <div className="rounded-2xl border border-black/8 bg-[#f5f7fb] p-4 dark:border-white/10 dark:bg-[#1e222b]">
+          <div className="min-w-0 rounded-2xl border border-black/8 bg-[#f5f7fb] p-4 dark:border-white/10 dark:bg-[#1e222b]">
             <AdaptiveGlassSelect
               glassEnabled={glassEnabled}
               label="代码块默认语法高亮语言"
@@ -500,8 +541,8 @@ export function SettingsDialog({
 
       {/* Group 3: 快捷键与重置 (strictly 3 groups total) */}
       {tab === 'shortcuts' && (
-        <div className="space-y-4">
-          <div className="divide-y divide-black/8 overflow-hidden rounded-2xl border border-black/8 dark:divide-white/10 dark:border-white/10">
+        <div className="min-w-0 space-y-4">
+          <div className="min-w-0 divide-y divide-black/8 overflow-hidden rounded-2xl border border-black/8 dark:divide-white/10 dark:border-white/10">
             {SHORTCUT_ITEMS.map((item) => {
               const isRecording = recordingKey === item.key
               const current = config.shortcuts[item.key]
@@ -555,8 +596,8 @@ export function SettingsDialog({
           </div>
 
           {/* Official Liquid GlassSlideToConfirm for destructive Reset Defaults */}
-          <div className="space-y-3 rounded-2xl border border-red-500/20 bg-[#fef2f2] px-4 py-3.5 dark:border-red-400/20 dark:bg-[#2a1b1f]">
-            <div>
+          <div className="min-w-0 space-y-3 rounded-2xl border border-red-500/20 bg-[#fef2f2] px-4 py-3.5 dark:border-red-400/20 dark:bg-[#2a1b1f]">
+            <div className="min-w-0">
               <div className="text-[13px] font-medium text-[var(--nb-text)]">
                 一键恢复全部默认设置
               </div>
@@ -579,7 +620,7 @@ export function SettingsDialog({
           </div>
 
           {/* Compact Version & Auto-Update section with authentic GlassActionButton gooey droplet */}
-          <div className="rounded-2xl border border-black/8 bg-[#f5f7fb] px-4 py-3.5 dark:border-white/10 dark:bg-[#1e222b]">
+          <div className="min-w-0 rounded-2xl border border-black/8 bg-[#f5f7fb] px-4 py-3.5 dark:border-white/10 dark:bg-[#1e222b]">
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div className="flex min-w-0 items-center gap-3">
                 <BrandMark size={36} className="shadow-xs" />
@@ -639,8 +680,11 @@ export function SettingsDialog({
             </div>
 
             {updateInfo?.available && updateInfo.body && (
-              <div className="nb-scroll mt-2.5 max-h-28 overflow-y-auto whitespace-pre-wrap rounded-xl bg-[var(--nb-bg)]/80 px-3 py-2 text-xs leading-relaxed text-[var(--nb-text-secondary)]">
-                {updateInfo.body}
+              <div
+                data-release-notes="true"
+                className="mt-3 min-w-0 rounded-xl border border-black/6 bg-[var(--nb-bg)]/85 px-3.5 py-3 text-xs leading-relaxed text-[var(--nb-text-secondary)] break-words dark:border-white/8"
+              >
+                <ReleaseNotesMarkdown body={updateInfo.body} />
               </div>
             )}
 
@@ -716,6 +760,263 @@ function formatUpdateStage(progress: UpdateProgressEvent | null): string {
   }
 }
 
+const RELEASE_INLINE_TOKEN_RE =
+  /`([^`\n]+)`|\[([^\]\n]+)\]\(((?:\([^)\s]*\)|[^)\s])+)\)|\*\*([^\n]+?)\*\*|\*([^*\n]+)\*/g
+
+function isSafeExternalUrl(url: string): boolean {
+  return /^https?:\/\//i.test(url.trim())
+}
+
+function renderReleaseInline(
+  text: string,
+  keyPrefix: string,
+  depth = 0
+): React.ReactNode[] {
+  if (!text) return []
+  const nodes: React.ReactNode[] = []
+  const re = new RegExp(RELEASE_INLINE_TOKEN_RE.source, 'g')
+  let lastIndex = 0
+  let tokenIdx = 0
+  let match: RegExpExecArray | null
+
+  while ((match = re.exec(text)) !== null) {
+    if (match.index > lastIndex) {
+      nodes.push(text.slice(lastIndex, match.index))
+    }
+    const key = `${keyPrefix}-${tokenIdx++}`
+    if (match[1] !== undefined) {
+      nodes.push(
+        <code
+          key={key}
+          className="rounded-md bg-black/[0.06] px-1.5 py-0.5 font-mono text-[11px] text-[var(--nb-text)] break-words [overflow-wrap:anywhere] dark:bg-white/[0.1]"
+        >
+          {match[1]}
+        </code>
+      )
+    } else if (match[2] !== undefined && match[3] !== undefined) {
+      const label = match[2]
+      const href = match[3].trim()
+      const labelContent =
+        depth < 2 ? renderReleaseInline(label, `${key}-l`, depth + 1) : label
+      if (isSafeExternalUrl(href)) {
+        nodes.push(
+          <a
+            key={key}
+            href={href}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="font-medium text-[var(--nb-accent)] underline decoration-[var(--nb-accent)]/40 underline-offset-2 break-words hover:decoration-[var(--nb-accent)]"
+          >
+            {labelContent}
+          </a>
+        )
+      } else {
+        nodes.push(<span key={key}>{labelContent}</span>)
+      }
+    } else if (match[4] !== undefined) {
+      nodes.push(
+        <strong key={key} className="font-semibold text-[var(--nb-text)]">
+          {depth < 2 ? renderReleaseInline(match[4], `${key}-b`, depth + 1) : match[4]}
+        </strong>
+      )
+    } else if (match[5] !== undefined) {
+      nodes.push(
+        <em key={key} className="italic">
+          {depth < 2 ? renderReleaseInline(match[5], `${key}-i`, depth + 1) : match[5]}
+        </em>
+      )
+    }
+    lastIndex = re.lastIndex
+  }
+
+  if (lastIndex < text.length) {
+    nodes.push(text.slice(lastIndex))
+  }
+  return nodes
+}
+
+function isReleaseBlockBoundary(line: string): boolean {
+  const trimmed = line.trim()
+  if (!trimmed) return true
+  if (/^```/.test(trimmed)) return true
+  if (/^(?:---+|\*\*\*+|___+)$/.test(trimmed)) return true
+  if (/^#{1,4}\s+/.test(trimmed)) return true
+  if (/^>\s?/.test(trimmed)) return true
+  if (/^[-*+]\s+/.test(trimmed)) return true
+  if (/^\d+\.\s+/.test(trimmed)) return true
+  return false
+}
+
+function ReleaseNotesMarkdown({ body }: { body: string }) {
+  const lines = body.replace(/\r\n?/g, '\n').split('\n')
+  const blocks: React.ReactNode[] = []
+  let i = 0
+  let blockKey = 0
+
+  while (i < lines.length) {
+    const rawLine = lines[i]
+    const trimmed = rawLine.trim()
+
+    if (!trimmed) {
+      i += 1
+      continue
+    }
+
+    // Fenced code block
+    if (/^```/.test(trimmed)) {
+      const codeLines: string[] = []
+      i += 1
+      while (i < lines.length && !/^```/.test(lines[i].trim())) {
+        codeLines.push(lines[i])
+        i += 1
+      }
+      if (i < lines.length) i += 1
+      blocks.push(
+        <pre
+          key={`b-${blockKey++}`}
+          className="overflow-x-hidden rounded-lg bg-black/[0.05] px-2.5 py-2 font-mono text-[11px] leading-relaxed whitespace-pre-wrap break-words text-[var(--nb-text)] dark:bg-white/[0.07]"
+        >
+          <code>{codeLines.join('\n')}</code>
+        </pre>
+      )
+      continue
+    }
+
+    // Horizontal rule
+    if (/^(?:---+|\*\*\*+|___+)$/.test(trimmed)) {
+      blocks.push(
+        <hr
+          key={`b-${blockKey++}`}
+          className="my-2 border-0 border-t border-black/10 dark:border-white/12"
+        />
+      )
+      i += 1
+      continue
+    }
+
+    // ATX Headings (# to ####)
+    const headingMatch = trimmed.match(/^(#{1,4})\s+(.+?)(?:\s+#+\s*)?$/)
+    if (headingMatch) {
+      const level = headingMatch[1].length
+      const content = headingMatch[2].trim()
+      const key = `b-${blockKey++}`
+      const headingCls =
+        level === 1
+          ? 'pt-1 text-[13.5px] font-semibold leading-snug text-[var(--nb-text)] first:pt-0 break-words'
+          : level === 2
+            ? 'pt-1 text-[13px] font-semibold leading-snug text-[var(--nb-text)] first:pt-0 break-words'
+            : level === 3
+              ? 'pt-0.5 text-[12.5px] font-semibold leading-snug text-[var(--nb-text)] first:pt-0 break-words'
+              : 'pt-0.5 text-[12px] font-semibold leading-snug text-[var(--nb-text)] first:pt-0 break-words'
+      blocks.push(
+        <div key={key} role="heading" aria-level={level + 2} className={headingCls}>
+          {renderReleaseInline(content, key)}
+        </div>
+      )
+      i += 1
+      continue
+    }
+
+    // Blockquote (> ...)
+    if (/^>\s?/.test(trimmed)) {
+      const quoteLines: string[] = []
+      while (i < lines.length && /^\s*>\s?/.test(lines[i])) {
+        quoteLines.push(lines[i].replace(/^\s*>\s?/, ''))
+        i += 1
+      }
+      const key = `b-${blockKey++}`
+      blocks.push(
+        <blockquote
+          key={key}
+          className="space-y-1 border-l-2 border-[var(--nb-accent)]/45 pl-2.5 text-[11.5px] leading-relaxed text-[var(--nb-muted)] break-words"
+        >
+          {quoteLines.map((ql, idx) => (
+            <p key={`${key}-q-${idx}`}>{renderReleaseInline(ql, `${key}-q-${idx}`)}</p>
+          ))}
+        </blockquote>
+      )
+      continue
+    }
+
+    // Unordered list (- / * / +)
+    if (/^\s*[-*+]\s+/.test(rawLine)) {
+      const items: string[] = []
+      while (i < lines.length) {
+        const ulMatch = lines[i].match(/^\s*[-*+]\s+(.+)$/)
+        if (ulMatch) {
+          items.push(ulMatch[1].trim())
+          i += 1
+        } else if (/^\s{2,}\S/.test(lines[i]) && !isReleaseBlockBoundary(lines[i]) && items.length > 0) {
+          items[items.length - 1] += ` ${lines[i].trim()}`
+          i += 1
+        } else {
+          break
+        }
+      }
+      const key = `b-${blockKey++}`
+      blocks.push(
+        <ul
+          key={key}
+          className="list-disc space-y-1.5 pl-4 text-xs leading-relaxed text-[var(--nb-text-secondary)] marker:text-[var(--nb-muted)]"
+        >
+          {items.map((item, idx) => (
+            <li key={`${key}-li-${idx}`} className="break-words">
+              {renderReleaseInline(item, `${key}-li-${idx}`)}
+            </li>
+          ))}
+        </ul>
+      )
+      continue
+    }
+
+    // Ordered list (1. ...)
+    if (/^\s*\d+\.\s+/.test(rawLine)) {
+      const items: string[] = []
+      while (i < lines.length) {
+        const olMatch = lines[i].match(/^\s*\d+\.\s+(.+)$/)
+        if (olMatch) {
+          items.push(olMatch[1].trim())
+          i += 1
+        } else if (/^\s{2,}\S/.test(lines[i]) && !isReleaseBlockBoundary(lines[i]) && items.length > 0) {
+          items[items.length - 1] += ` ${lines[i].trim()}`
+          i += 1
+        } else {
+          break
+        }
+      }
+      const key = `b-${blockKey++}`
+      blocks.push(
+        <ol
+          key={key}
+          className="list-decimal space-y-1.5 pl-4 text-xs leading-relaxed text-[var(--nb-text-secondary)] marker:text-[var(--nb-muted)]"
+        >
+          {items.map((item, idx) => (
+            <li key={`${key}-ol-${idx}`} className="break-words">
+              {renderReleaseInline(item, `${key}-ol-${idx}`)}
+            </li>
+          ))}
+        </ol>
+      )
+      continue
+    }
+
+    // Plain paragraph
+    const paraLines: string[] = []
+    while (i < lines.length && !isReleaseBlockBoundary(lines[i])) {
+      paraLines.push(lines[i].trim())
+      i += 1
+    }
+    const key = `b-${blockKey++}`
+    blocks.push(
+      <p key={key} className="text-xs leading-relaxed text-[var(--nb-text-secondary)] break-words">
+        {renderReleaseInline(paraLines.join(' '), key)}
+      </p>
+    )
+  }
+
+  return <div className="min-w-0 space-y-2">{blocks}</div>
+}
+
 function SettingRow({
   label,
   desc,
@@ -730,7 +1031,7 @@ function SettingRow({
   return (
     <div
       className={cn(
-        'flex flex-wrap items-center justify-between gap-4',
+        'flex min-w-0 flex-wrap items-center justify-between gap-4',
         !compact &&
           'rounded-2xl border border-black/8 bg-[#f5f7fb] px-3.5 py-2.5 dark:border-white/10 dark:bg-[#1e222b]'
       )}
@@ -842,5 +1143,351 @@ function SettingSlider({
         className="w-full cursor-pointer accent-[var(--nb-accent)]"
       />
     </label>
+  )
+}
+
+function ColorPresetRow({
+  label,
+  bucket,
+  value,
+  defaultHex,
+  onChange,
+  onReset,
+}: {
+  label: string
+  bucket: CustomColorBucket
+  value: string
+  defaultHex: string
+  onChange: (hex: string) => void
+  onReset: () => void
+}) {
+  const normalized = normalizeHexColor(value)
+
+  return (
+    <div className="min-w-0 space-y-2">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-2">
+          <span className="text-xs font-medium text-[var(--nb-text)]">{label}</span>
+          <span className="rounded-md bg-black/[0.05] px-1.5 py-0.5 font-mono text-[10.5px] text-[var(--nb-muted)] dark:bg-white/[0.08]">
+            {normalized ?? '默认'}
+          </span>
+        </div>
+        <button
+          type="button"
+          onClick={onReset}
+          disabled={!normalized}
+          className={cn(
+            'rounded-lg border px-2 py-0.5 text-[11px] font-medium transition',
+            normalized
+              ? 'cursor-pointer border-black/10 bg-[var(--nb-bg)] text-[var(--nb-text-secondary)] hover:text-[var(--nb-text)] dark:border-white/12'
+              : 'cursor-default border-transparent text-[var(--nb-muted)] opacity-50'
+          )}
+        >
+          恢复默认
+        </button>
+      </div>
+
+      <div className="flex flex-wrap items-center gap-2">
+        <div className="flex flex-wrap items-center gap-1.5">
+          {BLOCK_COLOR_PRESETS.map((preset) => {
+            const active = normalized === preset.value.toLowerCase()
+            return (
+              <button
+                key={preset.value}
+                type="button"
+                title={`${label}：${preset.label} (${preset.value})`}
+                aria-label={`预设${label} ${preset.label}`}
+                aria-pressed={active}
+                onClick={() => onChange(preset.value)}
+                className={cn(
+                  'h-5 w-5 shrink-0 cursor-pointer rounded-full border transition-transform hover:scale-110',
+                  active
+                    ? 'border-[var(--nb-text)] ring-2 ring-[var(--nb-accent)]/45 ring-offset-1 ring-offset-transparent'
+                    : 'border-black/15 dark:border-white/20'
+                )}
+                style={{ backgroundColor: preset.value }}
+              />
+            )
+          })}
+        </div>
+
+        <CustomColorControl
+          compact
+          liveApply
+          bucket={bucket}
+          label={label}
+          value={normalized ?? ''}
+          defaultHex={defaultHex}
+          onApply={onChange}
+          className="min-w-0 flex-1 sm:flex-initial"
+        />
+      </div>
+    </div>
+  )
+}
+
+function BlockColorSettingCard({
+  title,
+  desc,
+  label,
+  value,
+  defaultHex,
+  theme,
+  defaultPreviewBg,
+  defaultPreviewBorder,
+  previewText,
+  previewMonospace = false,
+  onChange,
+  onReset,
+}: {
+  title: string
+  desc: string
+  label: string
+  value: string
+  defaultHex: string
+  theme: 'light' | 'dark'
+  defaultPreviewBg: string
+  defaultPreviewBorder: string
+  previewText: string
+  previewMonospace?: boolean
+  onChange: (hex: string) => void
+  onReset: () => void
+}) {
+  const vars = resolveBlockBgVars(value, theme)
+
+  return (
+    <div className="min-w-0 space-y-3 rounded-2xl border border-black/8 bg-[#f5f7fb] p-4 dark:border-white/10 dark:bg-[#1e222b]">
+      <div className="min-w-0">
+        <div className="text-[13.5px] font-semibold text-[var(--nb-text)]">{title}</div>
+        <div className="text-xs text-[var(--nb-muted)]">{desc}</div>
+      </div>
+
+      <div
+        className={cn(
+          'rounded-xl border px-3.5 py-2.5 text-xs leading-relaxed text-[var(--nb-text)] transition-colors',
+          previewMonospace && 'font-mono'
+        )}
+        style={{
+          backgroundColor: vars?.bg ?? defaultPreviewBg,
+          borderColor: vars?.border ?? defaultPreviewBorder,
+        }}
+      >
+        {previewText}
+      </div>
+
+      <ColorPresetRow
+        label={label}
+        bucket="blockBg"
+        value={value}
+        defaultHex={defaultHex}
+        onChange={onChange}
+        onReset={onReset}
+      />
+    </div>
+  )
+}
+
+function BlockColorsSettingsPanel({
+  glassEnabled,
+  theme,
+  blockColors,
+  onUpdateColor,
+  onResetAll,
+}: {
+  glassEnabled: boolean
+  theme: 'light' | 'dark'
+  blockColors: BlockColorsConfig
+  onUpdateColor: <K extends keyof BlockColorsConfig>(key: K, value: string) => void
+  onResetAll: () => void
+}) {
+  const quoteVars = resolveBlockBgVars(blockColors.quote_bg, theme)
+  const quoteBarColor =
+    resolveReadableAccentHex(blockColors.quote_border, theme) ??
+    (theme === 'dark' ? '#60a5fa' : '#2563eb')
+  const inlineCodeColor =
+    resolveReadableAccentHex(blockColors.inline_code_color, theme) ??
+    (theme === 'dark' ? '#ff8a80' : '#eb5757')
+  const highlightHex = normalizeHexColor(blockColors.highlight_bg)
+  const highlightBg = highlightHex
+    ? hexToHighlightRgba(highlightHex, theme === 'dark' ? 0.34 : 0.42)
+    : theme === 'dark'
+      ? 'rgba(251, 191, 36, 0.28)'
+      : 'rgba(254, 240, 138, 0.65)'
+
+  const hasAnyCustom = Object.values(blockColors).some((v) => Boolean(normalizeHexColor(v)))
+
+  return (
+    <div className="min-w-0 space-y-4">
+      {/* Quote Card */}
+      <div className="min-w-0 space-y-3 rounded-2xl border border-black/8 bg-[#f5f7fb] p-4 dark:border-white/10 dark:bg-[#1e222b]">
+        <div className="min-w-0">
+          <div className="text-[13.5px] font-semibold text-[var(--nb-text)]">引用块（Quote）</div>
+          <div className="text-xs text-[var(--nb-muted)]">
+            自定义默认引用块底色与左侧 4px 重点竖条，同时保持四角 12px 对称圆角；单块仍可在工具栏独立覆盖
+          </div>
+        </div>
+
+        <div
+          className="relative overflow-hidden rounded-xl border px-4 py-2.5 text-xs leading-relaxed text-[var(--nb-text-secondary)] transition-colors"
+          style={{
+            backgroundColor:
+              quoteVars?.bg ??
+              (theme === 'dark' ? 'rgba(255, 255, 255, 0.04)' : 'rgba(15, 23, 42, 0.03)'),
+            borderColor:
+              quoteVars?.border ??
+              (theme === 'dark' ? 'rgba(255, 255, 255, 0.1)' : 'rgba(15, 23, 42, 0.1)'),
+          }}
+        >
+          <span
+            aria-hidden="true"
+            className="absolute inset-y-0 left-0 w-1"
+            style={{ backgroundColor: quoteBarColor }}
+          />
+          引用块示例：默认引用块随设置实时换色，四边圆角对称贴合。
+        </div>
+
+        <div className="space-y-3 pt-0.5">
+          <ColorPresetRow
+            label="引用背景色"
+            bucket="blockBg"
+            value={blockColors.quote_bg}
+            defaultHex="#64748b"
+            onChange={(hex) => onUpdateColor('quote_bg', hex)}
+            onReset={() => onUpdateColor('quote_bg', '')}
+          />
+          <ColorPresetRow
+            label="引用竖条色"
+            bucket="text"
+            value={blockColors.quote_border}
+            defaultHex="#2563eb"
+            onChange={(hex) => onUpdateColor('quote_border', hex)}
+            onReset={() => onUpdateColor('quote_border', '')}
+          />
+        </div>
+      </div>
+
+      {/* Callout Card */}
+      <BlockColorSettingCard
+        title="提示框（Callout）"
+        desc="未单独指定色调的默认提示框与新插入提示框使用此配色"
+        label="提示框底色"
+        value={blockColors.callout_bg}
+        defaultHex="#2563eb"
+        theme={theme}
+        defaultPreviewBg={theme === 'dark' ? 'rgba(59, 130, 246, 0.14)' : 'rgba(37, 99, 235, 0.08)'}
+        defaultPreviewBorder={
+          theme === 'dark' ? 'rgba(59, 130, 246, 0.3)' : 'rgba(37, 99, 235, 0.25)'
+        }
+        previewText="提示框示例：重要结论、架构摘要与警告信息一目了然。"
+        onChange={(hex) => onUpdateColor('callout_bg', hex)}
+        onReset={() => onUpdateColor('callout_bg', '')}
+      />
+
+      {/* CodeBlock & MathBlock */}
+      <div className="grid min-w-0 grid-cols-1 gap-4 lg:grid-cols-2">
+        <BlockColorSettingCard
+          title="代码块（CodeBlock）"
+          desc="设置代码块默认容器底色与边框，不影响语法高亮"
+          label="代码块底色"
+          value={blockColors.code_bg}
+          defaultHex="#64748b"
+          theme={theme}
+          defaultPreviewBg={theme === 'dark' ? 'rgba(255, 255, 255, 0.05)' : 'rgba(0, 0, 0, 0.03)'}
+          defaultPreviewBorder={
+            theme === 'dark' ? 'rgba(255, 255, 255, 0.12)' : 'rgba(0, 0, 0, 0.08)'
+          }
+          previewText="fn main() { println!(&quot;NoteBook&quot;); }"
+          previewMonospace
+          onChange={(hex) => onUpdateColor('code_bg', hex)}
+          onReset={() => onUpdateColor('code_bg', '')}
+        />
+
+        <BlockColorSettingCard
+          title="公式块（MathBlock）"
+          desc="设置独立 LaTeX 公式块的默认容器背景与边框"
+          label="公式块底色"
+          value={blockColors.math_bg}
+          defaultHex="#0ea5e9"
+          theme={theme}
+          defaultPreviewBg={
+            theme === 'dark' ? 'rgba(255, 255, 255, 0.04)' : 'rgba(241, 245, 249, 0.72)'
+          }
+          defaultPreviewBorder={
+            theme === 'dark' ? 'rgba(255, 255, 255, 0.12)' : 'rgba(148, 163, 184, 0.32)'
+          }
+          previewText="E = mc²   ·   ∫ e^{-x²} dx = √π"
+          onChange={(hex) => onUpdateColor('math_bg', hex)}
+          onReset={() => onUpdateColor('math_bg', '')}
+        />
+      </div>
+
+      {/* Inline Code & Highlight */}
+      <div className="min-w-0 space-y-3 rounded-2xl border border-black/8 bg-[#f5f7fb] p-4 dark:border-white/10 dark:bg-[#1e222b]">
+        <div className="min-w-0">
+          <div className="text-[13.5px] font-semibold text-[var(--nb-text)]">
+            行内代码与默认重点高亮
+          </div>
+          <div className="text-xs text-[var(--nb-muted)]">
+            作用于正文中的 `行内代码` 文字色，以及未指定独立颜色的默认高亮标记（导出 HTML 同步生效）
+          </div>
+        </div>
+
+        <div className="rounded-xl border border-black/8 bg-[var(--nb-bg)]/90 px-3.5 py-2.5 text-xs leading-relaxed text-[var(--nb-text)] dark:border-white/10">
+          <span>行内效果预览：调用 </span>
+          <code
+            className="rounded bg-black/[0.06] px-1.5 py-0.5 font-mono text-[11.5px] dark:bg-white/[0.1]"
+            style={{ color: inlineCodeColor }}
+          >
+            notebook_config()
+          </code>
+          <span> 后，</span>
+          <mark
+            className="rounded px-1 py-0.5 text-[var(--nb-text)]"
+            style={{ backgroundColor: highlightBg }}
+          >
+            重点结论将保持清晰可读
+          </mark>
+          <span>。</span>
+        </div>
+
+        <div className="space-y-3 pt-0.5">
+          <ColorPresetRow
+            label="行内代码色"
+            bucket="text"
+            value={blockColors.inline_code_color}
+            defaultHex="#eb5757"
+            onChange={(hex) => onUpdateColor('inline_code_color', hex)}
+            onReset={() => onUpdateColor('inline_code_color', '')}
+          />
+          <ColorPresetRow
+            label="重点高亮底色"
+            bucket="highlight"
+            value={blockColors.highlight_bg}
+            defaultHex="#eab308"
+            onChange={(hex) => onUpdateColor('highlight_bg', hex)}
+            onReset={() => onUpdateColor('highlight_bg', '')}
+          />
+        </div>
+      </div>
+
+      <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+        <span className="text-xs text-[var(--nb-muted)]">
+          所有自定义配色自动保存到本地 config.json，深浅色模式会自动柔化高亮度底色。
+        </span>
+        <AdaptiveGlassButton
+          glassEnabled={glassEnabled}
+          type="button"
+          disabled={!hasAnyCustom}
+          onClick={onResetAll}
+          className={cn(
+            'inline-flex items-center gap-1.5 rounded-xl border border-black/10 px-3 py-1.5 text-xs font-medium dark:border-white/12',
+            !hasAnyCustom && 'cursor-not-allowed opacity-50'
+          )}
+        >
+          <RotateCcw className="size-3.5" />
+          恢复全部默认配色
+        </AdaptiveGlassButton>
+      </div>
+    </div>
   )
 }

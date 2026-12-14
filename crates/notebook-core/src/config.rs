@@ -39,6 +39,29 @@ pub enum CaretBlinkStyle {
     Blink,
 }
 
+/// Normalize a 3- or 6-digit hex color string (with or without `#`) into canonical `#rrggbb`.
+pub fn normalize_hex_color(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let hex = trimmed.strip_prefix('#').unwrap_or(trimmed);
+    if !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    match hex.len() {
+        3 => {
+            let mut out = String::with_capacity(7);
+            out.push('#');
+            for ch in hex.chars() {
+                let lower = ch.to_ascii_lowercase();
+                out.push(lower);
+                out.push(lower);
+            }
+            Some(out)
+        }
+        6 => Some(format!("#{}", hex.to_ascii_lowercase())),
+        _ => None,
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct AppearanceConfig {
@@ -176,10 +199,44 @@ impl Default for AdvancedConfig {
     }
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct BlockColorsConfig {
+    pub quote_bg: String,
+    pub quote_border: String,
+    pub callout_bg: String,
+    pub code_bg: String,
+    pub math_bg: String,
+    pub inline_code_color: String,
+    pub highlight_bg: String,
+}
+
+impl BlockColorsConfig {
+    fn sanitize_field(raw: &mut String) {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            raw.clear();
+            return;
+        }
+        *raw = normalize_hex_color(trimmed).unwrap_or_default();
+    }
+
+    pub fn sanitize(&mut self) {
+        Self::sanitize_field(&mut self.quote_bg);
+        Self::sanitize_field(&mut self.quote_border);
+        Self::sanitize_field(&mut self.callout_bg);
+        Self::sanitize_field(&mut self.code_bg);
+        Self::sanitize_field(&mut self.math_bg);
+        Self::sanitize_field(&mut self.inline_code_color);
+        Self::sanitize_field(&mut self.highlight_bg);
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct AppConfig {
     pub appearance: AppearanceConfig,
+    pub block_colors: BlockColorsConfig,
     pub editor: EditorConfig,
     pub shortcuts: ShortcutsConfig,
     pub advanced: AdvancedConfig,
@@ -192,6 +249,8 @@ impl AppConfig {
         self.appearance.font_size = self.appearance.font_size.clamp(12, 28);
         self.appearance.code_font_size = self.appearance.code_font_size.clamp(11, 24);
         self.appearance.content_max_width = self.appearance.content_max_width.clamp(520, 1400);
+
+        self.block_colors.sanitize();
 
         self.editor.smooth_caret_speed = self.editor.smooth_caret_speed.clamp(1.0, 10.0);
         self.editor.smooth_caret_width = self.editor.smooth_caret_width.clamp(1.0, 4.0);

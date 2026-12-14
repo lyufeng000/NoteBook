@@ -54,7 +54,7 @@ export type BlockType =
   | 'toc'
   | 'html_embed'
 
-export type BlockBgColor =
+export type NamedBlockBgColor =
   | 'default'
   | 'gray'
   | 'brown'
@@ -65,6 +65,8 @@ export type BlockBgColor =
   | 'purple'
   | 'pink'
   | 'red'
+
+export type BlockBgColor = NamedBlockBgColor | `#${string}`
 
 export type HtmlWidthMode = 'content_pct' | 'viewport_pct' | 'fixed_px'
 export type HtmlHeightMode = 'aspect_ratio' | 'viewport_pct' | 'auto_height' | 'fixed_px'
@@ -333,8 +335,19 @@ export interface AdvancedConfig {
   hot_reload_enabled: boolean
 }
 
+export interface BlockColorsConfig {
+  quote_bg: string
+  quote_border: string
+  callout_bg: string
+  code_bg: string
+  math_bg: string
+  inline_code_color: string
+  highlight_bg: string
+}
+
 export interface AppConfig {
   appearance: AppearanceConfig
+  block_colors: BlockColorsConfig
   editor: EditorConfig
   shortcuts: ShortcutConfig
   advanced: AdvancedConfig
@@ -353,6 +366,15 @@ export const DEFAULT_APP_CONFIG: AppConfig = {
     default_full_width: false,
     liquid_glass_enabled: true,
     reduced_motion: false,
+  },
+  block_colors: {
+    quote_bg: '',
+    quote_border: '',
+    callout_bg: '',
+    code_bg: '',
+    math_bg: '',
+    inline_code_color: '',
+    highlight_bg: '',
   },
   editor: {
     smooth_caret_enabled: true,

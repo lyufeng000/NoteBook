@@ -548,7 +548,7 @@ function HtmlEmbedNodeView({ node, updateAttributes, editor, selected, deleteNod
                 }
                 className={`cursor-pointer rounded-lg px-1.5 py-1 text-[11px] font-medium transition-colors ${
                   active
-                    ? 'nb-glass-active text-[#1d4ed8] dark:text-[#bfdbfe]'
+                    ? 'nb-glass-active text-[var(--nb-accent-text)]'
                     : 'nb-glass-chip opacity-80 hover:opacity-100'
                 }`}
               >
@@ -586,7 +586,7 @@ function HtmlEmbedNodeView({ node, updateAttributes, editor, selected, deleteNod
                 onClick={() => patchEmbed({ aspect_ratio: r })}
                 className={`flex-1 cursor-pointer rounded-lg py-1 text-[11px] font-medium ${
                   embed.aspect_ratio === r
-                    ? 'nb-glass-active text-[#1d4ed8] dark:text-[#bfdbfe]'
+                    ? 'nb-glass-active text-[var(--nb-accent-text)]'
                     : 'nb-glass-chip opacity-80 hover:opacity-100'
                 }`}
               >
@@ -605,7 +605,7 @@ function HtmlEmbedNodeView({ node, updateAttributes, editor, selected, deleteNod
                 onClick={() => patchEmbed({ viewport_height_pct: pct })}
                 className={`flex-1 cursor-pointer rounded-lg py-1 text-[11px] font-medium ${
                   (embed.viewport_height_pct ?? 65) === pct
-                    ? 'nb-glass-active text-[#1d4ed8] dark:text-[#bfdbfe]'
+                    ? 'nb-glass-active text-[var(--nb-accent-text)]'
                     : 'nb-glass-chip opacity-80 hover:opacity-100'
                 }`}
               >
@@ -723,7 +723,7 @@ function HtmlEmbedNodeView({ node, updateAttributes, editor, selected, deleteNod
               icon={<Sparkles className="h-3.5 w-3.5" />}
               onAction={handleGenerateTemplate}
               title="按当前范围一键生成响应式单文件 HTML 模板"
-              className="bg-blue-600 text-white"
+              className="bg-[var(--nb-accent)] text-[var(--nb-accent-contrast)]"
             >
               生成模板
             </AdaptiveGlassActionButton>

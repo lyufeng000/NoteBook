@@ -168,7 +168,7 @@ function ImageBlockNodeView({ node, updateAttributes, editor, selected, deleteNo
             type="button"
             disabled={uploading}
             onClick={() => fileInputRef.current?.click()}
-            className="flex w-full items-center justify-center gap-2 rounded-xl border border-dashed border-neutral-300 bg-neutral-50/80 py-8 text-sm text-neutral-500 transition-colors hover:border-blue-400 hover:text-blue-600 dark:border-neutral-700 dark:bg-neutral-900/50 dark:text-neutral-400"
+            className="flex w-full items-center justify-center gap-2 rounded-xl border border-dashed border-neutral-300 bg-neutral-50/80 py-8 text-sm text-neutral-500 transition-colors hover:border-[var(--nb-accent)] hover:text-[var(--nb-accent)] dark:border-neutral-700 dark:bg-neutral-900/50 dark:text-neutral-400"
           >
             <ImageIcon className="h-5 w-5" />
             <span>{uploading ? '正在去重入库…' : '点击选择图片，或直接粘贴截屏 / 拖拽图片到编辑器'}</span>

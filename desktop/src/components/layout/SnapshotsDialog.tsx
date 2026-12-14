@@ -98,7 +98,7 @@ export function SnapshotsDialog({
             resetAfter={2000}
             disabled={!page}
             onAction={handleCreateManual}
-            className="bg-blue-600 text-white"
+            className="bg-[var(--nb-accent)] text-[var(--nb-accent-contrast)]"
           >
             立即打快照
           </AdaptiveGlassActionButton>
@@ -129,7 +129,7 @@ export function SnapshotsDialog({
                 ? {
                     label: 'CLI 写前留档',
                     icon: <Terminal className="size-3" />,
-                    cls: 'bg-blue-500/15 text-blue-600 dark:text-blue-400',
+                    cls: 'bg-[var(--nb-accent-soft)] text-[var(--nb-accent-text)]',
                   }
                 : snap.source === 'manual'
                   ? {

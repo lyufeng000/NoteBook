@@ -13,10 +13,12 @@ import {
   RefreshCw,
   Trash2,
 } from 'lucide-react'
+import type { BlockBgColor } from '@/lib/types'
 import { generateShortId } from '@/lib/utils'
+import { normalizeBgColor } from '../serializer'
+import { BlockBgColorPalette } from './BlockColorPicker'
 import { useEditorContext } from '../EditorContext'
 import { FloatingGlassSurface } from '../FloatingGlassSurface'
-import { BLOCK_BG_COLORS } from '../extensions/quoteBlock'
 import {
   convertBlockAtPos,
   deleteBlockAtPos,
@@ -342,8 +344,8 @@ export function BlockGutterControls({ editor, surfaceRef }: BlockGutterControlsP
   const openBlockMenu = (e: React.MouseEvent) => {
     e.preventDefault()
     e.stopPropagation()
-    const menuW = 240
-    const menuH = 420
+    const menuW = 264
+    const menuH = 490
     const x = Math.max(12, Math.min(window.innerWidth - menuW - 12, e.clientX))
     const y = Math.max(12, Math.min(window.innerHeight - menuH - 12, e.clientY + 6))
     setMenuCoords({ x, y })
@@ -354,7 +356,11 @@ export function BlockGutterControls({ editor, surfaceRef }: BlockGutterControlsP
   const liveHovered = hovered ? findBlockByIdInDoc(editor.state.doc, hovered.blockId) : null
   const activeNode = liveHovered?.node ?? null
   const activePos = liveHovered?.pos ?? -1
-  const canSetBg = activeNode?.type.name === 'blockquote' || activeNode?.type.name === 'callout'
+  const canSetBg =
+    activeNode?.type.name === 'blockquote' ||
+    activeNode?.type.name === 'callout' ||
+    activeNode?.type.name === 'codeBlock' ||
+    activeNode?.type.name === 'mathBlock'
 
   // Quick toggle-heading swap helper (e.g. H3 <-> H3 可折叠标题)
   const quickToggleSwap = (() => {
@@ -450,8 +456,9 @@ export function BlockGutterControls({ editor, surfaceRef }: BlockGutterControlsP
             left: `${dropIndicator.left}px`,
             width: `${dropIndicator.width}px`,
             zIndex: 40,
+            boxShadow: '0 0 8px color-mix(in srgb, var(--nb-accent) 60%, transparent)',
           }}
-          className="pointer-events-none h-0.5 rounded-full bg-blue-500 shadow-[0_0_8px_rgba(59,130,246,0.6)]"
+          className="pointer-events-none h-0.5 rounded-full bg-[var(--nb-accent)]"
         />
       )}
 
@@ -468,7 +475,7 @@ export function BlockGutterControls({ editor, surfaceRef }: BlockGutterControlsP
             <FloatingGlassSurface
               enabled={ctx.config.appearance.liquid_glass_enabled}
               blur={4}
-              className="w-60 p-2 text-xs"
+              className="w-64 p-2 text-xs"
             >
               {quickToggleSwap && (
                 <button
@@ -477,7 +484,7 @@ export function BlockGutterControls({ editor, surfaceRef }: BlockGutterControlsP
                     convertBlockAtPos(editor, activePos, quickToggleSwap.target)
                     setMenuOpen(false)
                   }}
-                  className="nb-glass-active mb-1.5 flex w-full cursor-pointer items-center gap-2 rounded-xl px-2.5 py-2 text-left font-medium text-[#1d4ed8] transition-colors hover:brightness-105 dark:text-[#bfdbfe]"
+                  className="nb-glass-active mb-1.5 flex w-full cursor-pointer items-center gap-2 rounded-xl px-2.5 py-2 text-left font-medium text-[var(--nb-accent-text)] transition-colors hover:brightness-105"
                 >
                   <RefreshCw className="h-3.5 w-3.5" />
                   <span>{quickToggleSwap.label}</span>
@@ -506,27 +513,17 @@ export function BlockGutterControls({ editor, surfaceRef }: BlockGutterControlsP
 
               {canSetBg && (
                 <div className="border-t border-current/10 px-2 py-2">
-                  <div className="mb-1.5 text-[10px] font-semibold uppercase tracking-wider opacity-55">
-                    块背景底色
-                  </div>
-                  <div className="flex flex-wrap gap-1.5">
-                    {BLOCK_BG_COLORS.map((c) => (
-                      <button
-                        key={c.value}
-                        type="button"
-                        title={c.label}
-                        onClick={() => {
-                          setBlockBgColorAtPos(editor, activePos, c.value)
-                          setMenuOpen(false)
-                        }}
-                        className={`h-5 w-5 cursor-pointer rounded-full border transition-transform hover:scale-110 ${c.swatchClass} ${
-                          activeNode.attrs.bgColor === c.value
-                            ? 'ring-2 ring-blue-500 ring-offset-1 dark:ring-offset-neutral-900'
-                            : ''
-                        }`}
-                      />
-                    ))}
-                  </div>
+                  <BlockBgColorPalette
+                    compactHeader
+                    value={normalizeBgColor(activeNode.attrs.bgColor)}
+                    onSelect={(nextBg: BlockBgColor) => {
+                      const fresh = hovered
+                        ? findBlockByIdInDoc(editor.state.doc, hovered.blockId)
+                        : null
+                      setBlockBgColorAtPos(editor, fresh ? fresh.pos : activePos, nextBg)
+                      setMenuOpen(false)
+                    }}
+                  />
                 </div>
               )}
 

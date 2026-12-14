@@ -131,7 +131,7 @@ export function PageFindBar({
       </div>
 
       {piercedFold && (
-        <div className="pointer-events-auto flex items-center gap-1.5 rounded-full border border-blue-500/20 bg-blue-500/12 px-2.5 py-0.5 text-[11px] font-medium text-[var(--nb-accent)] backdrop-blur-md">
+        <div className="pointer-events-auto flex items-center gap-1.5 rounded-full border border-[var(--nb-accent)]/25 bg-[var(--nb-accent-soft)] px-2.5 py-0.5 text-[11px] font-medium text-[var(--nb-accent-text)] backdrop-blur-md">
           <CornerDownRight className="size-3 shrink-0" />
           <span>已自动展开折叠块以定位匹配项</span>
         </div>

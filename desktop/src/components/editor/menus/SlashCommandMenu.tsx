@@ -229,7 +229,7 @@ export function SlashCommandMenu({ editor }: SlashCommandMenuProps) {
         label: '自定义范围 HTML 挂载块',
         description: '沙箱隔离 iframe · 响应式比例 · 一键生成模板',
         keywords: ['html', 'embed', 'iframe', 'widget', 'sandbox', '可视化', '网页', '挂载'],
-        icon: <FileCode2 className="h-4 w-4 text-blue-500" />,
+        icon: <FileCode2 className="h-4 w-4 text-[var(--nb-accent)]" />,
         action: async (ed) => {
           const defaultAspect = ctx.config.advanced.html_default_aspect_ratio || '16:9'
           let html = ''
@@ -296,7 +296,7 @@ export function SlashCommandMenu({ editor }: SlashCommandMenuProps) {
             .focus()
             .insertContent({
               type: 'callout',
-              attrs: { blockId: generateShortId('blk'), icon: '✦', bgColor: 'blue' },
+              attrs: { blockId: generateShortId('blk'), icon: '✦', bgColor: 'default' },
               content: [{ type: 'paragraph', attrs: { blockId: generateShortId('blk') }, content: [] }],
             })
             .run()
@@ -620,7 +620,7 @@ export function SlashCommandMenu({ editor }: SlashCommandMenuProps) {
                     onClick={() => executeItem(item)}
                     className={`flex w-full cursor-pointer items-center gap-2.5 rounded-xl px-2.5 py-1.5 text-left transition-colors ${
                       isSelected
-                        ? 'nb-glass-active text-[#1d4ed8] dark:text-[#bfdbfe]'
+                        ? 'nb-glass-active text-[var(--nb-accent-text)]'
                         : 'nb-glass-micro'
                     }`}
                   >

@@ -1139,3 +1139,165 @@ fn export_html_renders_safe_http_icons_as_square_img_and_blocks_dangerous_icon_s
     assert!(!body_html.contains("data:image/svg+xml"));
     assert!(!html.contains("onload=alert(1)"));
 }
+
+#[test]
+fn export_html_preserves_custom_highlight_and_block_bg_colors() {
+    let dir = tempdir().unwrap();
+    let paths = PortablePaths::from_base_dir(dir.path());
+    let mut store = NotebookStore::open_portable(paths).unwrap();
+
+    let group = store
+        .create_group(CreateGroupInput {
+            name: "测试分组".into(),
+            sort_order: None,
+        })
+        .unwrap();
+    let page = store
+        .create_page(CreatePageInput {
+            name: "Custom Colors Export".into(),
+            group_id: group.id.clone(),
+            parent_id: None,
+            sort_order: None,
+            icon: None,
+            full_width: None,
+        })
+        .unwrap();
+
+    store
+        .save_page_blocks(SavePageBlocksInput {
+            page_id: page.id.clone(),
+            expected_version: page.version,
+            blocks: vec![
+                BlockUpsertInput {
+                    id: Some("bk_hl".into()),
+                    parent_block_id: None,
+                    block_type: "paragraph".into(),
+                    sort_order: 1000.0,
+                    props_json: "{}".into(),
+                    content_json: json!([
+                        {
+                            "type": "text",
+                            "text": "自定义高亮",
+                            "marks": [
+                                { "type": "highlight", "attrs": { "color": "rgba(16, 185, 129, 0.34)" } },
+                                { "type": "textStyle", "attrs": { "color": "#e11d48" } }
+                            ]
+                        }
+                    ])
+                    .to_string(),
+                    plain_text: None,
+                },
+                BlockUpsertInput {
+                    id: Some("bk_callout_custom".into()),
+                    parent_block_id: None,
+                    block_type: "callout".into(),
+                    sort_order: 2000.0,
+                    props_json: json!({ "icon": "✦", "bg_color": "#8B5CF6" }).to_string(),
+                    content_json: json!([{ "type": "text", "text": "自定义底色提示框" }]).to_string(),
+                    plain_text: None,
+                },
+                BlockUpsertInput {
+                    id: Some("bk_quote_pastel".into()),
+                    parent_block_id: None,
+                    block_type: "quote".into(),
+                    sort_order: 3000.0,
+                    props_json: json!({ "bg_color": "#fef08a" }).to_string(),
+                    content_json: json!([{ "type": "text", "text": "浅黄粉彩引用块" }]).to_string(),
+                    plain_text: None,
+                },
+                BlockUpsertInput {
+                    id: Some("bk_code_custom".into()),
+                    parent_block_id: None,
+                    block_type: "code_block".into(),
+                    sort_order: 4000.0,
+                    props_json: json!({ "language": "rust", "bg_color": "#10b981" }).to_string(),
+                    content_json: json!([{ "type": "text", "text": "fn main() {}" }]).to_string(),
+                    plain_text: None,
+                },
+                BlockUpsertInput {
+                    id: Some("bk_math_custom".into()),
+                    parent_block_id: None,
+                    block_type: "math_block".into(),
+                    sort_order: 5000.0,
+                    props_json: json!({ "latex": "E=mc^2", "bg_color": "#0ea5e9" }).to_string(),
+                    content_json: "[]".into(),
+                    plain_text: Some("E=mc^2".into()),
+                },
+                BlockUpsertInput {
+                    id: Some("bk_quote_evil".into()),
+                    parent_block_id: None,
+                    block_type: "quote".into(),
+                    sort_order: 6000.0,
+                    props_json: json!({ "bg_color": "red;background:url(javascript:alert(1))" })
+                        .to_string(),
+                    content_json: json!([{ "type": "text", "text": "非法底色回退" }]).to_string(),
+                    plain_text: None,
+                },
+            ],
+            source: SnapshotSource::Manual,
+            snapshot_note: None,
+            force_snapshot: Some(false),
+        })
+        .unwrap();
+
+    let mut cfg = store.config().clone();
+    cfg.block_colors.quote_border = "#d97706".into();
+    cfg.block_colors.code_bg = "#0f766e".into();
+    store.save_config(cfg).unwrap();
+
+    let out_html = dir.path().join("custom_colors.html");
+    store
+        .export_html(
+            &out_html,
+            &HtmlExportOptions {
+                root_page_identifier: Some(page.id),
+                include_children: false,
+                initial_theme: Some("light".into()),
+                title: None,
+            },
+        )
+        .unwrap();
+
+    let html = fs::read_to_string(&out_html).unwrap();
+    assert!(
+        html.contains("--nb-default-quote-bar:#d97706;"),
+        "Config block_colors.quote_border should be injected into exported HTML"
+    );
+    assert!(
+        html.contains("--nb-default-code-bg:color-mix(in srgb, #0f766e 14%, var(--nb-bg));"),
+        "Config block_colors.code_bg should be injected into exported HTML"
+    );
+    assert!(
+        html.contains(".nb-quote::before"),
+        "Exported HTML quote should use symmetric border-radius + ::before left bar"
+    );
+    assert!(
+        html.contains(r#"<mark class="nb-mark" style="background-color:rgba(16, 185, 129, 0.34)">"#),
+        "Custom highlight background color should be preserved on <mark>"
+    );
+    assert!(
+        html.contains(r#"style="color:#e11d48""#),
+        "Custom text color should be preserved on <span>"
+    );
+    assert!(
+        html.contains(r#"class="nb-callout nb-bg-custom" data-bg-tone="vivid" style="--nb-custom-bg:#8b5cf6""#),
+        "Custom vivid callout hex bg_color should export cleanly"
+    );
+    assert!(
+        html.contains(r#"class="nb-quote nb-bg-custom" data-bg-tone="pastel" style="--nb-custom-bg:#fef08a""#),
+        "Custom pastel quote hex bg_color should export cleanly"
+    );
+    assert!(
+        html.contains(r#"id="blk-bk_code_custom" class="nb-code-wrap nb-bg-custom" data-bg-tone="vivid" style="--nb-custom-bg:#10b981""#),
+        "Custom code_block hex bg_color should export cleanly"
+    );
+    assert!(
+        html.contains(r#"id="blk-bk_math_custom" class="nb-math-block nb-bg-custom" data-latex="E=mc^2" data-bg-tone="vivid" style="--nb-custom-bg:#0ea5e9""#),
+        "Custom math_block hex bg_color should export cleanly"
+    );
+    assert!(
+        html.contains(r#"id="blk-bk_quote_evil" class="nb-quote nb-bg-default""#),
+        "Invalid bg_color injection payload must fall back to nb-bg-default"
+    );
+    assert!(!html.contains("url(javascript:alert(1))"));
+}

@@ -254,7 +254,7 @@ export function convertBlockAtPos(editor: Editor, blockPos: number, target: Conv
         {
           blockId,
           icon: target.icon ?? (typeof node.attrs.icon === 'string' ? node.attrs.icon : '✦'),
-          bgColor: target.bgColor ?? (node.attrs.bgColor as BlockBgColor) ?? 'blue',
+          bgColor: target.bgColor ?? (node.attrs.bgColor as BlockBgColor) ?? 'default',
         },
         [innerPara, ...extraChildren]
       )
@@ -344,7 +344,14 @@ export function setBlockBgColorAtPos(editor: Editor, blockPos: number, bgColor: 
   const { state } = editor
   const node = state.doc.nodeAt(blockPos)
   if (!node) return false
-  if (node.type.name !== 'blockquote' && node.type.name !== 'callout') return false
+  if (
+    node.type.name !== 'blockquote' &&
+    node.type.name !== 'callout' &&
+    node.type.name !== 'codeBlock' &&
+    node.type.name !== 'mathBlock'
+  ) {
+    return false
+  }
   const tr = state.tr.setNodeMarkup(blockPos, undefined, { ...node.attrs, bgColor })
   editor.view.dispatch(tr)
   return true

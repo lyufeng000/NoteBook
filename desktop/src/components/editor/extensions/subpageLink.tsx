@@ -93,7 +93,7 @@ function SubpageLinkNodeView({ node, updateAttributes, editor, selected }: NodeV
           </span>
         )}
         <span className="font-mono text-[11px] text-neutral-400">{targetPageId}</span>
-        <ArrowUpRight className="h-4 w-4 shrink-0 text-neutral-400 transition-transform group-hover:translate-x-0.5 group-hover:-translate-y-0.5 group-hover:text-blue-500" />
+        <ArrowUpRight className="h-4 w-4 shrink-0 text-neutral-400 transition-transform group-hover:translate-x-0.5 group-hover:-translate-y-0.5 group-hover:text-[var(--nb-accent)]" />
       </button>
 
       {editor.isEditable && (
@@ -154,7 +154,7 @@ function SubpageLinkNodeView({ node, updateAttributes, editor, selected }: NodeV
                       }}
                       className={`flex w-full cursor-pointer items-center gap-2 rounded-xl px-2.5 py-1.5 text-left text-xs transition-colors ${
                         p.id === targetPageId
-                          ? 'nb-glass-active text-[#1d4ed8] dark:text-[#bfdbfe]'
+                          ? 'nb-glass-active text-[var(--nb-accent-text)]'
                           : 'nb-glass-micro'
                       }`}
                     >

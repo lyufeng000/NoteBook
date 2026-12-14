@@ -15,6 +15,8 @@ import {
   Underline,
   Unlink,
 } from 'lucide-react'
+import { CustomColorControl } from '@/components/layout/CustomColorControl'
+import { extractHexFromCssColor, hexToHighlightRgba } from '@/lib/colors'
 import { useEditorContext } from '../EditorContext'
 import {
   AdaptiveGlassButton,
@@ -91,18 +93,32 @@ export function SelectionBubbleMenu({ editor }: SelectionBubbleMenuProps) {
   const [turnMenuOpen, setTurnMenuOpen] = useState(false)
   const [linkDraft, setLinkDraft] = useState('')
   const barRef = useRef<HTMLDivElement>(null)
+  const subPanelRef = useRef(subPanel)
+  subPanelRef.current = subPanel
+  const savedSelectionRef = useRef<{ from: number; to: number } | null>(null)
 
   const syncPosition = useCallback(() => {
     if (!editor.isEditable || editor.isDestroyed) {
       setPos((p) => (p.visible ? { ...p, visible: false } : p))
       return
     }
+    const activeEl = document.activeElement
+    const editingInsideBar = Boolean(activeEl && barRef.current?.contains(activeEl))
     const { selection } = editor.state
+    if (!selection.empty && !(selection instanceof NodeSelection) && !editor.isActive('codeBlock')) {
+      savedSelectionRef.current = { from: selection.from, to: selection.to }
+    } else if (editingInsideBar && (subPanelRef.current === 'color' || subPanelRef.current === 'link')) {
+      return
+    }
+
     if (
       selection.empty ||
       selection instanceof NodeSelection ||
       editor.isActive('codeBlock')
     ) {
+      if (editingInsideBar && (subPanelRef.current === 'color' || subPanelRef.current === 'link')) {
+        return
+      }
       setPos((p) => (p.visible ? { ...p, visible: false } : p))
       setSubPanel('none')
       setTurnMenuOpen(false)
@@ -111,12 +127,18 @@ export function SelectionBubbleMenu({ editor }: SelectionBubbleMenuProps) {
 
     const domSel = window.getSelection()
     if (!domSel || domSel.rangeCount === 0 || domSel.isCollapsed) {
+      if (editingInsideBar && (subPanelRef.current === 'color' || subPanelRef.current === 'link')) {
+        return
+      }
       setPos((p) => (p.visible ? { ...p, visible: false } : p))
       return
     }
 
     const rect = domSel.getRangeAt(0).getBoundingClientRect()
     if (rect.width === 0 && rect.height === 0) {
+      if (editingInsideBar && (subPanelRef.current === 'color' || subPanelRef.current === 'link')) {
+        return
+      }
       setPos((p) => (p.visible ? { ...p, visible: false } : p))
       return
     }
@@ -163,16 +185,35 @@ export function SelectionBubbleMenu({ editor }: SelectionBubbleMenuProps) {
     setSubPanel('link')
   }
 
+  const applyWithSavedSelection = (runOnChain: () => void) => {
+    const saved = savedSelectionRef.current
+    if (editor.state.selection.empty && saved) {
+      const maxPos = editor.state.doc.content.size
+      const from = Math.max(0, Math.min(maxPos, saved.from))
+      const to = Math.max(from, Math.min(maxPos, saved.to))
+      if (to > from) {
+        editor.chain().focus().setTextSelection({ from, to }).run()
+      }
+    }
+    runOnChain()
+  }
+
   const applyLink = () => {
     const trimmed = linkDraft.trim()
-    if (!trimmed) {
-      editor.chain().focus().unsetLink().run()
-    } else {
-      const normalized = /^(https?:\/\/|mailto:|#)/i.test(trimmed) ? trimmed : `https://${trimmed}`
-      editor.chain().focus().extendMarkRange('link').setLink({ href: normalized }).run()
-    }
+    applyWithSavedSelection(() => {
+      if (!trimmed) {
+        editor.chain().focus().unsetLink().run()
+      } else {
+        const normalized = /^(https?:\/\/|mailto:|#)/i.test(trimmed) ? trimmed : `https://${trimmed}`
+        editor.chain().focus().extendMarkRange('link').setLink({ href: normalized }).run()
+      }
+    })
     setSubPanel('none')
   }
+
+  const currentTextColor = String(editor.getAttributes('textStyle').color ?? '')
+  const currentHighlightColor = String(editor.getAttributes('highlight').color ?? '')
+  const currentHighlightHex = extractHexFromCssColor(currentHighlightColor) ?? ''
 
   const convertToInlineMath = () => {
     const { from, to } = editor.state.selection
@@ -205,7 +246,7 @@ export function SelectionBubbleMenu({ editor }: SelectionBubbleMenuProps) {
         <GlassDropdownMenuTrigger asChild>
           <GlassButtonGroupItem
             title="转换当前块类型"
-            className={`px-2.5 ${turnMenuOpen ? 'bg-blue-500/15 text-blue-600 dark:bg-blue-400/20 dark:text-blue-300' : ''}`}
+            className={`px-2.5 ${turnMenuOpen ? 'bg-[var(--nb-accent-soft)] text-[var(--nb-accent-text)]' : ''}`}
           >
             <span>转换</span>
             <ChevronDown className="h-3 w-3 opacity-75" />
@@ -314,8 +355,9 @@ export function SelectionBubbleMenu({ editor }: SelectionBubbleMenuProps) {
         zIndex: 55,
       }}
       onMouseDown={(e) => {
-        // Keep editor selection intact unless focusing an input field
-        if ((e.target as HTMLElement).tagName !== 'INPUT') {
+        // Keep editor selection intact unless focusing an input or custom color picker control
+        const targetEl = e.target as HTMLElement
+        if (targetEl.tagName !== 'INPUT' && !targetEl.closest('[data-allow-focus="true"]')) {
           e.preventDefault()
         }
       }}
@@ -346,31 +388,41 @@ export function SelectionBubbleMenu({ editor }: SelectionBubbleMenuProps) {
         toolbarContent
       )}
 
-      {/* Degraded Turn-Into Panel (only when Liquid Glass is disabled) */}
-      {!glassEnabled && subPanel === 'turnInto' && (
-        <div className="mt-2 flex justify-center">
-          <FloatingGlassSurface enabled={false} className="grid w-64 grid-cols-2 gap-1 p-1.5">
-            {TURN_INTO_OPTIONS.map((opt) => (
-              <button
-                key={opt.label}
-                type="button"
-                onClick={() => handleTurnInto(opt.target)}
-                className="nb-glass-micro cursor-pointer rounded-xl px-2.5 py-1.5 text-left text-xs text-[var(--nb-text)]"
-              >
-                {opt.label}
-              </button>
-            ))}
-          </FloatingGlassSurface>
-        </div>
-      )}
+      {/* Sub-panel wrapper uses absolute positioning so opening a tall sub-panel
+          never pushes the toolbar pill off the top edge of the viewport */}
+      {(() => {
+        const openSubPanelUpward = pos.y > window.innerHeight - 360
+        const subPanelPositionCls = openSubPanelUpward
+          ? 'absolute bottom-full left-1/2 mb-2 -translate-x-1/2'
+          : 'absolute top-full left-1/2 mt-2 -translate-x-1/2'
 
-      {/* Sub-panel: Link Editor (Official GlassCard + GlassInput + GlassButton) */}
-      {subPanel === 'link' && (
-        <div className="mt-2 flex justify-center">
-          <FloatingGlassSurface
-            enabled={glassEnabled}
-            className="flex w-80 items-center gap-2 p-2.5"
-          >
+        return (
+          <>
+            {/* Degraded Turn-Into Panel (only when Liquid Glass is disabled) */}
+            {!glassEnabled && subPanel === 'turnInto' && (
+              <div className={subPanelPositionCls}>
+                <FloatingGlassSurface enabled={false} className="grid w-64 grid-cols-2 gap-1 p-1.5">
+                  {TURN_INTO_OPTIONS.map((opt) => (
+                    <button
+                      key={opt.label}
+                      type="button"
+                      onClick={() => handleTurnInto(opt.target)}
+                      className="nb-glass-micro cursor-pointer rounded-xl px-2.5 py-1.5 text-left text-xs text-[var(--nb-text)]"
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </FloatingGlassSurface>
+              </div>
+            )}
+
+            {/* Sub-panel: Link Editor (Official GlassCard + GlassInput + GlassButton) */}
+            {subPanel === 'link' && (
+              <div className={subPanelPositionCls}>
+                <FloatingGlassSurface
+                  enabled={glassEnabled}
+                  className="flex w-80 items-center gap-2 p-2.5"
+                >
             <AdaptiveGlassInput
               glassEnabled={glassEnabled}
               size="sm"
@@ -396,7 +448,7 @@ export function SelectionBubbleMenu({ editor }: SelectionBubbleMenuProps) {
               size="sm"
               title="应用链接"
               onClick={applyLink}
-              className="aspect-square !h-8 !w-8 !min-w-8 shrink-0 !px-0 bg-blue-600 text-white"
+              className="aspect-square !h-8 !w-8 !min-w-8 shrink-0 !px-0 bg-[var(--nb-accent)] text-[var(--nb-accent-contrast)]"
             >
               <Check className="h-3.5 w-3.5" />
             </AdaptiveGlassButton>
@@ -414,46 +466,70 @@ export function SelectionBubbleMenu({ editor }: SelectionBubbleMenuProps) {
                 <Unlink className="h-3.5 w-3.5" />
               </AdaptiveGlassButton>
             )}
-          </FloatingGlassSurface>
-        </div>
-      )}
+                </FloatingGlassSurface>
+              </div>
+            )}
 
-      {/* Sub-panel: Text Color & Background Highlight (Official GlassCard) */}
-      {subPanel === 'color' && (
-        <div className="mt-2 flex justify-center">
-          <FloatingGlassSurface
-            enabled={glassEnabled}
-            className="w-64 space-y-2.5 p-3"
-          >
-            <div>
-              <div className="mb-1.5 flex items-center gap-1 text-[11px] font-medium text-[var(--nb-muted)]">
+            {/* Sub-panel: Text Color & Background Highlight (Official GlassCard) */}
+            {subPanel === 'color' && (
+              <div className={subPanelPositionCls}>
+                <FloatingGlassSurface
+                  enabled={glassEnabled}
+                  className="w-72 space-y-3 p-3"
+                >
+            <div className="space-y-2">
+              <div className="flex items-center gap-1 text-[11px] font-medium text-[var(--nb-muted)]">
                 <Palette className="h-3 w-3" /> 文字颜色
               </div>
               <div className="grid grid-cols-5 gap-1.5">
-                {TEXT_COLORS.map((c) => (
-                  <button
-                    key={c.label}
-                    type="button"
-                    title={c.label}
-                    onClick={() => {
-                      if (!c.value) {
-                        editor.chain().focus().unsetColor().run()
-                      } else {
-                        editor.chain().focus().setColor(c.value).run()
-                      }
-                      setSubPanel('none')
-                    }}
-                    className="nb-glass-chip flex h-7 cursor-pointer items-center justify-center rounded-lg text-xs font-bold transition-transform hover:scale-105"
-                    style={{ color: c.value || undefined }}
-                  >
-                    A
-                  </button>
-                ))}
+                {TEXT_COLORS.map((c) => {
+                  const isActive =
+                    (!c.value && !currentTextColor) ||
+                    (Boolean(c.value) &&
+                      extractHexFromCssColor(currentTextColor) ===
+                        extractHexFromCssColor(c.value))
+                  return (
+                    <button
+                      key={c.label}
+                      type="button"
+                      title={c.label}
+                      onClick={() => {
+                        applyWithSavedSelection(() => {
+                          if (!c.value) {
+                            editor.chain().focus().unsetColor().run()
+                          } else {
+                            editor.chain().focus().setColor(c.value).run()
+                          }
+                        })
+                        setSubPanel('none')
+                      }}
+                      className={`nb-glass-chip flex h-7 cursor-pointer items-center justify-center rounded-lg text-xs font-bold transition-transform hover:scale-105 ${
+                        isActive ? 'ring-2 ring-[var(--nb-accent)] ring-offset-1 dark:ring-offset-neutral-900' : ''
+                      }`}
+                      style={{ color: c.value || undefined }}
+                    >
+                      A
+                    </button>
+                  )
+                })}
               </div>
+              <CustomColorControl
+                compact
+                bucket="text"
+                label="自定义文字颜色"
+                value={currentTextColor}
+                defaultHex="#e11d48"
+                onApply={(hex) => {
+                  applyWithSavedSelection(() => {
+                    editor.chain().focus().setColor(hex).run()
+                  })
+                  setSubPanel('none')
+                }}
+              />
             </div>
 
-            <div>
-              <div className="mb-1.5 flex items-center gap-1 text-[11px] font-medium text-[var(--nb-muted)]">
+            <div className="space-y-2 border-t border-current/10 pt-2.5">
+              <div className="flex items-center gap-1 text-[11px] font-medium text-[var(--nb-muted)]">
                 <Highlighter className="h-3 w-3" /> 背景高亮
               </div>
               <div className="grid grid-cols-5 gap-1.5">
@@ -463,24 +539,47 @@ export function SelectionBubbleMenu({ editor }: SelectionBubbleMenuProps) {
                     type="button"
                     title={c.label}
                     onClick={() => {
-                      if (!c.value) {
-                        editor.chain().focus().unsetHighlight().run()
-                      } else {
-                        editor.chain().focus().setHighlight({ color: c.value }).run()
-                      }
+                      applyWithSavedSelection(() => {
+                        if (!c.value) {
+                          editor.chain().focus().unsetHighlight().run()
+                        } else {
+                          editor.chain().focus().setHighlight({ color: c.value }).run()
+                        }
+                      })
                       setSubPanel('none')
                     }}
-                    className="flex h-7 cursor-pointer items-center justify-center rounded-lg border border-[var(--nb-border)] text-[11px] transition-transform hover:scale-105"
+                    className={`flex h-7 cursor-pointer items-center justify-center rounded-lg border border-[var(--nb-border)] text-[11px] transition-transform hover:scale-105 ${
+                      (!c.value && !currentHighlightColor) ||
+                      (Boolean(c.value) && currentHighlightColor === c.value)
+                        ? 'ring-2 ring-[var(--nb-accent)] ring-offset-1 dark:ring-offset-neutral-900'
+                        : ''
+                    }`}
                     style={{ backgroundColor: c.value || undefined }}
                   >
                     {c.value ? 'A' : '×'}
                   </button>
                 ))}
               </div>
+              <CustomColorControl
+                compact
+                bucket="highlight"
+                label="自定义高亮颜色"
+                value={currentHighlightHex}
+                defaultHex="#facc15"
+                onApply={(hex) => {
+                  applyWithSavedSelection(() => {
+                    editor.chain().focus().setHighlight({ color: hexToHighlightRgba(hex, 0.34) }).run()
+                  })
+                  setSubPanel('none')
+                }}
+              />
             </div>
-          </FloatingGlassSurface>
-        </div>
-      )}
+                </FloatingGlassSurface>
+              </div>
+            )}
+          </>
+        )
+      })()}
     </div>
   )
 }

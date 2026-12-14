@@ -6,6 +6,7 @@ use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine;
 use serde_json::Value;
 
+use crate::config::normalize_hex_color;
 use crate::error::{CoreError, CoreResult};
 use crate::io::{HtmlExportOptions, StaticExportResult};
 use crate::models::{Block, Page, PageTreeNode};
@@ -123,6 +124,8 @@ pub fn export_html(
         _ => "light",
     };
 
+    let block_colors_css = build_block_colors_css(&store.config().block_colors);
+
     let multi_page = pages_with_depth.len() > 1;
     let first_page_id = pages_with_depth[0].0.id.clone();
 
@@ -145,19 +148,19 @@ pub fn export_html(
     }
 
     // Render every page article.
+    let render_ctx = ExportRenderContext {
+        page_names: &page_names,
+        page_icons: &page_icons,
+        asset_data_uris: &asset_data_uris,
+        initial_theme,
+    };
     let mut articles_html = String::new();
     for (idx, (page, _)) in pages_with_depth.iter().enumerate() {
         let blocks = blocks_by_page
             .get(&page.id)
             .map(Vec::as_slice)
             .unwrap_or(&[]);
-        let rendered_blocks = render_blocks_html(
-            blocks,
-            &page_names,
-            &page_icons,
-            &asset_data_uris,
-            initial_theme,
-        );
+        let rendered_blocks = render_blocks_html(blocks, &render_ctx);
         let hidden_attr = if idx == 0 { "" } else { " hidden" };
         let width_cls = if page.full_width { " is-full-width" } else { "" };
         let icon_inner = render_page_icon_inner(page.icon.as_deref(), None);
@@ -184,7 +187,7 @@ pub fn export_html(
   <link rel="icon" type="image/svg+xml" href="{favicon_data_uri}" />
   <title>{title}</title>
   <style>
-{styles}
+{styles}{block_colors_css}
   </style>
 </head>
 <body>
@@ -222,6 +225,7 @@ pub fn export_html(
         favicon_data_uri = STATIC_EXPORT_FAVICON_DATA_URI,
         brand_mark_svg = STATIC_EXPORT_BRAND_SVG,
         styles = STATIC_EXPORT_CSS,
+        block_colors_css = block_colors_css,
         multi_cls = if multi_page { " has-sidebar" } else { "" },
         first_page_json = serde_json::to_string(&first_page_id)?,
         runtime_script = STATIC_EXPORT_JS,
@@ -290,13 +294,14 @@ fn flatten_subtree_with_depth(root_id: &str, pages: &[Page]) -> Vec<(Page, usize
     out
 }
 
-fn render_blocks_html(
-    blocks: &[Block],
-    page_names: &HashMap<String, String>,
-    page_icons: &HashMap<String, String>,
-    asset_data_uris: &HashMap<String, String>,
-    initial_theme: &str,
-) -> String {
+struct ExportRenderContext<'a> {
+    page_names: &'a HashMap<String, String>,
+    page_icons: &'a HashMap<String, String>,
+    asset_data_uris: &'a HashMap<String, String>,
+    initial_theme: &'a str,
+}
+
+fn render_blocks_html(blocks: &[Block], ctx: &ExportRenderContext<'_>) -> String {
     let mut by_parent: HashMap<Option<String>, Vec<&Block>> = HashMap::new();
     for b in blocks {
         by_parent
@@ -316,14 +321,7 @@ fn render_blocks_html(
     let mut out = String::new();
     if let Some(roots) = by_parent.get(&None) {
         for b in roots {
-            out.push_str(&render_block_html(
-                b,
-                &by_parent,
-                page_names,
-                page_icons,
-                asset_data_uris,
-                initial_theme,
-            ));
+            out.push_str(&render_block_html(b, &by_parent, ctx));
             out.push('\n');
         }
     }
@@ -333,11 +331,12 @@ fn render_blocks_html(
 fn render_block_html(
     block: &Block,
     by_parent: &HashMap<Option<String>, Vec<&Block>>,
-    page_names: &HashMap<String, String>,
-    page_icons: &HashMap<String, String>,
-    asset_data_uris: &HashMap<String, String>,
-    initial_theme: &str,
+    ctx: &ExportRenderContext<'_>,
 ) -> String {
+    let page_names = ctx.page_names;
+    let page_icons = ctx.page_icons;
+    let asset_data_uris = ctx.asset_data_uris;
+    let initial_theme = ctx.initial_theme;
     let props = block.props_value();
     let content = block.content_value();
     let children = by_parent
@@ -348,16 +347,7 @@ fn render_block_html(
     let render_children = || -> String {
         children
             .iter()
-            .map(|c| {
-                render_block_html(
-                    c,
-                    by_parent,
-                    page_names,
-                    page_icons,
-                    asset_data_uris,
-                    initial_theme,
-                )
-            })
+            .map(|c| render_block_html(c, by_parent, ctx))
             .collect::<Vec<_>>()
             .join("\n")
     };
@@ -405,21 +395,25 @@ fn render_block_html(
 
         "callout" => {
             let icon = props.get("icon").and_then(Value::as_str).unwrap_or("💡");
-            let bg = sanitize_bg_color(props.get("bg_color").and_then(Value::as_str));
+            let bg_attrs = format_bg_color_attrs(props.get("bg_color").and_then(Value::as_str));
             let title_html = render_inline_html(&content, &block.plain_text, page_names);
             let child_html = render_children();
             format!(
-                "<aside id=\"blk-{blk_id_attr}\" class=\"nb-callout nb-bg-{bg}\"><div class=\"nb-callout-icon\">{}</div><div class=\"nb-callout-content\"><div class=\"nb-callout-title\">{title_html}</div>{child_html}</div></aside>",
+                "<aside id=\"blk-{blk_id_attr}\" class=\"nb-callout {}\"{}><div class=\"nb-callout-icon\">{}</div><div class=\"nb-callout-content\"><div class=\"nb-callout-title\">{title_html}</div>{child_html}</div></aside>",
+                bg_attrs.class_name,
+                bg_attrs.extra_attrs,
                 escape_html(icon)
             )
         }
 
         "quote" => {
-            let bg = sanitize_bg_color(props.get("bg_color").and_then(Value::as_str));
+            let bg_attrs = format_bg_color_attrs(props.get("bg_color").and_then(Value::as_str));
             let inner = render_inline_html(&content, &block.plain_text, page_names);
             let child_html = render_children();
             format!(
-                "<blockquote id=\"blk-{blk_id_attr}\" class=\"nb-quote nb-bg-{bg}\"><p>{inner}</p>{child_html}</blockquote>"
+                "<blockquote id=\"blk-{blk_id_attr}\" class=\"nb-quote {}\"{}><p>{inner}</p>{child_html}</blockquote>",
+                bg_attrs.class_name,
+                bg_attrs.extra_attrs
             )
         }
 
@@ -431,8 +425,15 @@ fn render_block_html(
                 .and_then(Value::as_str)
                 .unwrap_or("plaintext");
             let raw_code = extract_code_text(&content, &block.plain_text);
+            let bg_attrs = format_bg_color_attrs(props.get("bg_color").and_then(Value::as_str));
+            let bg_cls = if bg_attrs.class_name == "nb-bg-default" {
+                String::new()
+            } else {
+                format!(" {}", bg_attrs.class_name)
+            };
             format!(
-                "<div id=\"blk-{blk_id_attr}\" class=\"nb-code-wrap\"><div class=\"nb-code-bar\"><span class=\"nb-code-lang\">{}</span><button type=\"button\" class=\"nb-copy-btn\">复制代码</button></div><pre class=\"nb-code\"><code data-lang=\"{}\">{}</code></pre></div>",
+                "<div id=\"blk-{blk_id_attr}\" class=\"nb-code-wrap{bg_cls}\"{}><div class=\"nb-code-bar\"><span class=\"nb-code-lang\">{}</span><button type=\"button\" class=\"nb-copy-btn\">复制代码</button></div><pre class=\"nb-code\"><code data-lang=\"{}\">{}</code></pre></div>",
+                bg_attrs.extra_attrs,
                 escape_html(lang),
                 escape_html_attr(lang),
                 escape_html(&raw_code)
@@ -445,9 +446,16 @@ fn render_block_html(
                 .and_then(Value::as_str)
                 .unwrap_or(&block.plain_text)
                 .trim();
+            let bg_attrs = format_bg_color_attrs(props.get("bg_color").and_then(Value::as_str));
+            let bg_cls = if bg_attrs.class_name == "nb-bg-default" {
+                String::new()
+            } else {
+                format!(" {}", bg_attrs.class_name)
+            };
             format!(
-                "<div id=\"blk-{blk_id_attr}\" class=\"nb-math-block\" data-latex=\"{}\">$${}$$</div>",
+                "<div id=\"blk-{blk_id_attr}\" class=\"nb-math-block{bg_cls}\" data-latex=\"{}\"{}>$${}$$</div>",
                 escape_html_attr(latex),
+                bg_attrs.extra_attrs,
                 escape_html(latex)
             )
         }
@@ -661,7 +669,21 @@ fn render_inline_html(
                             "italic" => piece = format!("<em>{piece}</em>"),
                             "underline" => piece = format!("<u>{piece}</u>"),
                             "strike" => piece = format!("<s>{piece}</s>"),
-                            "highlight" => piece = format!("<mark class=\"nb-mark\">{piece}</mark>"),
+                            "highlight" => {
+                                if let Some(color) = mark
+                                    .get("attrs")
+                                    .and_then(|a| a.get("color"))
+                                    .and_then(Value::as_str)
+                                    .and_then(sanitize_css_color)
+                                {
+                                    piece = format!(
+                                        "<mark class=\"nb-mark\" style=\"background-color:{}\">{piece}</mark>",
+                                        escape_html_attr(color)
+                                    );
+                                } else {
+                                    piece = format!("<mark class=\"nb-mark\">{piece}</mark>");
+                                }
+                            }
                             "textStyle" => {
                                 if let Some(color) = mark
                                     .get("attrs")
@@ -918,19 +940,241 @@ fn render_page_icon_inner(icon: Option<&str>, fallback: Option<&str>) -> String 
     }
 }
 
-fn sanitize_bg_color(raw: Option<&str>) -> &'static str {
-    match raw.unwrap_or("default") {
-        "gray" => "gray",
-        "brown" => "brown",
-        "orange" => "orange",
-        "yellow" => "yellow",
-        "green" => "green",
-        "blue" => "blue",
-        "purple" => "purple",
-        "pink" => "pink",
-        "red" => "red",
-        _ => "default",
+enum SanitizedBgColor {
+    Preset(&'static str),
+    Custom(String),
+}
+
+struct BgColorHtmlAttrs {
+    class_name: String,
+    extra_attrs: String,
+}
+
+fn parse_hex_rgb(hex: &str) -> Option<(u8, u8, u8)> {
+    let raw = hex.strip_prefix('#')?;
+    if raw.len() != 6 {
+        return None;
     }
+    let r = u8::from_str_radix(&raw[0..2], 16).ok()?;
+    let g = u8::from_str_radix(&raw[2..4], 16).ok()?;
+    let b = u8::from_str_radix(&raw[4..6], 16).ok()?;
+    Some((r, g, b))
+}
+
+fn rgb_to_hsl(r: u8, g: u8, b: u8) -> (f64, f64, f64) {
+    let r = f64::from(r) / 255.0;
+    let g = f64::from(g) / 255.0;
+    let b = f64::from(b) / 255.0;
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    let l = (max + min) / 2.0;
+    if (max - min).abs() < f64::EPSILON {
+        return (0.0, 0.0, l);
+    }
+    let d = max - min;
+    let s = if l > 0.5 {
+        d / (2.0 - max - min)
+    } else {
+        d / (max + min)
+    };
+    let mut h = if (max - r).abs() < f64::EPSILON {
+        (g - b) / d + if g < b { 6.0 } else { 0.0 }
+    } else if (max - g).abs() < f64::EPSILON {
+        (b - r) / d + 2.0
+    } else {
+        (r - g) / d + 4.0
+    };
+    h /= 6.0;
+    (h, s, l)
+}
+
+fn sanitize_bg_color(raw: Option<&str>) -> SanitizedBgColor {
+    let val = raw.unwrap_or("default").trim();
+    match val {
+        "default" | "" => SanitizedBgColor::Preset("default"),
+        "gray" => SanitizedBgColor::Preset("gray"),
+        "brown" => SanitizedBgColor::Preset("brown"),
+        "orange" => SanitizedBgColor::Preset("orange"),
+        "yellow" => SanitizedBgColor::Preset("yellow"),
+        "green" => SanitizedBgColor::Preset("green"),
+        "blue" => SanitizedBgColor::Preset("blue"),
+        "purple" => SanitizedBgColor::Preset("purple"),
+        "pink" => SanitizedBgColor::Preset("pink"),
+        "red" => SanitizedBgColor::Preset("red"),
+        other => match normalize_hex_color(other) {
+            Some(hex) => SanitizedBgColor::Custom(hex),
+            None => SanitizedBgColor::Preset("default"),
+        },
+    }
+}
+
+fn relative_luminance(r: u8, g: u8, b: u8) -> f64 {
+    let linearize = |c: u8| {
+        let s = f64::from(c) / 255.0;
+        if s <= 0.03928 {
+            s / 12.92
+        } else {
+            ((s + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * linearize(r) + 0.7152 * linearize(g) + 0.0722 * linearize(b)
+}
+
+fn format_bg_color_attrs(raw: Option<&str>) -> BgColorHtmlAttrs {
+    match sanitize_bg_color(raw) {
+        SanitizedBgColor::Preset(name) => BgColorHtmlAttrs {
+            class_name: format!("nb-bg-{name}"),
+            extra_attrs: String::new(),
+        },
+        SanitizedBgColor::Custom(hex) => {
+            let is_pastel = parse_hex_rgb(&hex)
+                .map(|(r, g, b)| rgb_to_hsl(r, g, b).2 >= 0.84 || relative_luminance(r, g, b) >= 0.76)
+                .unwrap_or(false);
+            let tone = if is_pastel { "pastel" } else { "vivid" };
+            BgColorHtmlAttrs {
+                class_name: "nb-bg-custom".to_string(),
+                extra_attrs: format!(" data-bg-tone=\"{tone}\" style=\"--nb-custom-bg:{hex}\""),
+            }
+        }
+    }
+}
+
+fn hsl_to_rgb_export(h: f64, s: f64, l: f64) -> (u8, u8, u8) {
+    if s <= f64::EPSILON {
+        let v = (l * 255.0).round().clamp(0.0, 255.0) as u8;
+        return (v, v, v);
+    }
+    fn hue_to_rgb(p: f64, q: f64, mut t: f64) -> f64 {
+        if t < 0.0 {
+            t += 1.0;
+        }
+        if t > 1.0 {
+            t -= 1.0;
+        }
+        if t < 1.0 / 6.0 {
+            return p + (q - p) * 6.0 * t;
+        }
+        if t < 0.5 {
+            return q;
+        }
+        if t < 2.0 / 3.0 {
+            return p + (q - p) * (2.0 / 3.0 - t) * 6.0;
+        }
+        p
+    }
+    let q = if l < 0.5 {
+        l * (1.0 + s)
+    } else {
+        l + s - l * s
+    };
+    let p = 2.0 * l - q;
+    let r = (hue_to_rgb(p, q, h + 1.0 / 3.0) * 255.0)
+        .round()
+        .clamp(0.0, 255.0) as u8;
+    let g = (hue_to_rgb(p, q, h) * 255.0).round().clamp(0.0, 255.0) as u8;
+    let b = (hue_to_rgb(p, q, h - 1.0 / 3.0) * 255.0)
+        .round()
+        .clamp(0.0, 255.0) as u8;
+    (r, g, b)
+}
+
+fn build_block_bg_var_pair(hex: &str) -> (String, String, String) {
+    let is_pastel = parse_hex_rgb(hex)
+        .map(|(r, g, b)| rgb_to_hsl(r, g, b).2 >= 0.84 || relative_luminance(r, g, b) >= 0.76)
+        .unwrap_or(false);
+    let light_bg = if is_pastel {
+        hex.to_string()
+    } else {
+        format!("color-mix(in srgb, {hex} 14%, var(--nb-bg))")
+    };
+    let dark_bg = format!("color-mix(in srgb, {hex} 20%, var(--nb-bg))");
+    let border = format!("color-mix(in srgb, {hex} 32%, var(--nb-border))");
+    (light_bg, dark_bg, border)
+}
+
+fn build_block_colors_css(cfg: &crate::config::BlockColorsConfig) -> String {
+    let mut light_vars = String::new();
+    let mut dark_vars = String::new();
+
+    if let Some(hex) = normalize_hex_color(&cfg.quote_bg) {
+        let (l_bg, d_bg, border) = build_block_bg_var_pair(&hex);
+        light_vars.push_str(&format!(
+            "--nb-default-quote-bg:{l_bg};--nb-default-quote-box-border:{border};"
+        ));
+        dark_vars.push_str(&format!(
+            "--nb-default-quote-bg:{d_bg};--nb-default-quote-box-border:{border};"
+        ));
+    }
+    if let Some(hex) = normalize_hex_color(&cfg.quote_border) {
+        light_vars.push_str(&format!("--nb-default-quote-bar:{hex};"));
+        let dark_hex = parse_hex_rgb(&hex)
+            .map(|(r, g, b)| {
+                let (h, s, l) = rgb_to_hsl(r, g, b);
+                if l < 0.58 {
+                    let (dr, dg, db) = hsl_to_rgb_export(h, s.clamp(0.0, 0.92), 0.66);
+                    format!("#{dr:02x}{dg:02x}{db:02x}")
+                } else {
+                    hex.clone()
+                }
+            })
+            .unwrap_or_else(|| hex.clone());
+        dark_vars.push_str(&format!("--nb-default-quote-bar:{dark_hex};"));
+    }
+    if let Some(hex) = normalize_hex_color(&cfg.callout_bg) {
+        let (l_bg, d_bg, border) = build_block_bg_var_pair(&hex);
+        light_vars.push_str(&format!(
+            "--nb-default-callout-bg:{l_bg};--nb-default-callout-border:{border};"
+        ));
+        dark_vars.push_str(&format!(
+            "--nb-default-callout-bg:{d_bg};--nb-default-callout-border:{border};"
+        ));
+    }
+    if let Some(hex) = normalize_hex_color(&cfg.code_bg) {
+        let (l_bg, d_bg, border) = build_block_bg_var_pair(&hex);
+        light_vars.push_str(&format!(
+            "--nb-default-code-bg:{l_bg};--nb-default-code-border:{border};"
+        ));
+        dark_vars.push_str(&format!(
+            "--nb-default-code-bg:{d_bg};--nb-default-code-border:{border};"
+        ));
+    }
+    if let Some(hex) = normalize_hex_color(&cfg.math_bg) {
+        let (l_bg, d_bg, border) = build_block_bg_var_pair(&hex);
+        light_vars.push_str(&format!(
+            "--nb-default-math-bg:{l_bg};--nb-default-math-border:{border};"
+        ));
+        dark_vars.push_str(&format!(
+            "--nb-default-math-bg:{d_bg};--nb-default-math-border:{border};"
+        ));
+    }
+    if let Some(hex) = normalize_hex_color(&cfg.inline_code_color) {
+        light_vars.push_str(&format!("--nb-inline-code-color:{hex};"));
+        let dark_hex = parse_hex_rgb(&hex)
+            .map(|(r, g, b)| {
+                let (h, s, l) = rgb_to_hsl(r, g, b);
+                if l < 0.58 {
+                    let (dr, dg, db) = hsl_to_rgb_export(h, s.clamp(0.0, 0.92), 0.66);
+                    format!("#{dr:02x}{dg:02x}{db:02x}")
+                } else {
+                    hex.clone()
+                }
+            })
+            .unwrap_or_else(|| hex.clone());
+        dark_vars.push_str(&format!("--nb-inline-code-color:{dark_hex};"));
+    }
+    if let Some(hex) = normalize_hex_color(&cfg.highlight_bg) {
+        if let Some((r, g, b)) = parse_hex_rgb(&hex) {
+            light_vars.push_str(&format!("--nb-default-mark-bg:rgba({r}, {g}, {b}, 0.36);"));
+            dark_vars.push_str(&format!("--nb-default-mark-bg:rgba({r}, {g}, {b}, 0.30);"));
+        }
+    }
+
+    if light_vars.is_empty() && dark_vars.is_empty() {
+        return String::new();
+    }
+    format!(
+        "\n:root {{{light_vars}}}\n:root[data-nb-theme=\"dark\"] {{{dark_vars}}}\n"
+    )
 }
 
 fn sanitize_link_href(raw: &str) -> Option<&str> {
@@ -1164,14 +1408,21 @@ html, body {
 
 .nb-callout {
   display: flex; gap: 0.75rem; padding: 0.85rem 1rem; margin: 0.85rem 0;
-  border-radius: 0.65rem; border: 1px solid var(--nb-border); background: var(--nb-surface);
+  border-radius: 0.75rem; border: 1px solid var(--nb-default-callout-border, var(--nb-border));
+  background: var(--nb-default-callout-bg, var(--nb-surface));
 }
 .nb-callout-icon { font-size: 1.15rem; line-height: 1.4; flex-shrink: 0; }
 .nb-callout-content { flex: 1; min-width: 0; }
 .nb-callout-title { font-weight: 600; margin-bottom: 0.2rem; }
 .nb-quote {
-  margin: 0.85rem 0; padding: 0.65rem 1rem; border-left: 3px solid var(--nb-accent);
-  background: var(--nb-surface); border-radius: 0 0.5rem 0.5rem 0;
+  position: relative; margin: 0.85rem 0; padding: 0.65rem 1rem 0.65rem 1.15rem;
+  border: 1px solid var(--nb-default-quote-box-border, var(--nb-border));
+  background: var(--nb-default-quote-bg, var(--nb-surface));
+  border-radius: 0.75rem; overflow: hidden;
+}
+.nb-quote::before {
+  content: ''; position: absolute; left: 0; top: 0; bottom: 0; width: 4px;
+  background: var(--nb-default-quote-bar, var(--nb-accent));
 }
 .nb-quote p { margin: 0.2rem 0; }
 .nb-bg-blue { background: rgba(37, 99, 235, 0.08); }
@@ -1180,13 +1431,24 @@ html, body {
 .nb-bg-red { background: rgba(220, 38, 38, 0.1); }
 .nb-bg-purple { background: rgba(147, 51, 234, 0.09); }
 .nb-bg-orange { background: rgba(234, 88, 12, 0.1); }
+.nb-bg-brown { background: rgba(161, 98, 7, 0.09); }
+.nb-bg-pink { background: rgba(219, 39, 119, 0.09); }
 .nb-bg-gray { background: var(--nb-surface); }
+.nb-bg-custom { background: color-mix(in srgb, var(--nb-custom-bg) 14%, var(--nb-bg)); }
+.nb-bg-custom[data-bg-tone="pastel"] { background: var(--nb-custom-bg); }
+.nb-callout.nb-bg-custom { border-color: color-mix(in srgb, var(--nb-custom-bg) 28%, var(--nb-border)); }
+blockquote.nb-quote.nb-bg-custom { border-color: color-mix(in srgb, var(--nb-custom-bg) 28%, var(--nb-border)); }
+blockquote.nb-quote.nb-bg-custom::before { background: color-mix(in srgb, var(--nb-custom-bg) 68%, var(--nb-border)); }
+:root[data-nb-theme="dark"] .nb-bg-custom,
+:root[data-nb-theme="dark"] .nb-bg-custom[data-bg-tone="pastel"] { background: color-mix(in srgb, var(--nb-custom-bg) 20%, var(--nb-bg)); }
 
-.nb-code-wrap { margin: 0.9rem 0; border: 1px solid var(--nb-border); border-radius: 0.65rem; overflow: hidden; background: var(--nb-code-bg); }
+.nb-code-wrap { margin: 0.9rem 0; border: 1px solid var(--nb-default-code-border, var(--nb-border)); border-radius: 0.75rem; overflow: hidden; background: var(--nb-default-code-bg, var(--nb-code-bg)); }
+.nb-code-wrap.nb-bg-custom { border-color: color-mix(in srgb, var(--nb-custom-bg) 30%, var(--nb-border)); }
+.nb-code-wrap[class*="nb-bg-"] .nb-code-bar { background: color-mix(in srgb, var(--nb-text) 4%, transparent); }
 .nb-code-bar { display: flex; align-items: center; justify-content: space-between; padding: 0.35rem 0.75rem; border-bottom: 1px solid var(--nb-border); font-size: 0.75rem; color: var(--nb-muted); font-family: var(--nb-font-mono); }
 .nb-copy-btn { border: 1px solid var(--nb-border); background: var(--nb-bg); color: var(--nb-text); border-radius: 0.35rem; padding: 0.15rem 0.5rem; font-size: 0.74rem; cursor: pointer; }
 .nb-code { margin: 0; padding: 0.85rem 1rem; overflow-x: auto; font-family: var(--nb-font-mono); font-size: 0.88rem; line-height: 1.55; }
-.nb-inline-code { font-family: var(--nb-font-mono); font-size: 0.88em; padding: 0.12em 0.38em; border-radius: 0.3rem; background: var(--nb-surface-2); }
+.nb-inline-code { font-family: var(--nb-font-mono); font-size: 0.88em; padding: 0.12em 0.38em; border-radius: 0.3rem; background: var(--nb-surface-2); color: var(--nb-inline-code-color, inherit); }
 .tok-kw { color: #c026d3; font-weight: 600; }
 .tok-str { color: #16a34a; }
 .tok-num { color: #ea580c; }
@@ -1197,9 +1459,10 @@ html, body {
 
 .nb-math-block {
   margin: 0.95rem 0; padding: 0.85rem 1rem; overflow-x: auto; text-align: center;
-  font-family: var(--nb-font-math); font-size: 1.15rem; background: var(--nb-surface);
-  border-radius: 0.6rem; border: 1px solid var(--nb-border);
+  font-family: var(--nb-font-math); font-size: 1.15rem; background: var(--nb-default-math-bg, var(--nb-surface));
+  border-radius: 0.75rem; border: 1px solid var(--nb-default-math-border, var(--nb-border));
 }
+.nb-math-block.nb-bg-custom { border-color: color-mix(in srgb, var(--nb-custom-bg) 30%, var(--nb-border)); }
 .nb-math-inline { font-family: var(--nb-font-math); font-size: 1.05em; padding: 0 0.14em; }
 .nb-frac { display: inline-flex; flex-direction: column; align-items: center; vertical-align: middle; margin: 0 0.15em; font-size: 0.92em; }
 .nb-frac-num { border-bottom: 1px solid currentColor; padding: 0 0.2em; line-height: 1.15; }
@@ -1227,7 +1490,7 @@ html, body {
 }
 .nb-subpage-card:hover { border-color: var(--nb-accent); color: var(--nb-accent); }
 .nb-link { color: var(--nb-accent); text-decoration: underline; text-underline-offset: 2px; }
-.nb-mark { background: rgba(250, 204, 21, 0.35); color: inherit; padding: 0 0.15em; border-radius: 0.2rem; }
+.nb-mark { background: var(--nb-default-mark-bg, rgba(250, 204, 21, 0.35)); color: inherit; padding: 0 0.15em; border-radius: 0.2rem; }
 
 .nb-embed-wrap { margin: 1rem auto; border: 1px solid var(--nb-border); border-radius: 0.75rem; overflow: hidden; background: var(--nb-surface); }
 .nb-embed-bar { display: flex; justify-content: space-between; padding: 0.4rem 0.75rem; font-size: 0.78rem; color: var(--nb-muted); border-bottom: 1px solid var(--nb-border); }

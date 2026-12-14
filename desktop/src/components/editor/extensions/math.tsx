@@ -1,12 +1,16 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
 import { createPortal } from 'react-dom'
 import { InputRule, Node, mergeAttributes } from '@tiptap/core'
 import { NodeViewWrapper, ReactNodeViewRenderer, type NodeViewProps } from '@tiptap/react'
 import { Plugin, PluginKey, TextSelection } from '@tiptap/pm/state'
 import katex from 'katex'
-import { Check, Copy, Sigma, Trash2 } from 'lucide-react'
+import { Check, Copy, Palette, Sigma, Trash2 } from 'lucide-react'
+import { isCustomHexColor, isPastelHex } from '@/lib/colors'
 import { matchesShortcut } from '@/lib/shortcuts'
+import type { BlockBgColor } from '@/lib/types'
 import { generateShortId } from '@/lib/utils'
+import { normalizeBgColor } from '../serializer'
+import { BlockBgColorPalette } from '../menus/BlockColorPicker'
 import { useEditorContext } from '../EditorContext'
 import {
   AdaptiveGlassButton,
@@ -442,16 +446,56 @@ function MathBlockNodeView({ node, updateAttributes, editor, selected, deleteNod
   const ctx = useEditorContext()
   const glassEnabled = ctx.config.appearance.liquid_glass_enabled
   const latex = String(node.attrs.latex ?? '')
+  const bgColor = normalizeBgColor(node.attrs.bgColor)
+  const isColored = bgColor !== 'default'
+  const isCustomBg = isCustomHexColor(bgColor)
   const blockId = typeof node.attrs.blockId === 'string' ? node.attrs.blockId : undefined
   const [editing, setEditing] = useState(() => latex.trim().length === 0)
   const [hovered, setHovered] = useState(false)
   const [draft, setDraft] = useState(latex)
   const [copied, setCopied] = useState(false)
+  const [colorPickerOpen, setColorPickerOpen] = useState(false)
+  const [colorCoords, setColorCoords] = useState<{ x: number; y: number } | null>(null)
   const textareaRef = useRef<HTMLTextAreaElement>(null)
+  const colorBtnWrapRef = useRef<HTMLDivElement>(null)
+  const colorPopoverRef = useRef<HTMLDivElement>(null)
 
   useEffect(() => {
     setDraft(latex)
   }, [latex])
+
+  useEffect(() => {
+    if (!colorPickerOpen) {
+      setColorCoords(null)
+      return
+    }
+    const rect = colorBtnWrapRef.current?.getBoundingClientRect()
+    if (rect) {
+      const w = 260
+      const h = 210
+      const x = Math.max(12, Math.min(window.innerWidth - w - 12, rect.right - w))
+      const y = rect.bottom + 8 + h < window.innerHeight ? rect.bottom + 8 : Math.max(12, rect.top - h)
+      setColorCoords({ x, y })
+    }
+    const onDown = (e: MouseEvent) => {
+      const target = e.target as globalThis.Node
+      if (
+        !colorBtnWrapRef.current?.contains(target) &&
+        !colorPopoverRef.current?.contains(target)
+      ) {
+        setColorPickerOpen(false)
+      }
+    }
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setColorPickerOpen(false)
+    }
+    document.addEventListener('mousedown', onDown)
+    window.addEventListener('keydown', onKey)
+    return () => {
+      document.removeEventListener('mousedown', onDown)
+      window.removeEventListener('keydown', onKey)
+    }
+  }, [colorPickerOpen])
 
   useEffect(() => {
     if (editing) {
@@ -493,15 +537,20 @@ function MathBlockNodeView({ node, updateAttributes, editor, selected, deleteNod
     }
   }
 
+  const colorClass = isColored ? (isCustomBg ? 'nb-bg-custom' : `nb-bg-${bgColor}`) : ''
+
   return (
     <NodeViewWrapper
       as="div"
       data-type="math-block"
       data-block-id={blockId}
       data-latex={latex}
+      data-bg-color={bgColor}
+      data-bg-tone={isCustomBg ? (isPastelHex(bgColor) ? 'pastel' : 'vivid') : undefined}
+      style={isCustomBg ? ({ '--nb-custom-bg': bgColor } as CSSProperties) : undefined}
       onMouseEnter={() => setHovered(true)}
       onMouseLeave={() => setHovered(false)}
-      className={`nb-math-block group ${selected ? 'is-selected' : ''} ${editing ? 'is-editing' : ''} ${rendered.hasError ? 'has-error' : ''}`}
+      className={`nb-math-block group ${colorClass} ${selected ? 'is-selected' : ''} ${editing ? 'is-editing' : ''} ${rendered.hasError ? 'has-error' : ''}`}
       contentEditable={false}
     >
       <div
@@ -529,7 +578,7 @@ function MathBlockNodeView({ node, updateAttributes, editor, selected, deleteNod
           </div>
         )}
 
-        {(hovered || editing) && (
+        {(hovered || editing || colorPickerOpen) && (
           <div
             className="nb-math-block-hover-actions"
             style={{ opacity: 1 }}
@@ -541,6 +590,22 @@ function MathBlockNodeView({ node, updateAttributes, editor, selected, deleteNod
               size="sm"
               aria-label="公式块操作"
             >
+              {editor.isEditable && (
+                <>
+                  <div ref={colorBtnWrapRef} className="inline-flex">
+                    <AdaptiveGlassButtonGroupItem
+                      active={colorPickerOpen || isColored}
+                      title="公式块底色"
+                      aria-label="公式块底色"
+                      onClick={() => setColorPickerOpen((v) => !v)}
+                      className="aspect-square !w-7 !px-0"
+                    >
+                      <Palette className="h-3.5 w-3.5" />
+                    </AdaptiveGlassButtonGroupItem>
+                  </div>
+                  <AdaptiveGlassButtonGroupSeparator />
+                </>
+              )}
               <AdaptiveGlassButtonGroupItem
                 title="复制 LaTeX 源码"
                 aria-label="复制公式源码"
@@ -603,7 +668,7 @@ function MathBlockNodeView({ node, updateAttributes, editor, selected, deleteNod
                   setEditing(false)
                   editor.commands.focus()
                 }}
-                className="h-8 bg-blue-600 px-3.5 text-xs text-white"
+                className="h-8 bg-[var(--nb-accent)] px-3.5 text-xs text-[var(--nb-accent-contrast)]"
               >
                 完成 (Ctrl+Enter)
               </AdaptiveGlassButton>
@@ -635,6 +700,27 @@ function MathBlockNodeView({ node, updateAttributes, editor, selected, deleteNod
           />
         </div>
       )}
+
+      {colorPickerOpen &&
+        colorCoords &&
+        createPortal(
+          <div
+            ref={colorPopoverRef}
+            style={{ position: 'fixed', left: `${colorCoords.x}px`, top: `${colorCoords.y}px`, zIndex: 70 }}
+            onMouseDown={(e) => e.stopPropagation()}
+          >
+            <FloatingGlassSurface enabled={glassEnabled} blur={4} className="w-[260px] p-3">
+              <BlockBgColorPalette
+                value={bgColor}
+                onSelect={(nextBg) => {
+                  updateAttributes({ bgColor: nextBg })
+                  setColorPickerOpen(false)
+                }}
+              />
+            </FloatingGlassSurface>
+          </div>,
+          document.body
+        )}
     </NodeViewWrapper>
   )
 }
@@ -653,6 +739,22 @@ export const MathBlock = Node.create({
         parseHTML: (el) => el.getAttribute('data-latex') || el.textContent || '',
         renderHTML: (attrs) => ({ 'data-latex': attrs.latex || '' }),
       },
+      bgColor: {
+        default: 'default' as BlockBgColor,
+        parseHTML: (el) => normalizeBgColor(el.getAttribute('data-bg-color')),
+        renderHTML: (attrs) => {
+          const val = normalizeBgColor(attrs.bgColor)
+          if (val === 'default') return {}
+          if (isCustomHexColor(val)) {
+            return {
+              'data-bg-color': val,
+              'data-bg-tone': isPastelHex(val) ? 'pastel' : 'vivid',
+              style: `--nb-custom-bg: ${val}`,
+            }
+          }
+          return { 'data-bg-color': val }
+        },
+      },
     }
   },
 
@@ -661,7 +763,14 @@ export const MathBlock = Node.create({
   },
 
   renderHTML({ HTMLAttributes }) {
-    return ['div', mergeAttributes(HTMLAttributes, { 'data-type': 'math-block', class: 'nb-math-block' })]
+    const val = HTMLAttributes['data-bg-color']
+    const isColored = Boolean(val && val !== 'default')
+    const colorCls = isColored
+      ? isCustomHexColor(val)
+        ? ' nb-bg-custom'
+        : ` nb-bg-${val}`
+      : ''
+    return ['div', mergeAttributes(HTMLAttributes, { 'data-type': 'math-block', class: `nb-math-block${colorCls}` })]
   },
 
   addNodeView() {

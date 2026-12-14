@@ -7,10 +7,38 @@
   position: relative;
   min-height: 58vh;
   padding-bottom: 12rem;
+  cursor: text;
+}
+
+/* Preserve proper cursors on non-text controls & read-only regions inside the editor canvas
+ * Placed in @layer base so Tailwind v4 @layer utilities (e.g. cursor-grab / cursor-ew-resize) always take precedence. */
+@layer base {
+  .nb-editor-root [contenteditable='false'] {
+    cursor: default;
+  }
+
+  .nb-editor-root button,
+  .nb-editor-root select,
+  .nb-editor-root [role='button'] {
+    cursor: pointer;
+  }
+
+  .nb-editor-root button:disabled {
+    cursor: not-allowed;
+  }
+
+  .nb-editor-root textarea,
+  .nb-editor-root input:not([type='checkbox']):not([type='radio']):not([type='range']):not([type='file']):not([type='button']):not([type='submit']) {
+    cursor: text;
+  }
 }
 
 .nb-editor-surface {
   position: relative;
+}
+
+.nb-editor-surface > .select-none {
+  cursor: default;
 }
 
 /* Main ProseMirror Editable Canvas */
@@ -23,6 +51,7 @@
   font-family: var(--nb-font-body);
   font-size: var(--nb-font-size);
   line-height: var(--nb-line-height);
+  cursor: text;
 }
 
 .nb-prosemirror > * + * {
@@ -126,11 +155,11 @@
   border-radius: 5px;
   background-color: var(--nb-surface);
   border: 1px solid var(--nb-border);
-  color: #c2410c;
+  color: var(--nb-inline-code-color, #c2410c);
 }
 
 .dark .nb-prosemirror :not(pre) > code {
-  color: #fb923c;
+  color: var(--nb-inline-code-color, #fb923c);
 }
 
 .nb-prosemirror a {
@@ -267,19 +296,58 @@
 .nb-bg-red {
   background-color: var(--nb-tint-red);
 }
+.nb-bg-custom {
+  background-color: color-mix(in srgb, var(--nb-custom-bg) 14%, var(--nb-bg));
+}
+.nb-bg-custom[data-bg-tone='pastel'] {
+  background-color: var(--nb-custom-bg);
+}
+.dark .nb-bg-custom,
+.dark .nb-bg-custom[data-bg-tone='pastel'] {
+  background-color: color-mix(in srgb, var(--nb-custom-bg) 20%, var(--nb-bg));
+}
 
-/* Quote Block (with optional subtle background tint) */
+/* Quote Block (symmetric rounded corners + crisp 4px ::before accent bar) */
 .nb-prosemirror blockquote.nb-quote {
+  position: relative;
   margin: 0.65rem 0;
-  padding: 0.55rem 0.9rem 0.55rem 1.05rem;
-  border-left: 3px solid color-mix(in srgb, var(--nb-accent) 65%, var(--nb-border));
-  border-radius: 0 10px 10px 0;
+  padding: 0.65rem 1rem 0.65rem 1.15rem;
+  border: 1px solid var(--nb-default-quote-box-border, color-mix(in srgb, var(--nb-border) 65%, transparent));
+  border-radius: 12px;
+  overflow: hidden;
+  background-color: var(--nb-default-quote-bg, transparent);
   color: var(--nb-text-secondary);
+}
+
+.nb-prosemirror blockquote.nb-quote::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  top: 0;
+  bottom: 0;
+  width: 4px;
+  background-color: var(--nb-default-quote-bar, color-mix(in srgb, var(--nb-accent) 65%, var(--nb-border)));
+}
+
+.nb-prosemirror blockquote.nb-quote.nb-bg-default {
+  background-color: var(--nb-default-quote-bg, transparent);
 }
 
 .nb-prosemirror blockquote.nb-quote[data-bg-color]:not([data-bg-color="default"]) {
   color: var(--nb-text);
-  padding: 0.7rem 1rem 0.7rem 1.1rem;
+  padding: 0.7rem 1rem 0.7rem 1.15rem;
+}
+
+.nb-prosemirror blockquote.nb-quote.nb-bg-custom {
+  border-color: color-mix(in srgb, var(--nb-custom-bg) 28%, var(--nb-border));
+}
+
+.nb-prosemirror blockquote.nb-quote.nb-bg-custom::before {
+  background-color: color-mix(in srgb, var(--nb-custom-bg) 72%, var(--nb-border));
+}
+
+.nb-prosemirror blockquote.nb-quote.nb-bg-custom[data-bg-tone='pastel']::before {
+  background-color: color-mix(in srgb, var(--nb-custom-bg) 68%, #334155);
 }
 
 .nb-prosemirror blockquote.nb-quote > * + * {
@@ -297,10 +365,20 @@
   border: 1px solid color-mix(in srgb, var(--nb-border) 75%, transparent);
 }
 
+.nb-callout.nb-bg-default {
+  background-color: var(--nb-default-callout-bg, var(--nb-tint-blue));
+  border-color: var(--nb-default-callout-border, color-mix(in srgb, var(--nb-border) 75%, transparent));
+}
+
+.nb-callout.nb-bg-custom {
+  border-color: color-mix(in srgb, var(--nb-custom-bg) 28%, var(--nb-border));
+}
+
 .nb-callout-icon-wrap {
   position: relative;
   flex-shrink: 0;
   margin-top: 0.1rem;
+  cursor: default;
 }
 
 .nb-callout-icon-btn {
@@ -458,6 +536,7 @@
   vertical-align: baseline;
   border-radius: 4px;
   padding: 0 0.16em;
+  cursor: pointer;
   transition: background-color 0.15s ease;
 }
 
@@ -486,18 +565,46 @@
   margin: 0.85rem 0;
   border-radius: 12px;
   border: 1px solid transparent;
+  cursor: default;
   transition: border-color 0.15s ease, background-color 0.15s ease;
 }
 
-.nb-math-block:hover {
+.nb-math-block:not([data-bg-color]),
+.nb-math-block[data-bg-color='default'] {
+  background-color: var(--nb-default-math-bg, transparent);
+  border-color: var(--nb-default-math-border, transparent);
+}
+
+.nb-math-block[data-bg-color]:not([data-bg-color='default']) {
+  border-color: var(--nb-border);
+}
+
+.nb-math-block[data-bg-color]:not([data-bg-color='default']).nb-bg-custom {
+  border-color: color-mix(in srgb, var(--nb-custom-bg) 30%, var(--nb-border));
+}
+
+html:not([data-nb-math-bg-custom='on']) .nb-math-block:not([data-bg-color]):hover,
+html:not([data-nb-math-bg-custom='on']) .nb-math-block[data-bg-color='default']:hover {
   background-color: color-mix(in srgb, var(--nb-surface) 55%, transparent);
   border-color: var(--nb-border);
 }
 
+html[data-nb-math-bg-custom='on'] .nb-math-block:not([data-bg-color]):hover,
+html[data-nb-math-bg-custom='on'] .nb-math-block[data-bg-color='default']:hover,
+.nb-math-block[data-bg-color]:not([data-bg-color='default']):hover {
+  border-color: color-mix(in srgb, var(--nb-accent) 36%, var(--nb-border));
+}
+
 .nb-math-block.is-selected,
 .nb-math-block.is-editing {
-  background-color: var(--nb-surface);
   border-color: color-mix(in srgb, var(--nb-accent) 45%, var(--nb-border));
+}
+
+html:not([data-nb-math-bg-custom='on']) .nb-math-block:not([data-bg-color]).is-selected,
+html:not([data-nb-math-bg-custom='on']) .nb-math-block:not([data-bg-color]).is-editing,
+html:not([data-nb-math-bg-custom='on']) .nb-math-block[data-bg-color='default'].is-selected,
+html:not([data-nb-math-bg-custom='on']) .nb-math-block[data-bg-color='default'].is-editing {
+  background-color: var(--nb-surface);
 }
 
 .nb-math-block.has-error {
@@ -551,9 +658,13 @@
 .nb-code-block {
   margin: 0.85rem 0;
   border-radius: 12px;
-  border: 1px solid var(--nb-border);
-  background-color: var(--nb-surface);
+  border: 1px solid var(--nb-default-code-border, var(--nb-border));
+  background-color: var(--nb-default-code-bg, var(--nb-surface));
   overflow: hidden;
+}
+
+.nb-code-block[data-bg-color]:not([data-bg-color='default']).nb-bg-custom {
+  border-color: color-mix(in srgb, var(--nb-custom-bg) 32%, var(--nb-border));
 }
 
 .nb-code-block-header {
@@ -565,6 +676,17 @@
   border-bottom: 1px solid var(--nb-border);
   background: var(--nb-chrome-header-bg, var(--nb-surface));
   font-size: 12px;
+  cursor: default;
+}
+
+html[data-nb-code-bg-custom='on'] .nb-code-block .nb-code-block-header,
+.nb-code-block[data-bg-color]:not([data-bg-color='default']) .nb-code-block-header {
+  background: color-mix(in srgb, var(--nb-text) 4%, transparent);
+}
+
+html.dark[data-nb-code-bg-custom='on'] .nb-code-block .nb-code-block-header,
+.dark .nb-code-block[data-bg-color]:not([data-bg-color='default']) .nb-code-block-header {
+  background: rgba(255, 255, 255, 0.04);
 }
 
 html[data-nb-glass='off'] .nb-code-block-header {
@@ -613,6 +735,7 @@ html[data-nb-glass='off'] .nb-code-block-header {
   opacity: 0.65;
   user-select: none;
   min-width: 2.5rem;
+  cursor: default;
 }
 
 .nb-code-line-no {
@@ -707,6 +830,7 @@ html[data-nb-glass='off'] .nb-code-block-header {
   margin: 1rem 0;
   display: flex;
   justify-content: center;
+  cursor: default;
 }
 
 .nb-image-figure {
@@ -770,6 +894,7 @@ html[data-nb-glass='off'] .nb-code-block-header {
   display: flex;
   align-items: center;
   gap: 0.4rem;
+  cursor: default;
 }
 
 .nb-subpage-link-card {
@@ -830,6 +955,7 @@ html[data-nb-glass='off'] .nb-code-block-header {
   border-radius: 12px;
   border: 1px solid var(--nb-border);
   background-color: var(--nb-surface);
+  cursor: default;
 }
 
 .nb-toc-header {
@@ -877,6 +1003,7 @@ html[data-nb-glass='off'] .nb-code-block-header {
 .nb-html-embed-outer {
   margin: 1.15rem 0;
   position: relative;
+  cursor: default;
 }
 
 .nb-html-embed-shell {
@@ -891,6 +1018,7 @@ html[data-nb-glass='off'] .nb-code-block-header {
   border: 1px solid var(--nb-border);
   background-color: var(--nb-surface);
   box-shadow: 0 2px 12px rgba(0, 0, 0, 0.04);
+  cursor: default;
 }
 
 .nb-html-embed-outer.is-selected .nb-html-embed-frame {

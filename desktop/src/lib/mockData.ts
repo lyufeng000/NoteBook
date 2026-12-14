@@ -84,7 +84,7 @@ export const INITIAL_MOCK_BLOCKS: Record<string, Block[]> = {
       parent_block_id: null,
       type: 'callout',
       sort_order: 1000,
-      props: { icon: '✦', bg_color: 'blue' },
+      props: { icon: '✦', bg_color: 'default' },
       content: [
         {
           type: 'text',

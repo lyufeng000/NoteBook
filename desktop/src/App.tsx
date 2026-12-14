@@ -14,6 +14,12 @@ import { SnapshotsDialog } from '@/components/layout/SnapshotsDialog'
 import { TocSidebar } from '@/components/layout/TocSidebar'
 import { TransferDialog } from '@/components/layout/TransferDialog'
 import { TrashDialog } from '@/components/layout/TrashDialog'
+import {
+  hexToHighlightRgba,
+  normalizeHexColor,
+  resolveBlockBgVars,
+  resolveReadableAccentHex,
+} from '@/lib/colors'
 import { notebookApi } from '@/lib/ipc'
 import { formatShortcutDisplay, matchesShortcut } from '@/lib/shortcuts'
 import {
@@ -44,7 +50,7 @@ interface FallbackToastItem {
 }
 
 const DEFAULT_APP_INFO: AppInfo = {
-  version: '0.1.5',
+  version: '0.1.6',
   update_endpoint:
     'https://github.com/lyufeng000/NoteBook/releases/latest/download/latest.json',
   repo_url: 'https://github.com/lyufeng000/NoteBook',
@@ -294,6 +300,43 @@ export function App() {
     root.style.setProperty('--nb-content-max-width', `${config.appearance.content_max_width}px`)
     root.style.setProperty('--nb-caret-width', `${config.editor.smooth_caret_width}px`)
     root.style.setProperty('--nb-caret-speed', String(config.editor.smooth_caret_speed))
+
+    // Apply per-block-type default highlight & container colors from Settings -> 重点颜色
+    const bc = config.block_colors ?? DEFAULT_APP_CONFIG.block_colors
+    const setOrClearVar = (name: string, val: string | null) => {
+      if (val) root.style.setProperty(name, val)
+      else root.style.removeProperty(name)
+    }
+
+    const quoteVars = resolveBlockBgVars(bc.quote_bg, resolvedTheme)
+    setOrClearVar('--nb-default-quote-bg', quoteVars?.bg ?? null)
+    setOrClearVar('--nb-default-quote-box-border', quoteVars?.border ?? null)
+    setOrClearVar('--nb-default-quote-bar', resolveReadableAccentHex(bc.quote_border, resolvedTheme))
+
+    const calloutVars = resolveBlockBgVars(bc.callout_bg, resolvedTheme)
+    setOrClearVar('--nb-default-callout-bg', calloutVars?.bg ?? null)
+    setOrClearVar('--nb-default-callout-border', calloutVars?.border ?? null)
+
+    const codeVars = resolveBlockBgVars(bc.code_bg, resolvedTheme)
+    setOrClearVar('--nb-default-code-bg', codeVars?.bg ?? null)
+    setOrClearVar('--nb-default-code-border', codeVars?.border ?? null)
+    root.dataset.nbCodeBgCustom = codeVars ? 'on' : 'off'
+
+    const mathVars = resolveBlockBgVars(bc.math_bg, resolvedTheme)
+    setOrClearVar('--nb-default-math-bg', mathVars?.bg ?? null)
+    setOrClearVar('--nb-default-math-border', mathVars?.border ?? null)
+    root.dataset.nbMathBgCustom = mathVars ? 'on' : 'off'
+
+    setOrClearVar(
+      '--nb-inline-code-color',
+      resolveReadableAccentHex(bc.inline_code_color, resolvedTheme)
+    )
+
+    const hlHex = normalizeHexColor(bc.highlight_bg)
+    setOrClearVar(
+      '--nb-highlight-bg',
+      hlHex ? hexToHighlightRgba(hlHex, resolvedTheme === 'dark' ? 0.3 : 0.36) : null
+    )
   }, [config, resolvedTheme])
 
   // Sync native OS window title bar theme immediately once config is loaded & on every theme switch
@@ -1209,7 +1252,10 @@ export function App() {
         <main
           ref={mainScrollRef}
           onClick={handleMainCanvasClick}
-          className="nb-scroll min-h-0 flex-1 overflow-y-auto px-6 sm:px-10"
+          className={cn(
+            'nb-scroll min-h-0 flex-1 overflow-y-auto px-6 sm:px-10',
+            Boolean(activePageDetail) && 'cursor-text'
+          )}
         >
           {loadingPage && !activePageDetail ? (
             <div className="flex h-full items-center justify-center text-sm text-[var(--nb-muted)]">
@@ -1227,14 +1273,16 @@ export function App() {
                   : { maxWidth: 'var(--nb-content-max-width)' }
               }
             >
-              <PageTitleBanner
-                page={activePageDetail.page}
-                glassEnabled={glassEnabled}
-                titleFocusSignal={titleFocusSignal}
-                onRename={(name) => handleRenamePage(activePageDetail.page.id, name)}
-                onChangeIcon={handleChangePageIcon}
-                onFocusEditor={() => editorRef.current?.focus('start')}
-              />
+              <div className="cursor-default">
+                <PageTitleBanner
+                  page={activePageDetail.page}
+                  glassEnabled={glassEnabled}
+                  titleFocusSignal={titleFocusSignal}
+                  onRename={(name) => handleRenamePage(activePageDetail.page.id, name)}
+                  onChangeIcon={handleChangePageIcon}
+                  onFocusEditor={() => editorRef.current?.focus('start')}
+                />
+              </div>
 
               <EditorHost
                 ref={editorRef}
