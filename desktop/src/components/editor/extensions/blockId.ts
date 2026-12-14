@@ -38,7 +38,7 @@ export const BlockIdExtension = Extension.create({
         attributes: {
           blockId: {
             default: null,
-            parseHTML: (element) => element.getAttribute('data-block-id') || null,
+            parseHTML: () => null,
             renderHTML: (attributes) => {
               if (!attributes.blockId) return {}
               return { 'data-block-id': attributes.blockId }
@@ -57,6 +57,21 @@ export const BlockIdExtension = Extension.create({
           const docChanged = transactions.some((tr) => tr.docChanged)
           if (!docChanged) return null
 
+          const protectedOwners = new Map<string, number>()
+          newState.doc.descendants((node, pos) => {
+            if (
+              (node.type.name === 'toggleHeading' || node.type.name === 'toggleBlock') &&
+              node.attrs.childrenLoaded === false &&
+              typeof node.attrs.blockId === 'string' &&
+              node.attrs.blockId
+            ) {
+              if (!protectedOwners.has(node.attrs.blockId)) {
+                protectedOwners.set(node.attrs.blockId, pos)
+              }
+            }
+            return true
+          })
+
           const seen = new Set<string>()
           const tr = newState.tr
           let modified = false
@@ -64,9 +79,11 @@ export const BlockIdExtension = Extension.create({
           newState.doc.descendants((node, pos) => {
             if (!BLOCK_NODE_SET.has(node.type.name)) return true
             const currentId = typeof node.attrs.blockId === 'string' ? node.attrs.blockId : ''
-            if (!currentId || seen.has(currentId)) {
+            const protectedPos = currentId ? protectedOwners.get(currentId) : undefined
+            const stolenProtectedId = protectedPos !== undefined && protectedPos !== pos
+            if (!currentId || seen.has(currentId) || stolenProtectedId) {
               let nextId = generateShortId('blk')
-              while (seen.has(nextId)) {
+              while (seen.has(nextId) || protectedOwners.has(nextId)) {
                 nextId = generateShortId('blk')
               }
               seen.add(nextId)

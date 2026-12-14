@@ -82,13 +82,17 @@ export const SmoothCaretExtension = Extension.create({
           let visible = false
           let hasInitializedPos = false
           let composing = false
+          let destroyed = false
           let rafId: number | null = null
+          const pendingSyncRafs = new Set<number>()
           let lastFrameTime = 0
           let blinkTimeout: number | null = null
 
           const applyVisualProps = () => {
+            if (destroyed || editorView.isDestroyed) return
             const cfg = smoothCaretRuntimeConfig
-            const active = cfg.enabled
+            // Reveal native caret during IME composition so Windows IME sub-caret aligns cleanly
+            const active = cfg.enabled && !composing
             editorView.dom.classList.toggle('nb-smooth-caret-active', active)
             caretEl.style.width = `${Math.max(1.5, Math.min(4, cfg.width))}px`
             caretEl.dataset.blink = cfg.blink
@@ -155,12 +159,63 @@ export const SmoothCaretExtension = Extension.create({
             rafId = requestAnimationFrame(stepAnimation)
           }
 
+          const isClippedByHorizontalContainer = (
+            pos: number,
+            coords: { left: number; top: number; bottom: number }
+          ): boolean => {
+            try {
+              const domAt = editorView.domAtPos(pos)
+              let cur: HTMLElement | null =
+                domAt.node instanceof HTMLElement ? domAt.node : domAt.node.parentElement
+              while (cur && cur !== editorView.dom && cur !== hostEl) {
+                const style = getComputedStyle(cur)
+                if (
+                  (style.overflowX === 'auto' || style.overflowX === 'scroll') &&
+                  cur.scrollWidth > cur.clientWidth + 1
+                ) {
+                  const box = cur.getBoundingClientRect()
+                  if (coords.left < box.left - 1 || coords.left > box.right + 1) {
+                    return true
+                  }
+                }
+                cur = cur.parentElement
+              }
+            } catch {
+              return false
+            }
+            return false
+          }
+
+          const resolveCaretCoords = (pos: number) => {
+            let assoc = 1
+            try {
+              const domSel = window.getSelection()
+              if (domSel && domSel.isCollapsed && domSel.rangeCount > 0) {
+                const rangeRect = domSel.getRangeAt(0).getBoundingClientRect()
+                if (rangeRect.height > 0 && (rangeRect.left !== 0 || rangeRect.top !== 0)) {
+                  const cPos = editorView.coordsAtPos(pos, 1)
+                  const cNeg = editorView.coordsAtPos(pos, -1)
+                  const dPos = Math.abs(cPos.top - rangeRect.top) + Math.abs(cPos.left - rangeRect.left)
+                  const dNeg = Math.abs(cNeg.top - rangeRect.top) + Math.abs(cNeg.left - rangeRect.left)
+                  if (dNeg < dPos) assoc = -1
+                }
+              }
+            } catch {
+              // Ignore DOM selection range issues and default assoc = 1
+            }
+            return editorView.coordsAtPos(pos, assoc)
+          }
+
           const syncCaretPosition = (forceSnap = false, resetBlink = true) => {
+            if (destroyed || editorView.isDestroyed) {
+              hideCaret()
+              return
+            }
             attachCaret()
             applyVisualProps()
 
             const cfg = smoothCaretRuntimeConfig
-            if (!cfg.enabled || !hostEl || editorView.isDestroyed) {
+            if (!cfg.enabled || composing || !hostEl || editorView.isDestroyed) {
               hideCaret()
               return
             }
@@ -177,8 +232,13 @@ export const SmoothCaretExtension = Extension.create({
 
             let coords: { left: number; right: number; top: number; bottom: number }
             try {
-              coords = editorView.coordsAtPos(selection.head)
+              coords = resolveCaretCoords(selection.head)
             } catch {
+              hideCaret()
+              return
+            }
+
+            if (isClippedByHorizontalContainer(selection.head, coords)) {
               hideCaret()
               return
             }
@@ -230,6 +290,16 @@ export const SmoothCaretExtension = Extension.create({
             }
           }
 
+          const scheduleSync = (forceSnap: boolean, resetBlink: boolean) => {
+            if (destroyed || editorView.isDestroyed) return
+            const id = requestAnimationFrame(() => {
+              pendingSyncRafs.delete(id)
+              if (destroyed || editorView.isDestroyed) return
+              syncCaretPosition(forceSnap, resetBlink)
+            })
+            pendingSyncRafs.add(id)
+          }
+
           const handleFocus = () => syncCaretPosition(true, true)
           const handleBlur = () => hideCaret()
           const handleCompositionStart = () => {
@@ -238,14 +308,24 @@ export const SmoothCaretExtension = Extension.create({
           }
           const handleCompositionUpdate = () => {
             composing = true
-            requestAnimationFrame(() => syncCaretPosition(true, true))
+            scheduleSync(true, true)
           }
           const handleCompositionEnd = () => {
             composing = false
-            requestAnimationFrame(() => syncCaretPosition(false, true))
+            scheduleSync(false, true)
           }
           const handleResizeOrScroll = () => {
             if (visible) syncCaretPosition(true, false)
+          }
+
+          const hostObserver =
+            typeof ResizeObserver !== 'undefined'
+              ? new ResizeObserver(() => {
+                  if (visible) syncCaretPosition(true, false)
+                })
+              : null
+          if (hostEl && hostObserver) {
+            hostObserver.observe(hostEl)
           }
 
           editorView.dom.addEventListener('focus', handleFocus)
@@ -254,6 +334,7 @@ export const SmoothCaretExtension = Extension.create({
           editorView.dom.addEventListener('compositionupdate', handleCompositionUpdate)
           editorView.dom.addEventListener('compositionend', handleCompositionEnd)
           window.addEventListener('resize', handleResizeOrScroll)
+          window.addEventListener('scroll', handleResizeOrScroll, true)
 
           applyVisualProps()
 
@@ -261,11 +342,15 @@ export const SmoothCaretExtension = Extension.create({
             update(view, prevState) {
               const selectionChanged = !prevState.selection.eq(view.state.selection)
               const docChanged = !prevState.doc.eq(view.state.doc)
-              requestAnimationFrame(() => syncCaretPosition(false, selectionChanged || docChanged))
+              scheduleSync(false, selectionChanged || docChanged)
             },
             destroy() {
+              destroyed = true
               if (rafId !== null) cancelAnimationFrame(rafId)
+              for (const id of pendingSyncRafs) cancelAnimationFrame(id)
+              pendingSyncRafs.clear()
               if (blinkTimeout !== null) window.clearTimeout(blinkTimeout)
+              hostObserver?.disconnect()
               editorView.dom.classList.remove('nb-smooth-caret-active')
               editorView.dom.removeEventListener('focus', handleFocus)
               editorView.dom.removeEventListener('blur', handleBlur)
@@ -273,6 +358,7 @@ export const SmoothCaretExtension = Extension.create({
               editorView.dom.removeEventListener('compositionupdate', handleCompositionUpdate)
               editorView.dom.removeEventListener('compositionend', handleCompositionEnd)
               window.removeEventListener('resize', handleResizeOrScroll)
+              window.removeEventListener('scroll', handleResizeOrScroll, true)
               caretEl.remove()
             },
           }

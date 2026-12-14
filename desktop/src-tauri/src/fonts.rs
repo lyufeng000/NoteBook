@@ -1,45 +1,51 @@
 use std::collections::BTreeSet;
+use std::sync::OnceLock;
+
+static FONT_CACHE: OnceLock<Vec<String>> = OnceLock::new();
 
 /// Enumerate installed system font family names, deduplicated and sorted case-insensitively.
-///
-/// On Windows, uses GDI `EnumFontFamiliesExW` as primary source (automatically covers both
-/// HKLM and HKCU fonts with exact CSS-compatible family names, excluding `@`-prefixed vertical
-/// variants) and falls back to reading `HKLM/HKCU\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Fonts`
-/// via Windows Registry if GDI returns empty.
+/// Results are cached for the lifetime of the process so repeated Settings opens are instant.
 pub fn list_installed_fonts() -> Vec<String> {
-    #[cfg(target_os = "windows")]
-    {
-        let mut fonts = enumerate_fonts_gdi();
-        if fonts.is_empty() {
-            fonts = enumerate_fonts_registry();
-        }
-        let mut sorted: Vec<String> = fonts.into_iter().collect();
-        sorted.sort_by(|a, b| {
-            a.to_ascii_lowercase()
-                .cmp(&b.to_ascii_lowercase())
-                .then_with(|| a.cmp(b))
-        });
-        sorted
-    }
+    FONT_CACHE
+        .get_or_init(|| {
+            #[cfg(target_os = "windows")]
+            {
+                let mut fonts = enumerate_fonts_gdi();
+                // Merge Registry names as well so family names exceeding GDI's 31-char lfFaceName
+                // limit are still preserved cleanly.
+                for name in enumerate_fonts_registry() {
+                    fonts.insert(name);
+                }
+                let mut sorted: Vec<String> = fonts.into_iter().collect();
+                sorted.sort_by(|a, b| {
+                    a.to_ascii_lowercase()
+                        .cmp(&b.to_ascii_lowercase())
+                        .then_with(|| a.cmp(b))
+                });
+                sorted
+            }
 
-    #[cfg(not(target_os = "windows"))]
-    {
-        vec![
-            "Inter".to_string(),
-            "JetBrains Mono".to_string(),
-            "Noto Sans CJK SC".to_string(),
-            "SF Mono".to_string(),
-            "SF Pro Text".to_string(),
-            "system-ui".to_string(),
-        ]
-    }
+            #[cfg(not(target_os = "windows"))]
+            {
+                vec![
+                    "Inter".to_string(),
+                    "JetBrains Mono".to_string(),
+                    "Noto Sans CJK SC".to_string(),
+                    "SF Mono".to_string(),
+                    "SF Pro Text".to_string(),
+                    "system-ui".to_string(),
+                ]
+            }
+        })
+        .clone()
 }
 
 #[cfg(target_os = "windows")]
 fn enumerate_fonts_gdi() -> BTreeSet<String> {
     use windows_sys::Win32::Foundation::LPARAM;
     use windows_sys::Win32::Graphics::Gdi::{
-        DEFAULT_CHARSET, EnumFontFamiliesExW, GetDC, LOGFONTW, ReleaseDC, TEXTMETRICW,
+        DEFAULT_CHARSET, ENUMLOGFONTEXW, EnumFontFamiliesExW, GetDC, LOGFONTW, ReleaseDC,
+        TEXTMETRICW,
     };
 
     unsafe extern "system" fn enum_callback(
@@ -52,15 +58,26 @@ fn enumerate_fonts_gdi() -> BTreeSet<String> {
             return 1;
         }
         let set = unsafe { &mut *(lparam as *mut BTreeSet<String>) };
-        let face_slice = unsafe { &(*lpelfe).lfFaceName };
-        let len = face_slice
+        let ex = unsafe { &*(lpelfe as *const ENUMLOGFONTEXW) };
+        let full_len = ex
+            .elfFullName
             .iter()
             .position(|&c| c == 0)
-            .unwrap_or(face_slice.len());
-        if len == 0 {
+            .unwrap_or(ex.elfFullName.len());
+        let raw_slice = if full_len > 0 && full_len < ex.elfFullName.len() {
+            &ex.elfFullName[..full_len]
+        } else {
+            let face_slice = &ex.elfLogFont.lfFaceName;
+            let face_len = face_slice
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(face_slice.len());
+            &face_slice[..face_len]
+        };
+        if raw_slice.is_empty() {
             return 1;
         }
-        let name = String::from_utf16_lossy(&face_slice[..len]);
+        let name = String::from_utf16_lossy(raw_slice);
         let trimmed = name.trim();
         // Exclude vertical CJK font aliases prefixed with '@'
         if !trimmed.is_empty() && !trimmed.starts_with('@') {

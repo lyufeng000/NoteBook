@@ -1,6 +1,8 @@
 import { Plus } from 'lucide-react'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { setGlassTempo } from '@/components/liquid-glass/engine'
+import { disposeGlassRuntime } from '@/components/liquid-glass/controls/glass/runtime'
+import { disposeGlassEngine, setGlassTempo } from '@/components/liquid-glass/engine'
+import { disposeGlassGather } from '@/components/liquid-glass/glass-gather'
 import { GlassToaster, toast } from '@/components/liquid-glass/glass-toast'
 import { BrandMark } from '@/components/layout/BrandMark'
 import { EditorHost } from '@/components/layout/EditorHost'
@@ -50,7 +52,7 @@ interface FallbackToastItem {
 }
 
 const DEFAULT_APP_INFO: AppInfo = {
-  version: '0.1.7',
+  version: '0.1.8',
   update_endpoint:
     'https://github.com/lyufeng000/NoteBook/releases/latest/download/latest.json',
   repo_url: 'https://github.com/lyufeng000/NoteBook',
@@ -246,8 +248,11 @@ export function App() {
   const [trashCount, setTrashCount] = useState(0)
   const [activePageId, setActivePageId] = useState<string | null>(null)
   const [activePageDetail, setActivePageDetail] = useState<PageDetail | null>(null)
-  const [titleFocusSignal, setTitleFocusSignal] = useState(0)
+  const [titleFocusSignal, setTitleFocusSignal] = useState<{ pageId: string; seq: number } | null>(null)
+  const titleFocusSeqRef = useRef(0)
   const creatingPageRef = useRef(false)
+  const groupsRef = useRef<Group[]>(groups)
+  groupsRef.current = groups
   const pagesRef = useRef<Page[]>(pages)
   pagesRef.current = pages
   const activePageIdRef = useRef<string | null>(activePageId)
@@ -260,6 +265,13 @@ export function App() {
   const bootstrapGenerationRef = useRef(0)
   const [loadingPage, setLoadingPage] = useState(false)
   const [savingState, setSavingState] = useState<'idle' | 'saving' | 'saved' | 'error'>('idle')
+  const [conflictVersion, setConflictVersion] = useState<number | null>(null)
+  const conflictVersionRef = useRef<number | null>(null)
+  conflictVersionRef.current = conflictVersion
+  const flushPendingTitleRef = useRef<(() => Promise<void>) | null>(null)
+  const [viewportWidth, setViewportWidth] = useState<number>(() =>
+    typeof window !== 'undefined' ? window.innerWidth : 1280
+  )
 
   // Layout state (pure DOM skeleton, persisted across restarts)
   const initialLayout = useMemo(loadPersistedLayout, [])
@@ -304,6 +316,10 @@ export function App() {
   const [findQuery, setFindQuery] = useState('')
   const [findMatches, setFindMatches] = useState<PageFindMatch[]>([])
   const [findIndex, setFindIndex] = useState(0)
+  const findIndexRef = useRef(0)
+  findIndexRef.current = findIndex
+  const activeFindKeyRef = useRef<{ blockId: string; matchIndexInBlock: number } | null>(null)
+  const lastFindQueryKeyRef = useRef('')
   const [findLoading, setFindLoading] = useState(false)
   const [findRevision, setFindRevision] = useState(0)
   const findRevisionRef = useRef(0)
@@ -316,12 +332,23 @@ export function App() {
   const editorRef = useRef<NoteEditorHandle | null>(null)
   const mainScrollRef = useRef<HTMLElement | null>(null)
   const pendingScrollBlockRef = useRef<string | null>(null)
+  const pendingScrollTimerRef = useRef<number | null>(null)
+  const resizeCleanupRef = useRef<(() => void) | null>(null)
   const configSaveTimerRef = useRef<number | null>(null)
   const configRevisionRef = useRef(0)
   const pendingConfigRef = useRef<{ config: AppConfig; revision: number } | null>(null)
   const configWriteChainRef = useRef<Promise<boolean>>(Promise.resolve(true))
   const configRef = useRef(config)
   configRef.current = config
+  const configLoadedRef = useRef(configLoaded)
+  configLoadedRef.current = configLoaded
+  const preBootConfigPatchRef = useRef<{
+    appearance?: Partial<AppConfig['appearance']>
+    editor?: Partial<AppConfig['editor']>
+    block_colors?: Partial<AppConfig['block_colors']>
+    shortcuts?: Partial<AppConfig['shortcuts']>
+    advanced?: Partial<AppConfig['advanced']>
+  }>({})
   const closingRef = useRef(false)
   const metaRequestSeqRef = useRef<Record<string, Record<string, number>>>({})
 
@@ -364,13 +391,43 @@ export function App() {
     }
   }, [sidebarOpen, sidebarWidth, tocOpen])
 
-  // Listen to OS dark mode changes
+  // Listen to OS dark mode changes & responsive viewport width
   useEffect(() => {
     if (typeof window === 'undefined') return
     const mq = window.matchMedia('(prefers-color-scheme: dark)')
     const onChange = (e: MediaQueryListEvent) => setSystemDark(e.matches)
+    const onResize = () => setViewportWidth(window.innerWidth)
     mq.addEventListener('change', onChange)
-    return () => mq.removeEventListener('change', onChange)
+    window.addEventListener('resize', onResize)
+    return () => {
+      mq.removeEventListener('change', onChange)
+      window.removeEventListener('resize', onResize)
+    }
+  }, [])
+
+  // Dispose shared WebGL2 Liquid Glass engines & global observers whenever disabled
+  useEffect(() => {
+    if (!configLoaded || glassEnabled) return
+    let alive = true
+    const raf = requestAnimationFrame(() => {
+      if (!alive) return
+      disposeGlassEngine()
+      disposeGlassRuntime()
+      disposeGlassGather()
+    })
+    return () => {
+      alive = false
+      cancelAnimationFrame(raf)
+    }
+  }, [configLoaded, glassEnabled])
+
+  useEffect(() => {
+    return () => {
+      if (pendingScrollTimerRef.current !== null) {
+        window.clearTimeout(pendingScrollTimerRef.current)
+      }
+      resizeCleanupRef.current?.()
+    }
   }, [])
 
   // Sync theme, glass toggle, reduced motion & CSS variables onto document root
@@ -472,7 +529,7 @@ export function App() {
     return tree
   }, [])
 
-  const flushCurrentEditor = useCallback(async (): Promise<boolean> => {
+  const flushBlocksOnly = useCallback(async (): Promise<boolean> => {
     const editor = editorRef.current
     if (!editor) return true
     try {
@@ -483,20 +540,42 @@ export function App() {
     }
   }, [notify])
 
+  const flushCurrentEditor = useCallback(
+    async (options?: { skipTitle?: boolean }): Promise<boolean> => {
+      if (!options?.skipTitle && flushPendingTitleRef.current) {
+        await flushPendingTitleRef.current().catch(() => {})
+      }
+      return flushBlocksOnly()
+    },
+    [flushBlocksOnly]
+  )
+
   const applyPageDetail = useCallback((detail: PageDetail) => {
+    if (pendingScrollTimerRef.current !== null) {
+      window.clearTimeout(pendingScrollTimerRef.current)
+      pendingScrollTimerRef.current = null
+    }
+    const prevId = activePageIdRef.current
     activePageIdRef.current = detail.page.id
     activePageDetailRef.current = detail
     setActivePageId(detail.page.id)
     setActivePageDetail(detail)
     setPages((prev) => prev.map((p) => (p.id === detail.page.id ? detail.page : p)))
     setSavingState('idle')
+    if (prevId !== detail.page.id) setConflictVersion(null)
     setLoadingPage(false)
     if (pendingScrollBlockRef.current) {
       const targetId = pendingScrollBlockRef.current
+      const pageId = detail.page.id
       pendingScrollBlockRef.current = null
-      window.setTimeout(() => {
-        void editorRef.current?.expandPathToBlock(targetId)
-        void editorRef.current?.scrollToBlock(targetId, { highlight: true })
+      pendingScrollTimerRef.current = window.setTimeout(() => {
+        pendingScrollTimerRef.current = null
+        void (async () => {
+          if (activePageIdRef.current !== pageId) return
+          await editorRef.current?.expandPathToBlock(targetId)
+          if (activePageIdRef.current !== pageId) return
+          await editorRef.current?.scrollToBlock(targetId, { highlight: true })
+        })()
       }, 80)
     }
   }, [])
@@ -613,6 +692,9 @@ export function App() {
         pageId === activePageIdRef.current &&
         activePageDetailRef.current?.page.id === pageId
       ) {
+        navigationSeqRef.current += 1
+        pageRequestSeqRef.current += 1
+        setLoadingPage(false)
         if (options?.blockId) {
           await editorRef.current?.expandPathToBlock(options.blockId)
           await editorRef.current?.scrollToBlock(options.blockId, { highlight: true })
@@ -635,6 +717,37 @@ export function App() {
     },
     [commitHistory, openPageTransactional]
   )
+
+  const handleReloadFromDisk = useCallback(async () => {
+    const pageId = activePageIdRef.current
+    if (!pageId) return
+    try {
+      const detail = await notebookApi.getPage(pageId, true)
+      if (activePageIdRef.current !== pageId) return
+      editorRef.current?.reloadFromDisk(detail.blocks, detail.page.version)
+      setConflictVersion(null)
+      applyPageDetail(detail)
+      notify('已放弃冲突修改并重载磁盘最新版本', 'info')
+    } catch (err) {
+      notify(`重载磁盘版本失败：${String(err)}`, 'error')
+    }
+  }, [applyPageDetail, notify])
+
+  const handleForceOverwrite = useCallback(async () => {
+    const pageId = activePageIdRef.current
+    if (!pageId || !editorRef.current) return
+    try {
+      const latest = await notebookApi.getPage(pageId, false)
+      if (activePageIdRef.current !== pageId || !editorRef.current) return
+      const ok = await editorRef.current.forceOverwrite(latest.page.version)
+      if (ok) {
+        setConflictVersion(null)
+        notify('已使用本地编辑强制覆盖磁盘版本', 'success')
+      }
+    } catch (err) {
+      notify(`强制覆盖保存失败：${String(err)}`, 'error')
+    }
+  }, [notify])
 
   const openSettingsAt = useCallback((tab: SettingsTab = 'appearance') => {
     setSettingsInitialTab(tab)
@@ -682,6 +795,10 @@ export function App() {
       const res = await notebookApi.checkForUpdates()
       setUpdateInfo(res)
       setUpdateCheckedManually(true)
+      if (res.error) {
+        notify(`检查更新失败：${res.error}`, 'error')
+        throw new Error(res.error)
+      }
       if (res.available && res.latest_version) {
         notify(`发现新版本 v${res.latest_version}`, 'info')
       }
@@ -730,6 +847,23 @@ export function App() {
   const handleChangeConfig = useCallback(
     (next: AppConfig) => {
       const revision = ++configRevisionRef.current
+      if (!configLoadedRef.current) {
+        const prev = configRef.current
+        const sections = ['appearance', 'editor', 'block_colors', 'shortcuts', 'advanced'] as const
+        for (const sec of sections) {
+          const prevSec = prev[sec] as unknown as Record<string, unknown>
+          const nextSec = next[sec] as unknown as Record<string, unknown>
+          const bucket = (preBootConfigPatchRef.current[sec] ?? {}) as Record<string, unknown>
+          for (const key of Object.keys(nextSec)) {
+            if (nextSec[key] !== prevSec[key]) {
+              bucket[key] = nextSec[key]
+            }
+          }
+          if (Object.keys(bucket).length > 0) {
+            preBootConfigPatchRef.current[sec] = bucket as never
+          }
+        }
+      }
       configRef.current = next
       setConfig(next)
       pendingConfigRef.current = { config: next, revision }
@@ -786,22 +920,26 @@ export function App() {
       const flushed = await flushCurrentEditor()
       if (!flushed) {
         setUpdateInstalling(false)
-        setUpdateProgress({ downloaded: 0, total: null, stage: 'error', message: '当前页面保存失败，已取消安装更新' })
-        notify('当前页面保存失败，已取消安装更新', 'error')
-        return
+        const msg = '当前页面保存失败，已取消安装更新'
+        setUpdateProgress({ downloaded: 0, total: null, stage: 'error', message: msg })
+        notify(msg, 'error')
+        throw new Error(msg)
       }
       const configSaved = await flushConfigSave()
       if (!configSaved) {
         setUpdateInstalling(false)
-        setUpdateProgress({ downloaded: 0, total: null, stage: 'error', message: '配置保存失败，已取消安装更新' })
-        notify('配置保存失败，已取消安装更新', 'error')
-        return
+        const msg = '配置保存失败，已取消安装更新'
+        setUpdateProgress({ downloaded: 0, total: null, stage: 'error', message: msg })
+        notify(msg, 'error')
+        throw new Error(msg)
       }
       await notebookApi.installUpdate()
     } catch (err) {
       setUpdateInstalling(false)
-      setUpdateProgress({ downloaded: 0, total: null, stage: 'error', message: String(err) })
-      notify(`安装更新失败：${String(err)}`, 'error')
+      const msg = err instanceof Error ? err.message : String(err)
+      setUpdateProgress({ downloaded: 0, total: null, stage: 'error', message: msg })
+      notify(`安装更新失败：${msg}`, 'error')
+      throw err
     }
   }, [updateInstalling, notify, flushCurrentEditor, flushConfigSave])
 
@@ -823,7 +961,23 @@ export function App() {
         if (configRevisionRef.current === 0) {
           configRef.current = cfg
           setConfig(cfg)
+        } else {
+          const patch = preBootConfigPatchRef.current
+          const merged: AppConfig = {
+            appearance: { ...cfg.appearance, ...(patch.appearance ?? {}) },
+            editor: { ...cfg.editor, ...(patch.editor ?? {}) },
+            block_colors: { ...cfg.block_colors, ...(patch.block_colors ?? {}) },
+            shortcuts: { ...cfg.shortcuts, ...(patch.shortcuts ?? {}) },
+            advanced: { ...cfg.advanced, ...(patch.advanced ?? {}) },
+          }
+          preBootConfigPatchRef.current = {}
+          const rev = ++configRevisionRef.current
+          configRef.current = merged
+          setConfig(merged)
+          pendingConfigRef.current = { config: merged, revision: rev }
+          void flushConfigSave()
         }
+        configLoadedRef.current = true
         setConfigLoaded(true)
         setAppInfo(info)
         setGroups(tree.groups)
@@ -897,15 +1051,38 @@ export function App() {
   }, [])
 
   // Subscribe to external CLI / DB changes (`nb://db-changed`) for live hot-reload
+  const recoverAfterDeletionRef = useRef<
+    (
+      deletedIds: Set<string>,
+      previousPages: Page[],
+      previousHistory: HistorySnapshot,
+      remainingPages: Page[]
+    ) => Promise<void>
+  >(async () => {})
+
   useEffect(() => {
     let cancelled = false
     let unlisten: (() => void) | null = null
     void notebookApi
       .subscribeDbChanged(async (payload) => {
         if (cancelled || !config.advanced.hot_reload_enabled || closingRef.current) return
-        await loadWorkspaceTree()
+        const previousPages = pagesRef.current
+        const previousHistory = { ...historyRef.current }
+        const tree = await loadWorkspaceTree()
         if (cancelled) return
         const targetPageId = activePageIdRef.current
+        if (targetPageId && !tree.pages.some((p) => p.id === targetPageId)) {
+          await recoverAfterDeletionRef.current(
+            new Set([targetPageId]),
+            previousPages,
+            previousHistory,
+            tree.pages
+          )
+          if (!cancelled) {
+            notify('当前页面已在外部删除，已自动切换', 'warning')
+          }
+          return
+        }
         if (
           targetPageId &&
           activePageDetailRef.current?.page.id === targetPageId &&
@@ -1032,16 +1209,27 @@ export function App() {
       )
     }
     const onKeyDown = (e: KeyboardEvent) => {
-      // Native IME composition and ordinary form/editor typing always belong to that control.
-      if (e.isComposing || e.keyCode === 229 || isRecordingTarget(e.target)) return
-      // Dialogs own their keyboard handling; never navigate/toggle the page underneath them.
-      if (settingsOpen || searchOpen || snapshotsOpen || trashOpen || transferOpen) return
+      if (e.isComposing || e.keyCode === 229) return
+      // Other modals own their keyboard handling; never navigate/toggle underneath them.
+      if (settingsOpen || snapshotsOpen || trashOpen || transferOpen) return
 
       if (matchesShortcut(e, config.shortcuts.global_search)) {
         e.preventDefault()
         setSearchOpen((v) => !v)
         return
       }
+      if (searchOpen) return
+
+      if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 's') {
+        e.preventDefault()
+        void flushCurrentEditor()
+        return
+      }
+
+      const hasGlobalModifier =
+        e.ctrlKey || e.metaKey || e.altKey || /^F([1-9]|1[0-9]|2[0-4])$/.test(e.key)
+      if (isRecordingTarget(e.target) && !hasGlobalModifier) return
+
       if (matchesShortcut(e, config.shortcuts.page_find)) {
         e.preventDefault()
         void openPageFind()
@@ -1107,6 +1295,7 @@ export function App() {
     goForward,
     allExpandedHint,
     openPageFind,
+    flushCurrentEditor,
   ])
 
   // Clear TOC immediately whenever no page is open (e.g. after deleting last page/group)
@@ -1138,6 +1327,7 @@ export function App() {
     const onScroll = () => {
       if (!rafId) rafId = requestAnimationFrame(updateActiveHeading)
     }
+    updateActiveHeading()
     scroller.addEventListener('scroll', onScroll, { passive: true })
     return () => {
       scroller.removeEventListener('scroll', onScroll)
@@ -1158,6 +1348,8 @@ export function App() {
     if (!findOpen || !activePageId) return
     const q = findQuery.trim()
     if (!q) {
+      lastFindQueryKeyRef.current = ''
+      activeFindKeyRef.current = null
       setFindMatches([])
       setFindIndex(0)
       setFindLoading(false)
@@ -1166,6 +1358,8 @@ export function App() {
     }
     let alive = true
     const pageId = activePageId
+    const queryKey = `${pageId}::${q}`
+    const isSameSearch = lastFindQueryKeyRef.current === queryKey
     const revisionAtStart = findRevisionRef.current
     setFindLoading(true)
     const timer = window.setTimeout(async () => {
@@ -1181,17 +1375,34 @@ export function App() {
         if (!alive || findRevisionRef.current !== revisionAtStart || activePageIdRef.current !== pageId) {
           return
         }
+        lastFindQueryKeyRef.current = queryKey
         setFindMatches(matches)
-        setFindIndex(0)
-        const first = matches[0] ?? null
-        editorRef.current?.setFindHighlight(q, first)
-        if (first) {
-          await editorRef.current?.expandPathToBlock(first.block_id)
+        let targetIdx = 0
+        if (isSameSearch && matches.length > 0) {
+          const prevKey = activeFindKeyRef.current
+          const preserved = prevKey
+            ? matches.findIndex(
+                (m) =>
+                  m.block_id === prevKey.blockId &&
+                  m.match_index_in_block === prevKey.matchIndexInBlock
+              )
+            : -1
+          targetIdx =
+            preserved >= 0 ? preserved : Math.min(findIndexRef.current, matches.length - 1)
+        }
+        setFindIndex(targetIdx)
+        const target = matches[targetIdx] ?? null
+        activeFindKeyRef.current = target
+          ? { blockId: target.block_id, matchIndexInBlock: target.match_index_in_block }
+          : null
+        editorRef.current?.setFindHighlight(q, target)
+        if (target && !isSameSearch) {
+          await editorRef.current?.expandPathToBlock(target.block_id, target.ancestor_block_ids)
           if (!alive || findRevisionRef.current !== revisionAtStart) return
-          await editorRef.current?.scrollToBlock(first.block_id, {
+          await editorRef.current?.scrollToBlock(target.block_id, {
             highlight: true,
             query: q,
-            matchIndexInBlock: first.match_index_in_block,
+            matchIndexInBlock: target.match_index_in_block,
           })
         }
       } catch (err) {
@@ -1215,8 +1426,12 @@ export function App() {
       const wrapped = ((nextIdx % findMatches.length) + findMatches.length) % findMatches.length
       setFindIndex(wrapped)
       const match = findMatches[wrapped]
+      activeFindKeyRef.current = {
+        blockId: match.block_id,
+        matchIndexInBlock: match.match_index_in_block,
+      }
       editorRef.current?.setFindHighlight(findQuery.trim(), match)
-      await editorRef.current?.expandPathToBlock(match.block_id)
+      await editorRef.current?.expandPathToBlock(match.block_id, match.ancestor_block_ids)
       await editorRef.current?.scrollToBlock(match.block_id, {
         highlight: true,
         query: findQuery.trim(),
@@ -1227,6 +1442,8 @@ export function App() {
   )
 
   const handleCloseFind = useCallback(() => {
+    lastFindQueryKeyRef.current = ''
+    activeFindKeyRef.current = null
     setFindOpen(false)
     setFindQuery('')
     setFindMatches([])
@@ -1249,15 +1466,25 @@ export function App() {
     closingRef.current = true
     try {
       const editorSaved = await flushCurrentEditor()
-      if (!editorSaved) {
+      const configSaved = editorSaved ? await flushConfigSave() : false
+      if (!editorSaved || !configSaved || conflictVersionRef.current !== null) {
         await cancelNativeClose()
-        notify('当前笔记保存失败，窗口保持打开，请处理保存问题后重试关闭', 'error')
-        return
-      }
-      const configSaved = await flushConfigSave()
-      if (!configSaved) {
-        await cancelNativeClose()
-        notify('配置保存失败，窗口保持打开，请稍后重试关闭', 'error')
+        const reason =
+          conflictVersionRef.current !== null
+            ? '当前页面存在外部版本冲突，未保存更改可能丢失。'
+            : !editorSaved
+              ? '当前页面保存失败，仍有未保存更改。'
+              : '配置保存失败。'
+        const forceClose =
+          typeof window !== 'undefined' &&
+          window.confirm(
+            `${reason}\n\n点击“确定”将放弃未保存修改并强制关闭窗口；\n点击“取消”将留在当前窗口继续处理。`
+          )
+        if (forceClose) {
+          await notebookApi.confirmClose()
+          return
+        }
+        notify('已保持窗口打开，请先处理保存或冲突后再关闭', 'warning')
         return
       }
       await notebookApi.confirmClose()
@@ -1293,20 +1520,26 @@ export function App() {
 
   const startSidebarResize = (e: React.MouseEvent) => {
     e.preventDefault()
+    resizeCleanupRef.current?.()
     const startX = e.clientX
     const startW = sidebarWidth
     setIsResizingSidebar(true)
     const onMove = (ev: MouseEvent) => {
-      const next = Math.min(MAX_SIDEBAR_WIDTH, Math.max(MIN_SIDEBAR_WIDTH, startW + (ev.clientX - startX)))
+      const maxForViewport = Math.min(MAX_SIDEBAR_WIDTH, Math.max(MIN_SIDEBAR_WIDTH, viewportWidth - 360))
+      const next = Math.min(maxForViewport, Math.max(MIN_SIDEBAR_WIDTH, startW + (ev.clientX - startX)))
       setSidebarWidth(next)
     }
-    const onUp = () => {
+    const cleanup = () => {
       setIsResizingSidebar(false)
       window.removeEventListener('mousemove', onMove)
-      window.removeEventListener('mouseup', onUp)
+      window.removeEventListener('mouseup', cleanup)
+      window.removeEventListener('blur', cleanup)
+      resizeCleanupRef.current = null
     }
+    resizeCleanupRef.current = cleanup
     window.addEventListener('mousemove', onMove)
-    window.addEventListener('mouseup', onUp)
+    window.addEventListener('mouseup', cleanup)
+    window.addEventListener('blur', cleanup)
   }
 
   const nextMetaRequest = (pageId: string, field: string): number => {
@@ -1327,21 +1560,31 @@ export function App() {
         return next
       }
       setPages((prev) => prev.map((p) => (p.id === pageId ? mergePage(p) : p)))
-      if (activePageIdRef.current !== pageId || activePageDetailRef.current?.page.id !== pageId) {
+      const isCurrentActive =
+        activePageIdRef.current === pageId && activePageDetailRef.current?.page.id === pageId
+      const inBreadcrumbs = Boolean(
+        activePageDetailRef.current?.breadcrumbs?.some((b) => b.id === pageId)
+      )
+      if (!isCurrentActive && !inBreadcrumbs) {
         return
       }
       setActivePageDetail((prev) => {
-        if (!prev || prev.page.id !== pageId) return prev
-        const nextPage = mergePage(prev.page)
-        let nextBreadcrumbs = breadcrumbs ?? prev.breadcrumbs
-        if (!breadcrumbs) {
+        if (!prev) return prev
+        const patchIsActive = prev.page.id === pageId
+        const nextPage = patchIsActive ? mergePage(prev.page) : prev.page
+        let nextBreadcrumbs = breadcrumbs && patchIsActive ? breadcrumbs : prev.breadcrumbs
+        if (!breadcrumbs || !patchIsActive) {
           const nextName = patch.name
           const nextIcon = patch.icon
-          if (nextName !== undefined) {
-            nextBreadcrumbs = nextBreadcrumbs.map((b) => (b.id === pageId ? { ...b, name: nextName } : b))
-          }
-          if (nextIcon !== undefined) {
-            nextBreadcrumbs = nextBreadcrumbs.map((b) => (b.id === pageId ? { ...b, icon: nextIcon } : b))
+          if (nextName !== undefined || nextIcon !== undefined) {
+            nextBreadcrumbs = nextBreadcrumbs.map((b) => {
+              if (b.id !== pageId) return b
+              return {
+                ...b,
+                ...(nextName !== undefined ? { name: nextName } : {}),
+                ...(nextIcon !== undefined ? { icon: nextIcon } : {}),
+              }
+            })
           }
         }
         return { ...prev, page: nextPage, breadcrumbs: nextBreadcrumbs }
@@ -1351,6 +1594,10 @@ export function App() {
   )
 
   const clearActivePageState = useCallback(() => {
+    if (pendingScrollTimerRef.current !== null) {
+      window.clearTimeout(pendingScrollTimerRef.current)
+      pendingScrollTimerRef.current = null
+    }
     navigationSeqRef.current += 1
     pageRequestSeqRef.current += 1
     pendingScrollBlockRef.current = null
@@ -1365,6 +1612,7 @@ export function App() {
     setFindMatches([])
     setFindLoading(false)
     setSavingState('idle')
+    setConflictVersion(null)
     setLoadingPage(false)
   }, [])
 
@@ -1427,56 +1675,76 @@ export function App() {
     },
     [clearActivePageState, commitHistory, notify, openPageTransactional]
   )
+  recoverAfterDeletionRef.current = recoverAfterWorkspaceDeletion
 
   // Workspace CRUD handlers
   const handleCreateGroup = async (name: string) => {
-    await notebookApi.createGroup(name)
-    await loadWorkspaceTree()
-    notify(`已新建分组「${name}」`, 'success')
+    try {
+      await notebookApi.createGroup(name)
+      await loadWorkspaceTree()
+      notify(`已新建分组「${name}」`, 'success')
+    } catch (err) {
+      notify(`新建分组失败：${String(err)}`, 'error')
+    }
   }
 
   const handleRenameGroup = async (id: string, name: string) => {
-    await notebookApi.updateGroup({ id, name })
-    await loadWorkspaceTree()
+    try {
+      await notebookApi.updateGroup({ id, name })
+      await loadWorkspaceTree()
+    } catch (err) {
+      notify(`重命名分组失败：${String(err)}`, 'error')
+    }
   }
 
   const handleToggleGroupCollapse = async (id: string, collapsed: boolean) => {
     setGroups((prev) => prev.map((g) => (g.id === id ? { ...g, collapsed } : g)))
-    await notebookApi.updateGroup({ id, collapsed })
+    try {
+      await notebookApi.updateGroup({ id, collapsed })
+    } catch (err) {
+      setGroups((prev) => prev.map((g) => (g.id === id ? { ...g, collapsed: !collapsed } : g)))
+      notify(`更新分组折叠状态失败：${String(err)}`, 'error')
+    }
   }
 
   const handleDeleteGroup = async (id: string) => {
-    const previousPages = pagesRef.current
-    const previousHistory = { ...historyRef.current }
-    await notebookApi.deleteGroup(id)
-    const tree = await loadWorkspaceTree()
-    const remainingIds = new Set(tree.pages.map((p) => p.id))
-    const deletedIds = new Set(
-      previousPages.filter((p) => !remainingIds.has(p.id)).map((p) => p.id)
-    )
-    await recoverAfterWorkspaceDeletion(deletedIds, previousPages, previousHistory, tree.pages)
-    notify('分组已移入回收站（30 天内可恢复）', 'info')
+    try {
+      const previousPages = pagesRef.current
+      const previousHistory = { ...historyRef.current }
+      await notebookApi.deleteGroup(id)
+      const tree = await loadWorkspaceTree()
+      const remainingIds = new Set(tree.pages.map((p) => p.id))
+      const deletedIds = new Set(
+        previousPages.filter((p) => !remainingIds.has(p.id)).map((p) => p.id)
+      )
+      await recoverAfterWorkspaceDeletion(deletedIds, previousPages, previousHistory, tree.pages)
+      notify(`分组已移入回收站（${configRef.current.advanced.trash_retention_days} 天内可恢复）`, 'info')
+    } catch (err) {
+      notify(`删除分组失败：${String(err)}`, 'error')
+    }
   }
 
   const handleCreatePage = async (
     groupId: string,
     parentId: string | null = null,
-    title = '未命名页面'
+    title = '未命名页面',
+    options?: { navigate?: boolean }
   ): Promise<Page> => {
     if (creatingPageRef.current) {
-      const existing =
-        activePageDetailRef.current?.page ??
-        pagesRef.current.find(
-          (p) => p.deleted_at === null && p.group_id === groupId && p.parent_id === parentId
-        )
-      if (existing) return existing
-      // Fall back to waiting briefly if no existing page reference is available yet
       throw new Error('页面创建中，请稍候')
     }
 
+    const shouldNavigate = options?.navigate !== false
     creatingPageRef.current = true
     try {
-      const wantBlankDefault = isUnnamedPageTitle(title)
+      if (shouldNavigate) {
+        const flushed = await flushCurrentEditor()
+        if (!flushed) {
+          throw new Error('当前页面存在未保存修改，已取消新建页面')
+        }
+      }
+
+      const wantBlankDefault = shouldNavigate && isUnnamedPageTitle(title)
       if (wantBlankDefault) {
         const candidates = pagesRef.current.filter(
           (p) =>
@@ -1517,7 +1785,7 @@ export function App() {
             if (activePageDetailRef.current?.page.id !== candidate.id) {
               await navigateToPage(candidate.id)
             }
-            setTitleFocusSignal((n) => n + 1)
+            setTitleFocusSignal({ pageId: candidate.id, seq: ++titleFocusSeqRef.current })
             notify('当前已有空白页面，已为你定位', 'info')
             return candidate
           }
@@ -1528,11 +1796,15 @@ export function App() {
         name: title,
         group_id: groupId,
         parent_id: parentId,
-        full_width: config.appearance.default_full_width,
+        full_width: configRef.current.appearance.default_full_width,
       })
       await loadWorkspaceTree()
-      await navigateToPage(created.id)
-      setTitleFocusSignal((n) => n + 1)
+      if (shouldNavigate) {
+        const navigated = await navigateToPage(created.id)
+        if (navigated) {
+          setTitleFocusSignal({ pageId: created.id, seq: ++titleFocusSeqRef.current })
+        }
+      }
       return created
     } finally {
       creatingPageRef.current = false
@@ -1540,6 +1812,14 @@ export function App() {
   }
 
   const handleRenamePage = async (id: string, name: string) => {
+    if (id === activePageIdRef.current) {
+      if (conflictVersionRef.current !== null) {
+        notify('当前页面存在外部版本冲突，请先处理冲突后再重命名', 'warning')
+        return
+      }
+      const saved = await flushBlocksOnly()
+      if (!saved || conflictVersionRef.current !== null) return
+    }
     const requestId = nextMetaRequest(id, 'name')
     try {
       const updated = await notebookApi.updatePage({ id, name })
@@ -1560,6 +1840,12 @@ export function App() {
   const handleChangePageIcon = async (icon: string | null) => {
     const target = activePageDetailRef.current
     if (!target) return
+    if (conflictVersionRef.current !== null) {
+      notify('当前页面存在外部版本冲突，请先处理冲突后再修改图标', 'warning')
+      return
+    }
+    const saved = await flushBlocksOnly()
+    if (!saved || conflictVersionRef.current !== null) return
     const pageId = target.page.id
     const requestId = nextMetaRequest(pageId, 'icon')
     try {
@@ -1580,8 +1866,16 @@ export function App() {
   const handleToggleFullWidth = async () => {
     const target = activePageDetailRef.current
     if (!target) return
-    const pageId = target.page.id
-    const next = !target.page.full_width
+    if (conflictVersionRef.current !== null) {
+      notify('当前页面存在外部版本冲突，请先处理冲突后再切换宽幅', 'warning')
+      return
+    }
+    const saved = await flushBlocksOnly()
+    if (!saved || conflictVersionRef.current !== null) return
+    const latestDetail = activePageDetailRef.current
+    if (!latestDetail || latestDetail.page.id !== target.page.id) return
+    const pageId = latestDetail.page.id
+    const next = !latestDetail.page.full_width
     const requestId = nextMetaRequest(pageId, 'full_width')
     try {
       const updated = await notebookApi.updatePage({ id: pageId, full_width: next })
@@ -1599,17 +1893,21 @@ export function App() {
   }
 
   const handleDeletePage = async (id: string) => {
-    const previousPages = pagesRef.current
-    const previousHistory = { ...historyRef.current }
-    await notebookApi.deletePage(id)
-    const tree = await loadWorkspaceTree()
-    const remainingIds = new Set(tree.pages.map((p) => p.id))
-    const deletedIds = new Set<string>([id])
-    for (const page of previousPages) {
-      if (!remainingIds.has(page.id)) deletedIds.add(page.id)
+    try {
+      const previousPages = pagesRef.current
+      const previousHistory = { ...historyRef.current }
+      await notebookApi.deletePage(id)
+      const tree = await loadWorkspaceTree()
+      const remainingIds = new Set(tree.pages.map((p) => p.id))
+      const deletedIds = new Set<string>([id])
+      for (const page of previousPages) {
+        if (!remainingIds.has(page.id)) deletedIds.add(page.id)
+      }
+      await recoverAfterWorkspaceDeletion(deletedIds, previousPages, previousHistory, tree.pages)
+      notify(`页面已移入回收站（${configRef.current.advanced.trash_retention_days} 天内可恢复）`, 'info')
+    } catch (err) {
+      notify(`删除页面失败：${String(err)}`, 'error')
     }
-    await recoverAfterWorkspaceDeletion(deletedIds, previousPages, previousHistory, tree.pages)
-    notify('页面已移入回收站（30 天内可恢复）', 'info')
   }
 
   const handleMovePage = async (params: {
@@ -1625,6 +1923,7 @@ export function App() {
       if (!isLatestMetaRequest(params.id, 'move', requestId)) return
       const activeId = activePageIdRef.current
       if (!activeId) return
+      if (conflictVersionRef.current !== null) return
       // Refresh breadcrumbs if the active page or one of its ancestors moved. Only metadata and
       // breadcrumbs are merged; the live editor `blocks` reference is never replaced here.
       const detail = await notebookApi.getPage(activeId, true)
@@ -1632,6 +1931,7 @@ export function App() {
       if (activePageIdRef.current !== activeId || activePageDetailRef.current?.page.id !== activeId) {
         return
       }
+      if (conflictVersionRef.current !== null) return
       applyPagePatch(
         activeId,
         {
@@ -1716,11 +2016,17 @@ export function App() {
 
   const handleCreateSubpageFromEditor = useCallback(
     async (title?: string) => {
-      const groupId = activePageDetail?.page.group_id ?? groups[0]?.id
+      const currentDetail = activePageDetailRef.current
+      const groupId = currentDetail?.page.group_id ?? groupsRef.current[0]?.id
       if (!groupId) throw new Error('No available group')
-      return handleCreatePage(groupId, activePageDetail?.page.id ?? null, title || '未命名子页面')
+      return handleCreatePage(
+        groupId,
+        currentDetail?.page.id ?? null,
+        title || '未命名子页面',
+        { navigate: false }
+      )
     },
-    [activePageDetail, groups]
+    []
   )
 
   const handleSelectTocHeading = useCallback(async (item: TocItem) => {
@@ -1805,12 +2111,20 @@ export function App() {
     [activePageDetail, loadingPage]
   )
 
+  const effectiveSidebarWidth = viewportWidth < 1160 ? Math.min(sidebarWidth, 224) : sidebarWidth
+  const effectiveTocWidth = viewportWidth < 1160 ? 200 : 256
+
   return (
-    <div className="flex h-full w-full overflow-hidden bg-[var(--nb-bg)] text-[var(--nb-text)]">
+    <div
+      className={cn(
+        'flex h-full w-full overflow-hidden bg-[var(--nb-bg)] text-[var(--nb-text)]',
+        isResizingSidebar && 'select-none [&_iframe]:pointer-events-none'
+      )}
+    >
       {/* Column 1: Left Pure DOM Sidebar (smooth collapsible & mirrored with TocSidebar) */}
       <Sidebar
         open={sidebarOpen}
-        width={sidebarWidth}
+        width={effectiveSidebarWidth}
         isResizing={isResizingSidebar}
         reducedMotion={config.appearance.reduced_motion}
         glassEnabled={glassEnabled}
@@ -1860,6 +2174,9 @@ export function App() {
           canGoBack={canGoBack}
           canGoForward={canGoForward}
           savingState={savingState}
+          conflictVersion={conflictVersion}
+          onReloadFromDisk={() => void handleReloadFromDisk()}
+          onForceOverwrite={() => void handleForceOverwrite()}
           onToggleSidebar={() => setSidebarOpen((v) => !v)}
           onToggleToc={() => setTocOpen((v) => !v)}
           onGoBack={goBack}
@@ -1900,7 +2217,7 @@ export function App() {
           ref={mainScrollRef}
           onClick={handleMainCanvasClick}
           className={cn(
-            'nb-scroll min-h-0 flex-1 overflow-y-auto px-6 sm:px-10',
+            'nb-scroll min-h-0 min-w-0 flex-1 overflow-x-hidden overflow-y-auto px-3 sm:px-5 lg:px-8',
             Boolean(activePageDetail) && 'cursor-text'
           )}
         >
@@ -1911,7 +2228,7 @@ export function App() {
           ) : activePageDetail ? (
             <div
               className={cn(
-                'mx-auto w-full transition-[max-width] duration-200',
+                'mx-auto w-full min-w-0 transition-[max-width] duration-200',
                 activePageDetail.page.full_width ? 'max-w-none pr-2' : ''
               )}
               style={
@@ -1928,6 +2245,9 @@ export function App() {
                   onRename={(name) => handleRenamePage(activePageDetail.page.id, name)}
                   onChangeIcon={handleChangePageIcon}
                   onFocusEditor={() => editorRef.current?.focus('start')}
+                  onRegisterFlushTitle={(fn) => {
+                    flushPendingTitleRef.current = fn
+                  }}
                 />
               </div>
 
@@ -1949,6 +2269,9 @@ export function App() {
                 onNavigatePage={(id) => void navigateToPage(id)}
                 onCreateSubpage={handleCreateSubpageFromEditor}
                 onTocChange={setTocItems}
+                onConflictChange={(inConflict) =>
+                  setConflictVersion(inConflict ? (activePageDetailRef.current?.page.version ?? 0) : null)
+                }
                 onNotify={notify}
               />
             </div>
@@ -1983,6 +2306,7 @@ export function App() {
       {/* Column 3: Right Pure DOM TOC Outline (collapsible & smoothly animated, mirrored with Sidebar) */}
       <TocSidebar
         open={tocOpen}
+        width={effectiveTocWidth}
         glassEnabled={glassEnabled}
         reducedMotion={config.appearance.reduced_motion}
         shortcutLabel={formatShortcutDisplay(config.shortcuts.toggle_toc)}
@@ -2001,6 +2325,9 @@ export function App() {
         glassEnabled={glassEnabled}
         pages={pages}
         resolvedTheme={resolvedTheme}
+        maxSnapshots={config.advanced.snapshot_max_per_page}
+        retentionDays={config.advanced.trash_retention_days}
+        beforeSearch={flushCurrentEditor}
         onClose={() => setSearchOpen(false)}
         onSelectHit={(pageId, blockId) => {
           void navigateToPage(pageId, { blockId })
@@ -2048,6 +2375,7 @@ export function App() {
         open={snapshotsOpen}
         glassEnabled={glassEnabled}
         page={activePageDetail?.page ?? null}
+        maxSnapshots={config.advanced.snapshot_max_per_page}
         onOpenChange={setSnapshotsOpen}
         beforeAction={flushCurrentEditor}
         onRestored={(detail) => {
@@ -2058,6 +2386,7 @@ export function App() {
             activePageDetailRef.current = detail
             setActivePageDetail(detail)
             setSavingState('idle')
+            setConflictVersion(null)
             findRevisionRef.current += 1
             setFindRevision(findRevisionRef.current)
           }
@@ -2069,6 +2398,7 @@ export function App() {
       <TrashDialog
         open={trashOpen}
         glassEnabled={glassEnabled}
+        retentionDays={config.advanced.trash_retention_days}
         onOpenChange={setTrashOpen}
         onChanged={async () => {
           await loadWorkspaceTree()
@@ -2099,7 +2429,7 @@ export function App() {
         />
       ) : (
         fallbackToasts.length > 0 && (
-          <div className="pointer-events-none fixed right-4 bottom-4 z-50 flex flex-col gap-2">
+          <div className="pointer-events-none fixed right-4 bottom-4 z-[90] flex flex-col gap-2">
             {fallbackToasts.map((t) => (
               <div
                 key={t.id}

@@ -36,6 +36,7 @@ import {
   GlassPopoverTrigger,
 } from '../FloatingGlassSurface'
 import { createDefaultHtmlEmbedProps } from '../serializer'
+import { computeCodeBlockBackspace, computeCodeBlockIndent } from './codeBlockIndent'
 import { buildSandboxedSrcdoc } from './htmlEmbedSrcdoc'
 
 const ASPECT_PRESETS = ['16:9', '4:3', '1:1', '21:9']
@@ -104,10 +105,34 @@ function HtmlEmbedNodeView({ node, updateAttributes, editor, selected, deleteNod
   const frameRef = useRef<HTMLDivElement>(null)
   const iframeRef = useRef<HTMLIFrameElement>(null)
   const scopePopoverRef = useRef<HTMLDivElement>(null)
+  const codeDraftRef = useRef(codeDraft)
+  codeDraftRef.current = codeDraft
+  const dragCleanupRef = useRef<(() => void) | null>(null)
+  const heightModeRef = useRef(embed.height_mode)
+  heightModeRef.current = embed.height_mode
+
+  const patchEmbed = useCallback(
+    (patch: Partial<HtmlEmbedProps>) => {
+      if (!editor.isEditable) return
+      updateAttributes({
+        htmlEmbed: {
+          ...embed,
+          ...patch,
+        },
+      })
+    },
+    [editor.isEditable, embed, updateAttributes]
+  )
+  const patchEmbedRef = useRef(patchEmbed)
+  patchEmbedRef.current = patchEmbed
+  const embedHtmlRef = useRef(embed.html)
+  embedHtmlRef.current = embed.html
 
   useEffect(() => {
-    setCodeDraft(embed.html)
-    setDebouncedHtml(embed.html)
+    if (embed.html !== codeDraftRef.current) {
+      setCodeDraft(embed.html)
+      setDebouncedHtml(embed.html)
+    }
   }, [embed.html])
 
   useEffect(() => {
@@ -116,18 +141,31 @@ function HtmlEmbedNodeView({ node, updateAttributes, editor, selected, deleteNod
     }
   }, [embed.view_mode])
 
-  // Debounce live preview while typing in code/split mode
+  // Debounce live preview & model persistence while typing in code/split mode
   useEffect(() => {
-    if (codeDraft === debouncedHtml) return
+    if (codeDraft === debouncedHtml && codeDraft === embed.html) return
     const timer = window.setTimeout(() => {
       setDebouncedHtml(codeDraft)
+      if (editor.isEditable && codeDraft !== embedHtmlRef.current) {
+        patchEmbedRef.current({ html: codeDraft })
+      }
     }, 260)
     return () => window.clearTimeout(timer)
-  }, [codeDraft, debouncedHtml])
+  }, [codeDraft, debouncedHtml, embed.html, editor.isEditable])
+
+  useEffect(() => {
+    return () => {
+      dragCleanupRef.current?.()
+      if (editor.isEditable && codeDraftRef.current !== embedHtmlRef.current) {
+        patchEmbedRef.current({ html: codeDraftRef.current })
+      }
+    }
+  }, [editor.isEditable])
 
   // Listen for auto-height ResizeObserver messages strictly from THIS iframe instance
   useEffect(() => {
     const handleMessage = (event: MessageEvent) => {
+      if (heightModeRef.current !== 'auto_height') return
       if (!iframeRef.current || event.source !== iframeRef.current.contentWindow) return
       const data = event.data as { type?: string; height?: number } | null
       if (data?.type === 'nb-html-embed-resize' && typeof data.height === 'number' && Number.isFinite(data.height)) {
@@ -151,24 +189,28 @@ function HtmlEmbedNodeView({ node, updateAttributes, editor, selected, deleteNod
     return () => document.removeEventListener('mousedown', handleOutside)
   }, [scopeOpen])
 
-  const patchEmbed = useCallback(
-    (patch: Partial<HtmlEmbedProps>) => {
-      updateAttributes({
-        htmlEmbed: {
-          ...embed,
-          ...patch,
-        },
-      })
-    },
-    [embed, updateAttributes]
-  )
+  const flushCodeDraft = useCallback(() => {
+    const draft = codeDraftRef.current
+    setDebouncedHtml(draft)
+    if (editor.isEditable && draft !== embedHtmlRef.current) {
+      patchEmbedRef.current({ html: draft })
+    }
+  }, [editor.isEditable])
 
   const handleViewModeChange = (next: HtmlEmbedViewMode) => {
+    const draft = codeDraftRef.current
+    setDebouncedHtml(draft)
     setViewMode(next)
-    patchEmbed({ view_mode: next })
+    if (editor.isEditable) {
+      patchEmbed({
+        ...(draft !== embed.html ? { html: draft } : {}),
+        view_mode: next,
+      })
+    }
   }
 
   const handleGenerateTemplate = async () => {
+    if (!editor.isEditable) return
     setGenerating(true)
     try {
       // Normalize fixed_px lock back to responsive parameters so generated templates stay 100% fluid
@@ -196,6 +238,7 @@ function HtmlEmbedNodeView({ node, updateAttributes, editor, selected, deleteNod
       ctx.onNotify?.('已按当前挂载范围生成响应式 HTML 模板', 'success')
     } catch (err) {
       ctx.onNotify?.(`模板生成失败：${err instanceof Error ? err.message : String(err)}`, 'error')
+      throw err
     } finally {
       setGenerating(false)
     }
@@ -291,12 +334,15 @@ function HtmlEmbedNodeView({ node, updateAttributes, editor, selected, deleteNod
   ])
 
   const startResizeDrag = (axis: 'x' | 'y' | 'xy', e: React.PointerEvent) => {
+    if (!editor.isEditable || e.button !== 0) return
     e.preventDefault()
     e.stopPropagation()
+    dragCleanupRef.current?.()
     const frameEl = frameRef.current
     if (!frameEl) return
     const rect = frameEl.getBoundingClientRect()
-    const parentWidth = frameEl.parentElement?.getBoundingClientRect().width || paneWidth
+    const outerWidth =
+      frameEl.closest('.nb-html-embed-outer')?.getBoundingClientRect().width || paneWidth
     const startX = e.clientX
     const startY = e.clientY
     const startW = rect.width
@@ -312,7 +358,7 @@ function HtmlEmbedNodeView({ node, updateAttributes, editor, selected, deleteNod
       if (embed.lock_fixed_px) {
         label = `固定锁定 · ${nextW} × ${nextH} px`
       } else {
-        const refW = embed.width_mode === 'viewport_pct' ? paneWidth : parentWidth
+        const refW = embed.width_mode === 'viewport_pct' ? paneWidth : outerWidth
         const wPct = Math.min(100, Math.max(30, Math.round((nextW / refW) * 100)))
         const wTag = embed.width_mode === 'viewport_pct' ? `视口 ${wPct}%` : `正文 ${wPct}%`
         if (embed.height_mode === 'viewport_pct') {
@@ -331,9 +377,15 @@ function HtmlEmbedNodeView({ node, updateAttributes, editor, selected, deleteNod
       setDragPreview({ widthPx: nextW, heightPx: nextH, label })
     }
 
-    const onUp = (ev: PointerEvent) => {
+    const cleanup = () => {
       window.removeEventListener('pointermove', onMove)
       window.removeEventListener('pointerup', onUp)
+      window.removeEventListener('pointercancel', onCancel)
+      dragCleanupRef.current = null
+    }
+
+    const onUp = (ev: PointerEvent) => {
+      cleanup()
       const { nextW, nextH } = computeNext(ev)
       setDragPreview(null)
 
@@ -349,7 +401,7 @@ function HtmlEmbedNodeView({ node, updateAttributes, editor, selected, deleteNod
 
       const patch: Partial<HtmlEmbedProps> = {}
       if (axis === 'x' || axis === 'xy') {
-        const refW = embed.width_mode === 'viewport_pct' ? paneWidth : parentWidth
+        const refW = embed.width_mode === 'viewport_pct' ? paneWidth : outerWidth
         patch.width_pct = Math.min(100, Math.max(30, Math.round((nextW / refW) * 100)))
       }
       if (axis === 'y' || axis === 'xy') {
@@ -363,11 +415,89 @@ function HtmlEmbedNodeView({ node, updateAttributes, editor, selected, deleteNod
       patchEmbed(patch)
     }
 
+    const onCancel = () => {
+      cleanup()
+      setDragPreview(null)
+    }
+
+    dragCleanupRef.current = cleanup
     window.addEventListener('pointermove', onMove)
     window.addEventListener('pointerup', onUp)
+    window.addEventListener('pointercancel', onCancel)
   }
 
   const allowCdn = embed.allow_external_cdn ?? ctx.config.advanced.html_allow_external_cdn
+  const iframeSandbox = allowCdn ? 'allow-scripts allow-forms allow-popups' : 'allow-scripts'
+  const handleCodeKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    e.stopPropagation()
+    if (!editor.isEditable || e.nativeEvent.isComposing) return
+
+    const el = e.currentTarget
+    const tabSize = ctx.config.editor.tab_size
+
+    if (e.key === 'Tab') {
+      e.preventDefault()
+      const start = el.selectionStart
+      const end = el.selectionEnd
+      if (!e.shiftKey && start === end) {
+        const indent = ' '.repeat(tabSize)
+        if (document.execCommand('insertText', false, indent)) {
+          setCodeDraft(el.value)
+          return
+        }
+        const next = el.value.slice(0, start) + indent + el.value.slice(end)
+        setCodeDraft(next)
+        requestAnimationFrame(() => el.setSelectionRange(start + indent.length, start + indent.length))
+        return
+      }
+
+      const result = computeCodeBlockIndent({
+        text: el.value,
+        from: start,
+        to: end,
+        direction: e.shiftKey ? 'outdent' : 'indent',
+        tabSize,
+        backward: el.selectionDirection === 'backward',
+      })
+      if (!result.changed) return
+      setCodeDraft(result.text)
+      requestAnimationFrame(() => {
+        el.setSelectionRange(
+          result.selection.from,
+          result.selection.to,
+          result.selection.backward ? 'backward' : 'forward'
+        )
+      })
+      return
+    }
+
+    if (
+      e.key === 'Backspace' &&
+      !e.ctrlKey &&
+      !e.metaKey &&
+      !e.altKey &&
+      !e.shiftKey &&
+      el.selectionStart === el.selectionEnd
+    ) {
+      const result = computeCodeBlockBackspace({
+        text: el.value,
+        from: el.selectionStart,
+        to: el.selectionEnd,
+        tabSize,
+      })
+      if (!result.changed || result.edits.length !== 1) return
+      const edit = result.edits[0]
+      if (edit.to - edit.from <= 1) return
+      e.preventDefault()
+      el.setSelectionRange(edit.from, edit.to)
+      if (document.execCommand('delete')) {
+        setCodeDraft(el.value)
+        return
+      }
+      setCodeDraft(result.text)
+      requestAnimationFrame(() => el.setSelectionRange(result.selection.from, result.selection.to))
+    }
+  }
   const srcdoc = useMemo(
     () => buildSandboxedSrcdoc(debouncedHtml, ctx.resolvedTheme, allowCdn),
     [debouncedHtml, ctx.resolvedTheme, allowCdn]
@@ -409,6 +539,7 @@ function HtmlEmbedNodeView({ node, updateAttributes, editor, selected, deleteNod
         <span className="font-semibold">划定挂载范围（响应式）</span>
         <button
           type="button"
+          disabled={!editor.isEditable}
           onClick={() => {
             const nextLock = !embed.lock_fixed_px
             const rect = frameRef.current?.getBoundingClientRect()
@@ -427,7 +558,7 @@ function HtmlEmbedNodeView({ node, updateAttributes, editor, selected, deleteNod
                   }),
             })
           }}
-          className={`inline-flex cursor-pointer items-center gap-1 rounded-full px-2.5 py-0.5 text-[11px] font-medium transition-colors ${
+          className={`inline-flex cursor-pointer items-center gap-1 rounded-full px-2.5 py-0.5 text-[11px] font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${
             embed.lock_fixed_px
               ? 'bg-amber-500/18 text-amber-700 dark:text-amber-300'
               : 'nb-glass-chip opacity-80 hover:opacity-100'
@@ -470,6 +601,7 @@ function HtmlEmbedNodeView({ node, updateAttributes, editor, selected, deleteNod
               <button
                 key={preset.label}
                 type="button"
+                disabled={!editor.isEditable}
                 onClick={() =>
                   patchEmbed({
                     lock_fixed_px: false,
@@ -477,7 +609,7 @@ function HtmlEmbedNodeView({ node, updateAttributes, editor, selected, deleteNod
                     width_pct: preset.pct,
                   })
                 }
-                className={`cursor-pointer rounded-lg px-1.5 py-1 text-[11px] font-medium transition-colors ${
+                className={`cursor-pointer rounded-lg px-1.5 py-1 text-[11px] font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${
                   active
                     ? 'nb-glass-active text-[var(--nb-accent-text)]'
                     : 'nb-glass-chip opacity-80 hover:opacity-100'
@@ -495,6 +627,7 @@ function HtmlEmbedNodeView({ node, updateAttributes, editor, selected, deleteNod
         <AdaptiveGlassSelect
           glassEnabled={glassEnabled}
           label="高度模式"
+          disabled={!editor.isEditable}
           value={embed.height_mode === 'fixed_px' ? 'aspect_ratio' : embed.height_mode}
           onValueChange={(v) => {
             if (!v) return
@@ -514,8 +647,9 @@ function HtmlEmbedNodeView({ node, updateAttributes, editor, selected, deleteNod
               <button
                 key={r}
                 type="button"
+                disabled={!editor.isEditable}
                 onClick={() => patchEmbed({ aspect_ratio: r })}
-                className={`flex-1 cursor-pointer rounded-lg py-1 text-[11px] font-medium ${
+                className={`flex-1 cursor-pointer rounded-lg py-1 text-[11px] font-medium disabled:cursor-not-allowed disabled:opacity-50 ${
                   embed.aspect_ratio === r
                     ? 'nb-glass-active text-[var(--nb-accent-text)]'
                     : 'nb-glass-chip opacity-80 hover:opacity-100'
@@ -533,8 +667,9 @@ function HtmlEmbedNodeView({ node, updateAttributes, editor, selected, deleteNod
               <button
                 key={pct}
                 type="button"
+                disabled={!editor.isEditable}
                 onClick={() => patchEmbed({ viewport_height_pct: pct })}
-                className={`flex-1 cursor-pointer rounded-lg py-1 text-[11px] font-medium ${
+                className={`flex-1 cursor-pointer rounded-lg py-1 text-[11px] font-medium disabled:cursor-not-allowed disabled:opacity-50 ${
                   (embed.viewport_height_pct ?? 65) === pct
                     ? 'nb-glass-active text-[var(--nb-accent-text)]'
                     : 'nb-glass-chip opacity-80 hover:opacity-100'
@@ -557,6 +692,7 @@ function HtmlEmbedNodeView({ node, updateAttributes, editor, selected, deleteNod
         <label className="inline-flex cursor-pointer items-center gap-1.5 text-[11px] opacity-85">
           <input
             type="checkbox"
+            disabled={!editor.isEditable}
             checked={allowCdn}
             onChange={(e) => patchEmbed({ allow_external_cdn: e.target.checked })}
             className="rounded"
@@ -580,7 +716,7 @@ function HtmlEmbedNodeView({ node, updateAttributes, editor, selected, deleteNod
     >
       <div style={outerStyle} className="nb-html-embed-shell">
         {/* Official Liquid Glass Floating Control Bar (≥ 8px spacing between distinct glass controls) */}
-        <div className="mb-2.5 flex flex-wrap items-center gap-2.5 rounded-2xl border border-[var(--nb-border)] bg-[var(--nb-surface)]/65 px-3 py-2">
+        <div className="nb-html-embed-toolbar mb-2.5 flex min-w-0 flex-wrap items-center gap-2 rounded-2xl border border-[var(--nb-border)] bg-[var(--nb-surface)]/65 px-3 py-2">
           <input
             type="text"
             value={embed.title ?? ''}
@@ -588,7 +724,7 @@ function HtmlEmbedNodeView({ node, updateAttributes, editor, selected, deleteNod
             onChange={(e) => patchEmbed({ title: e.target.value })}
             onKeyDown={(e) => e.stopPropagation()}
             placeholder="HTML 挂载标题…"
-            className="min-w-[110px] max-w-[190px] flex-1 bg-transparent text-xs font-semibold text-[var(--nb-text)] outline-none placeholder:text-[var(--nb-muted)]"
+            className="min-w-[96px] flex-1 basis-28 bg-transparent text-xs font-semibold text-[var(--nb-text)] outline-none placeholder:text-[var(--nb-muted)]"
           />
 
           {/* Official GlassTabs with sliding GlassLens */}
@@ -612,7 +748,7 @@ function HtmlEmbedNodeView({ node, updateAttributes, editor, selected, deleteNod
                 over="edge"
                 side="bottom"
                 align="end"
-                className="z-[70] !w-80 !p-4"
+                className="z-[40] !w-80 !p-4"
               >
                 {scopePanelBody}
               </GlassPopoverContent>
@@ -632,7 +768,7 @@ function HtmlEmbedNodeView({ node, updateAttributes, editor, selected, deleteNod
                 <span>{scopeBadgeText}</span>
               </button>
               {scopeOpen && (
-                <div className="absolute right-0 top-full z-50 mt-2 w-80">
+                <div className="absolute right-0 top-full z-40 mt-2 w-80 max-w-[calc(100vw-24px)]">
                   <FloatingGlassSurface enabled={false} className="p-3.5">
                     {scopePanelBody}
                   </FloatingGlassSurface>
@@ -724,7 +860,7 @@ function HtmlEmbedNodeView({ node, updateAttributes, editor, selected, deleteNod
               key={reloadNonce}
               ref={iframeRef}
               title={embed.title || 'HTML 沙箱预览'}
-              sandbox="allow-scripts allow-forms allow-popups"
+              sandbox={iframeSandbox}
               srcDoc={srcdoc}
               className="block h-full w-full border-0 bg-transparent"
             />
@@ -734,24 +870,9 @@ function HtmlEmbedNodeView({ node, updateAttributes, editor, selected, deleteNod
             <textarea
               value={codeDraft}
               disabled={!editor.isEditable}
-              onChange={(e) => {
-                setCodeDraft(e.target.value)
-                patchEmbed({ html: e.target.value })
-              }}
-              onKeyDown={(e) => {
-                e.stopPropagation()
-                if (e.key === 'Tab') {
-                  e.preventDefault()
-                  const el = e.currentTarget
-                  const start = el.selectionStart
-                  const end = el.selectionEnd
-                  const indent = ' '.repeat(ctx.config.editor.tab_size)
-                  const next = codeDraft.slice(0, start) + indent + codeDraft.slice(end)
-                  setCodeDraft(next)
-                  patchEmbed({ html: next })
-                  requestAnimationFrame(() => el.setSelectionRange(start + indent.length, start + indent.length))
-                }
-              }}
+              onChange={(e) => setCodeDraft(e.target.value)}
+              onBlur={flushCodeDraft}
+              onKeyDown={handleCodeKeyDown}
               spellCheck={false}
               placeholder="在此贴入单文件响应式 HTML / CSS / JS 源码，或点击上方「生成模板」…"
               className="block min-h-[340px] w-full resize-y bg-neutral-50 p-3.5 font-mono text-xs leading-relaxed text-neutral-900 outline-none dark:bg-neutral-950 dark:text-neutral-100"
@@ -763,24 +884,9 @@ function HtmlEmbedNodeView({ node, updateAttributes, editor, selected, deleteNod
               <textarea
                 value={codeDraft}
                 disabled={!editor.isEditable}
-                onChange={(e) => {
-                  setCodeDraft(e.target.value)
-                  patchEmbed({ html: e.target.value })
-                }}
-                onKeyDown={(e) => {
-                  e.stopPropagation()
-                  if (e.key === 'Tab') {
-                    e.preventDefault()
-                    const el = e.currentTarget
-                    const start = el.selectionStart
-                    const end = el.selectionEnd
-                    const indent = ' '.repeat(ctx.config.editor.tab_size)
-                    const next = codeDraft.slice(0, start) + indent + codeDraft.slice(end)
-                    setCodeDraft(next)
-                    patchEmbed({ html: next })
-                    requestAnimationFrame(() => el.setSelectionRange(start + indent.length, start + indent.length))
-                  }
-                }}
+                onChange={(e) => setCodeDraft(e.target.value)}
+                onBlur={flushCodeDraft}
+                onKeyDown={handleCodeKeyDown}
                 spellCheck={false}
                 placeholder="编辑 HTML 源码（右侧实时预览）…"
                 className="block h-full min-h-[360px] w-full resize-none bg-neutral-50 p-3 font-mono text-xs leading-relaxed text-neutral-900 outline-none dark:bg-neutral-950 dark:text-neutral-100"
@@ -790,7 +896,7 @@ function HtmlEmbedNodeView({ node, updateAttributes, editor, selected, deleteNod
                   key={reloadNonce}
                   ref={iframeRef}
                   title={embed.title || 'HTML 沙箱分屏预览'}
-                  sandbox="allow-scripts allow-forms allow-popups"
+                  sandbox={iframeSandbox}
                   srcDoc={srcdoc}
                   className="absolute inset-0 block h-full w-full border-0 bg-transparent"
                 />

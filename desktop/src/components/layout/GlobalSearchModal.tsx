@@ -10,15 +10,11 @@ import {
   Trash2,
   X,
 } from 'lucide-react'
-import { useEffect, useMemo, useRef, useState } from 'react'
-import {
-  GlassSearch,
-  type GlassSearchItem,
-  type GlassSearchLayer,
-} from '@/components/liquid-glass/glass-search'
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { notebookApi } from '@/lib/ipc'
 import type { GlobalSearchHit, Page } from '@/lib/types'
 import { cn } from '@/lib/utils'
+import { FloatingGlassPanel } from './GlassSurface'
 import { PageIcon } from './PageIcon'
 
 export interface GlobalSearchModalProps {
@@ -26,9 +22,25 @@ export interface GlobalSearchModalProps {
   glassEnabled: boolean
   pages: Page[]
   resolvedTheme: 'light' | 'dark'
+  maxSnapshots?: number
+  retentionDays?: number
+  beforeSearch?: () => Promise<boolean>
   onClose: () => void
   onSelectHit: (pageId: string, blockId?: string | null) => void
   onQuickAction: (action: 'new_page' | 'toggle_theme' | 'settings' | 'trash' | 'snapshots') => void
+}
+
+type SearchLayerFilter = 'all' | 'pages' | 'content' | 'commands'
+
+interface PaletteEntry {
+  key: string
+  category: 'pages' | 'content' | 'commands'
+  categoryLabel: string
+  label: string
+  description: string
+  icon: ReactNode
+  badge?: string | null
+  run: () => void
 }
 
 export function GlobalSearchModal({
@@ -36,282 +48,425 @@ export function GlobalSearchModal({
   glassEnabled,
   pages,
   resolvedTheme,
+  maxSnapshots = 20,
+  retentionDays = 30,
+  beforeSearch,
   onClose,
   onSelectHit,
   onQuickAction,
 }: GlobalSearchModalProps) {
-  // Fallback state for pure CSS mode
-  const [fallbackQuery, setFallbackQuery] = useState('')
-  const [fallbackHits, setFallbackHits] = useState<GlobalSearchHit[]>([])
+  const [query, setQuery] = useState('')
+  const [layer, setLayer] = useState<SearchLayerFilter>('all')
+  const [remoteHits, setRemoteHits] = useState<GlobalSearchHit[]>([])
+  const [searching, setSearching] = useState(false)
   const [selectedIdx, setSelectedIdx] = useState(0)
-  const fallbackInputRef = useRef<HTMLInputElement>(null)
+  const dialogRef = useRef<HTMLDivElement>(null)
+  const inputRef = useRef<HTMLInputElement>(null)
+  const optionRefs = useRef<Array<HTMLButtonElement | null>>([])
+  const beforeSearchRef = useRef(beforeSearch)
+  beforeSearchRef.current = beforeSearch
+  const searchSeqRef = useRef(0)
 
   useEffect(() => {
     if (!open) {
-      setFallbackQuery('')
-      setFallbackHits([])
+      searchSeqRef.current += 1
+      setQuery('')
+      setLayer('all')
+      setRemoteHits([])
+      setSearching(false)
       setSelectedIdx(0)
       return
     }
+    void beforeSearchRef.current?.().catch(() => false)
+    const timer = window.setTimeout(() => {
+      inputRef.current?.focus()
+    }, 20)
+    return () => window.clearTimeout(timer)
+  }, [open])
+
+  useEffect(() => {
+    if (!open) return
     const onKey = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || e.isComposing || e.keyCode === 229) return
       if (e.key === 'Escape') {
         e.preventDefault()
+        if (query) {
+          setQuery('')
+          return
+        }
+        if (layer !== 'all') {
+          setLayer('all')
+          return
+        }
         onClose()
+        return
+      }
+      if (e.key === 'Tab') {
+        const container = dialogRef.current
+        if (!container) return
+        const focusable = Array.from(
+          container.querySelectorAll<HTMLElement>(
+            'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
+          )
+        ).filter((el) => el.offsetParent !== null || el.getClientRects().length > 0)
+        if (focusable.length === 0) return
+        const first = focusable[0]
+        const last = focusable[focusable.length - 1]
+        const active = document.activeElement as HTMLElement | null
+        if (e.shiftKey) {
+          if (!active || active === first || !container.contains(active)) {
+            e.preventDefault()
+            last.focus()
+          }
+        } else if (!active || active === last || !container.contains(active)) {
+          e.preventDefault()
+          first.focus()
+        }
       }
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [open, onClose])
+  }, [open, query, layer, onClose])
 
-  // Auto focus GlassSearch's inner input when mounted
   useEffect(() => {
     if (!open) return
-    const timer = window.setTimeout(() => {
-      if (glassEnabled) {
-        const input = document.querySelector<HTMLInputElement>(
-          '[data-nb-global-search] input'
-        )
-        input?.focus()
-      } else {
-        fallbackInputRef.current?.focus()
-      }
-    }, 30)
-    return () => window.clearTimeout(timer)
-  }, [open, glassEnabled])
-
-  // Fallback async search when glass is disabled
-  useEffect(() => {
-    if (!open || glassEnabled) return
-    let active = true
-    const q = fallbackQuery.trim()
-    if (!q) {
-      setFallbackHits(
-        pages.slice(0, 12).map((p) => ({
-          page_id: p.id,
-          page_name: p.name,
-          page_path: p.name,
-          block_id: null,
-          block_type: null,
-          snippet: `ID: ${p.id}`,
-        }))
-      )
-      setSelectedIdx(0)
+    const q = query.trim()
+    if (!q || layer === 'pages' || layer === 'commands') {
+      searchSeqRef.current += 1
+      setRemoteHits([])
+      setSearching(false)
       return
     }
-    void notebookApi.searchGlobal(q, 24).then((res) => {
-      if (active) {
-        setFallbackHits(res)
-        setSelectedIdx(0)
-      }
-    })
+    const seq = ++searchSeqRef.current
+    setSearching(true)
+    const timer = window.setTimeout(() => {
+      void notebookApi
+        .searchGlobal(q, 24)
+        .then((res) => {
+          if (seq !== searchSeqRef.current) return
+          setRemoteHits(res)
+          setSelectedIdx(0)
+        })
+        .catch(() => {
+          if (seq !== searchSeqRef.current) return
+          setRemoteHits([])
+        })
+        .finally(() => {
+          if (seq === searchSeqRef.current) setSearching(false)
+        })
+    }, 150)
     return () => {
-      active = false
+      window.clearTimeout(timer)
     }
-  }, [open, glassEnabled, fallbackQuery, pages])
+  }, [open, query, layer])
 
-  const layers = useMemo<GlassSearchLayer[]>(() => {
-    const pageItems: GlassSearchItem[] = pages.map((p) => ({
-      value: `page:${p.id}`,
-      label: p.name,
-      description: p.id,
-      keywords: [p.id, p.name],
-      icon: <PageIcon icon={p.icon} size={16} />,
-    }))
+  const entries = useMemo<PaletteEntry[]>(() => {
+    const q = query.trim().toLowerCase()
+    const list: PaletteEntry[] = []
 
-    const commandItems: GlassSearchItem[] = [
-      {
-        value: 'cmd:new_page',
-        label: '新建笔记页面',
-        description: '在当前分组创建一篇新笔记',
-        keywords: ['new', 'create', '新建', '页面'],
-        icon: <Plus className="size-4" />,
-      },
-      {
-        value: 'cmd:toggle_theme',
-        label: resolvedTheme === 'dark' ? '切换为浅色主题' : '切换为深色主题',
-        description: '立即切换阅读外观模式',
-        keywords: ['theme', 'dark', 'light', '主题', '暗黑'],
-        icon: resolvedTheme === 'dark' ? <Sun className="size-4" /> : <Moon className="size-4" />,
-      },
-      {
-        value: 'cmd:snapshots',
-        label: '查看当前页历史快照',
-        description: '回滚至最近 20 条历史版本',
-        keywords: ['history', 'snapshot', '历史', '快照', '回滚'],
-        icon: <History className="size-4" />,
-      },
-      {
-        value: 'cmd:settings',
-        label: '打开偏好设置',
-        description: '排版、字体、公式缩放、平滑光标与快捷键',
-        keywords: ['settings', 'config', '设置', '字体', '光标'],
-        icon: <Settings className="size-4" />,
-      },
-      {
-        value: 'cmd:trash',
-        label: '打开回收站',
-        description: '恢复 30 天内软删除的页面或分组',
-        keywords: ['trash', 'delete', '回收站'],
-        icon: <Trash2 className="size-4" />,
-      },
-    ]
+    const showPages = layer === 'all' || layer === 'pages'
+    const showContent = layer === 'all' || layer === 'content'
+    const showCommands = layer === 'all' || layer === 'commands'
 
-    return [
-      {
-        value: 'pages',
-        label: '页面',
-        icon: <FileText className="size-4" />,
-        items: pageItems,
-      },
-      {
-        value: 'content',
-        label: '正文与公式',
-        icon: <Search className="size-4" />,
-        search: async (query, signal) => {
-          const hits = await notebookApi.searchGlobal(query, 24)
-          if (signal.aborted) return []
-          return hits.map((hit, idx) => ({
-            value: `hit:${hit.page_id}::${hit.block_id ?? ''}::${idx}`,
-            label: hit.page_name,
-            description: hit.snippet || hit.page_path,
-            keywords: [hit.page_name, hit.page_path, hit.snippet],
-            icon: <FileText className="size-4 opacity-70" />,
-          }))
+    if (showPages) {
+      const matchedPages = pages
+        .filter((p) => !q || p.name.toLowerCase().includes(q) || p.id.toLowerCase().includes(q))
+        .slice(0, q ? 12 : 8)
+      for (const p of matchedPages) {
+        list.push({
+          key: `page:${p.id}`,
+          category: 'pages',
+          categoryLabel: '页面',
+          label: p.name,
+          description: `ID: ${p.id}`,
+          icon: <PageIcon icon={p.icon} size={16} />,
+          run: () => {
+            onSelectHit(p.id, null)
+            onClose()
+          },
+        })
+      }
+    }
+
+    if (showContent && q) {
+      for (let i = 0; i < remoteHits.length; i++) {
+        const hit = remoteHits[i]
+        list.push({
+          key: `hit:${hit.page_id}:${hit.block_id ?? 'root'}:${i}`,
+          category: 'content',
+          categoryLabel: '正文与公式',
+          label: hit.page_name,
+          description: hit.snippet || hit.page_path,
+          badge: hit.block_type,
+          icon: <FileText className="size-4 opacity-70" />,
+          run: () => {
+            onSelectHit(hit.page_id, hit.block_id)
+            onClose()
+          },
+        })
+      }
+    }
+
+    if (showCommands) {
+      const commands: Array<{
+        id: 'new_page' | 'toggle_theme' | 'snapshots' | 'settings' | 'trash'
+        label: string
+        description: string
+        keywords: string
+        icon: ReactNode
+      }> = [
+        {
+          id: 'new_page',
+          label: '新建笔记页面',
+          description: '在当前分组创建一篇新笔记',
+          keywords: 'new create 新建 页面',
+          icon: <Plus className="size-4" />,
         },
-      },
-      {
-        value: 'commands',
-        label: '指令',
-        icon: <Sparkles className="size-4" />,
-        items: commandItems,
-      },
-    ]
-  }, [pages, resolvedTheme])
+        {
+          id: 'toggle_theme',
+          label: resolvedTheme === 'dark' ? '切换为浅色主题' : '切换为深色主题',
+          description: '立即切换阅读外观模式',
+          keywords: 'theme dark light 主题 暗黑 浅色',
+          icon: resolvedTheme === 'dark' ? <Sun className="size-4" /> : <Moon className="size-4" />,
+        },
+        {
+          id: 'snapshots',
+          label: '查看当前页历史快照',
+          description: `回滚至最近 ${maxSnapshots} 条历史版本`,
+          keywords: 'history snapshot 历史 快照 回滚',
+          icon: <History className="size-4" />,
+        },
+        {
+          id: 'settings',
+          label: '打开偏好设置',
+          description: '排版、字体、公式缩放、平滑光标与快捷键',
+          keywords: 'settings config 设置 字体 光标 快捷键',
+          icon: <Settings className="size-4" />,
+        },
+        {
+          id: 'trash',
+          label: '打开回收站',
+          description: `恢复 ${retentionDays} 天内软删除的页面或分组`,
+          keywords: 'trash delete 回收站 删除',
+          icon: <Trash2 className="size-4" />,
+        },
+      ]
+      for (const cmd of commands) {
+        const hay = `${cmd.label} ${cmd.description} ${cmd.keywords}`.toLowerCase()
+        if (!q || hay.includes(q)) {
+          list.push({
+            key: `cmd:${cmd.id}`,
+            category: 'commands',
+            categoryLabel: '指令',
+            label: cmd.label,
+            description: cmd.description,
+            icon: cmd.icon,
+            run: () => {
+              onClose()
+              onQuickAction(cmd.id)
+            },
+          })
+        }
+      }
+    }
+
+    return list
+  }, [pages, remoteHits, query, layer, resolvedTheme, maxSnapshots, retentionDays, onSelectHit, onClose, onQuickAction])
+
+  useEffect(() => {
+    setSelectedIdx((prev) => {
+      if (entries.length === 0) return 0
+      return Math.max(0, Math.min(prev, entries.length - 1))
+    })
+  }, [entries.length])
+
+  useEffect(() => {
+    if (!open || entries.length === 0) return
+    optionRefs.current[selectedIdx]?.scrollIntoView({ block: 'nearest' })
+  }, [open, selectedIdx, entries.length])
 
   if (!open) return null
 
-  const handleGlassAction = (item: GlassSearchItem) => {
-    if (item.value.startsWith('page:')) {
-      onSelectHit(item.value.slice(5), null)
-      onClose()
-      return
-    }
-    if (item.value.startsWith('hit:')) {
-      const [pageId, blockId] = item.value.slice(4).split('::')
-      if (pageId) {
-        onSelectHit(pageId, blockId || null)
-      }
-      onClose()
-      return
-    }
-    if (item.value.startsWith('cmd:')) {
-      const act = item.value.slice(4) as
-        | 'new_page'
-        | 'toggle_theme'
-        | 'settings'
-        | 'trash'
-        | 'snapshots'
-      onClose()
-      onQuickAction(act)
-    }
-  }
+  const layerTabs: Array<{ id: SearchLayerFilter; label: string; icon?: ReactNode }> = [
+    { id: 'all', label: '全部' },
+    { id: 'pages', label: '页面', icon: <FileText className="size-3" /> },
+    { id: 'content', label: '正文与公式', icon: <Search className="size-3" /> },
+    { id: 'commands', label: '指令', icon: <Sparkles className="size-3" /> },
+  ]
+
+  const paletteContent = (
+    <>
+      <div className="flex items-center gap-2.5 border-b border-black/8 px-4 py-3 dark:border-white/10">
+        <Search className="size-4 shrink-0 text-[var(--nb-muted)]" />
+        <input
+          ref={inputRef}
+          value={query}
+          onChange={(e) => {
+            setQuery(e.target.value)
+            setSelectedIdx(0)
+          }}
+          onKeyDown={(e) => {
+            if (e.nativeEvent.isComposing || e.keyCode === 229) return
+            if (e.key === 'ArrowDown') {
+              e.preventDefault()
+              setSelectedIdx((i) => (entries.length === 0 ? 0 : Math.min(entries.length - 1, i + 1)))
+            } else if (e.key === 'ArrowUp') {
+              e.preventDefault()
+              setSelectedIdx((i) => Math.max(0, i - 1))
+            } else if (e.key === 'Enter' && entries[selectedIdx]) {
+              e.preventDefault()
+              entries[selectedIdx].run()
+            } else if (e.key === 'Escape') {
+              e.preventDefault()
+              e.stopPropagation()
+              if (query) setQuery('')
+              else if (layer !== 'all') setLayer('all')
+              else onClose()
+            }
+          }}
+          aria-label="搜索笔记与指令"
+          placeholder="搜索页面名、正文、代码块、LaTeX 公式或快捷指令…"
+          className="min-w-0 flex-1 bg-transparent text-sm text-[var(--nb-text)] outline-none placeholder:text-[var(--nb-muted)]"
+        />
+        {query && (
+          <button
+            type="button"
+            aria-label="清空搜索内容"
+            onClick={() => {
+              setQuery('')
+              inputRef.current?.focus()
+            }}
+            className="flex h-6 w-6 shrink-0 cursor-pointer items-center justify-center rounded-full text-[11px] text-[var(--nb-muted)] hover:bg-black/8 hover:text-[var(--nb-text)] dark:hover:bg-white/10"
+          >
+            ✕
+          </button>
+        )}
+        <button
+          type="button"
+          aria-label="关闭全局搜索"
+          title="关闭 (Esc)"
+          onClick={onClose}
+          className="flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-full text-[var(--nb-muted)] hover:bg-black/8 hover:text-[var(--nb-text)] dark:hover:bg-white/10"
+        >
+          <X className="size-4" />
+        </button>
+      </div>
+
+      <div className="flex flex-wrap items-center gap-1.5 border-b border-black/6 px-3.5 py-2 dark:border-white/8">
+        {layerTabs.map((item) => {
+          const active = layer === item.id
+          return (
+            <button
+              key={item.id}
+              type="button"
+              onClick={() => {
+                setLayer(item.id)
+                setSelectedIdx(0)
+                inputRef.current?.focus()
+              }}
+              className={cn(
+                'inline-flex cursor-pointer items-center gap-1 rounded-full px-2.5 py-1 text-[11.5px] font-medium transition-colors',
+                active
+                  ? 'bg-[var(--nb-accent-soft)] text-[var(--nb-accent-text)]'
+                  : 'text-[var(--nb-muted)] hover:bg-black/[0.05] hover:text-[var(--nb-text)] dark:hover:bg-white/[0.08]'
+              )}
+            >
+              {item.icon}
+              <span>{item.label}</span>
+            </button>
+          )
+        })}
+        {searching && (
+          <span className="ml-auto text-[11px] text-[var(--nb-muted)]">正在检索正文…</span>
+        )}
+      </div>
+
+      <div role="listbox" aria-label="搜索结果" className="nb-scroll max-h-80 overflow-y-auto p-1.5">
+        {entries.length === 0 ? (
+          <div className="py-10 text-center text-xs text-[var(--nb-muted)]">
+            未找到匹配的笔记、公式片段或指令
+          </div>
+        ) : (
+          entries.map((entry, idx) => (
+            <button
+              key={entry.key}
+              ref={(el) => {
+                optionRefs.current[idx] = el
+              }}
+              role="option"
+              aria-selected={idx === selectedIdx}
+              type="button"
+              onMouseEnter={() => setSelectedIdx(idx)}
+              onClick={entry.run}
+              className={cn(
+                'flex w-full cursor-pointer items-center gap-2.5 rounded-xl px-3 py-2 text-left transition-colors',
+                idx === selectedIdx
+                  ? 'bg-[var(--nb-accent-soft)] text-[var(--nb-text)]'
+                  : 'hover:bg-black/[0.04] dark:hover:bg-white/[0.06]'
+              )}
+            >
+              <span className="flex size-7 shrink-0 items-center justify-center rounded-lg bg-black/[0.05] text-[var(--nb-text-secondary)] dark:bg-white/[0.08]">
+                {entry.icon}
+              </span>
+              <span className="min-w-0 flex-1">
+                <span className="flex items-center justify-between gap-2">
+                  <span className="truncate text-[13.5px] font-medium text-[var(--nb-text)]">
+                    {entry.label}
+                  </span>
+                  <span className="flex shrink-0 items-center gap-1.5">
+                    {entry.badge && (
+                      <span className="rounded bg-black/[0.06] px-1.5 py-0.5 font-mono text-[10px] text-[var(--nb-muted)] dark:bg-white/[0.08]">
+                        {entry.badge}
+                      </span>
+                    )}
+                    <span className="text-[11px] text-[var(--nb-muted)]">
+                      {entry.categoryLabel}
+                    </span>
+                  </span>
+                </span>
+                <span className="block truncate text-xs text-[var(--nb-muted)]">
+                  {entry.description}
+                </span>
+              </span>
+            </button>
+          ))
+        )}
+      </div>
+
+      <div className="flex items-center justify-between border-t border-black/8 bg-black/[0.03] px-4 py-2 text-[11.5px] text-[var(--nb-muted)] dark:border-white/10 dark:bg-white/[0.04]">
+        <span>↑↓ 选择 · Enter 跳转（自动展开所在折叠块）</span>
+        <span>{query ? 'Esc 清空' : 'Esc 关闭'}</span>
+      </div>
+    </>
+  )
 
   return (
     <div
       data-nb-global-search=""
-      className="fixed inset-0 z-50 flex items-start justify-center bg-black/28 px-4 pt-[13vh] backdrop-blur-[2px]"
+      role="dialog"
+      aria-modal="true"
+      aria-label="全局搜索"
+      className="fixed inset-0 z-[80] flex items-start justify-center bg-black/35 px-4 pt-[12vh] backdrop-blur-[3px]"
       onMouseDown={(e) => {
         if (e.target === e.currentTarget) onClose()
       }}
     >
-      {glassEnabled ? (
-        <div className="w-full max-w-xl">
-          <GlassSearch
-            layers={layers}
-            label="全局搜索"
-            placeholder="搜索页面名、正文、代码块或 LaTeX 公式…"
-            arrive
-            tempo="quick"
-            layersAfter={500}
-            empty="未找到匹配的笔记或公式片段"
-            onAction={handleGlassAction}
-            className="w-full"
-          />
-          <div className="mt-2.5 flex items-center justify-between px-3 text-[11.5px] text-white/80 drop-shadow-sm">
-            <span>↑↓ 选择 · Enter 跳转（自动展开所在折叠块）</span>
-            <span>Esc 关闭</span>
+      <div ref={dialogRef} className="w-full max-w-xl">
+        {glassEnabled ? (
+          <FloatingGlassPanel
+            glassEnabled={true}
+            tint={0.94}
+            blur={20}
+            className="w-full overflow-hidden rounded-3xl text-[var(--nb-text)] shadow-2xl"
+          >
+            {paletteContent}
+          </FloatingGlassPanel>
+        ) : (
+          <div className="w-full overflow-hidden rounded-2xl border border-[var(--nb-border)] bg-[var(--nb-bg)] text-[var(--nb-text)] shadow-2xl">
+            {paletteContent}
           </div>
-        </div>
-      ) : (
-        <div className="w-full max-w-xl overflow-hidden rounded-2xl border border-[var(--nb-border)] bg-[var(--nb-bg)] text-[var(--nb-text)] shadow-2xl">
-          <div className="flex items-center gap-2.5 border-b border-[var(--nb-border)] px-4 py-3">
-            <Search className="size-4 text-[var(--nb-muted)]" />
-            <input
-              ref={fallbackInputRef}
-              value={fallbackQuery}
-              onChange={(e) => setFallbackQuery(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === 'ArrowDown') {
-                  e.preventDefault()
-                  setSelectedIdx((i) => Math.min(fallbackHits.length - 1, i + 1))
-                } else if (e.key === 'ArrowUp') {
-                  e.preventDefault()
-                  setSelectedIdx((i) => Math.max(0, i - 1))
-                } else if (e.key === 'Enter' && fallbackHits[selectedIdx]) {
-                  e.preventDefault()
-                  const hit = fallbackHits[selectedIdx]
-                  onSelectHit(hit.page_id, hit.block_id)
-                  onClose()
-                }
-              }}
-              placeholder="搜索页面名、正文、代码块或 LaTeX 公式…"
-              className="flex-1 bg-transparent text-sm text-[var(--nb-text)] outline-none placeholder:text-[var(--nb-muted)]"
-            />
-            <button
-              type="button"
-              onClick={onClose}
-              className="flex h-6 w-6 cursor-pointer items-center justify-center rounded-md text-[var(--nb-muted)] hover:bg-[var(--nb-surface-hover)]"
-            >
-              <X className="size-4" />
-            </button>
-          </div>
-          <div className="nb-scroll max-h-80 overflow-y-auto p-1.5">
-            {fallbackHits.length === 0 ? (
-              <div className="py-10 text-center text-xs text-[var(--nb-muted)]">
-                未找到匹配的笔记或公式片段
-              </div>
-            ) : (
-              fallbackHits.map((hit, idx) => (
-                <button
-                  key={`${hit.page_id}-${hit.block_id ?? 'root'}-${idx}`}
-                  type="button"
-                  onMouseEnter={() => setSelectedIdx(idx)}
-                  onClick={() => {
-                    onSelectHit(hit.page_id, hit.block_id)
-                    onClose()
-                  }}
-                  className={cn(
-                    'flex w-full cursor-pointer flex-col gap-0.5 rounded-xl px-3 py-2 text-left transition-colors',
-                    idx === selectedIdx
-                      ? 'bg-[var(--nb-accent-soft)] text-[var(--nb-text)]'
-                      : 'hover:bg-[var(--nb-surface-hover)]'
-                  )}
-                >
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="truncate text-[13.5px] font-medium">{hit.page_name}</span>
-                    {hit.block_type && (
-                      <span className="shrink-0 rounded bg-[var(--nb-surface)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--nb-muted)]">
-                        {hit.block_type}
-                      </span>
-                    )}
-                  </div>
-                  <span className="truncate text-xs text-[var(--nb-muted)]">{hit.snippet}</span>
-                </button>
-              ))
-            )}
-          </div>
-        </div>
-      )}
+        )}
+      </div>
     </div>
   )
 }

@@ -220,8 +220,9 @@ pub fn import_notion(
         let md_text = String::from_utf8_lossy(raw_bytes);
         let base_dir = parent_dir(md_path).to_string();
         let mut resolver = |raw_href: &str| -> Option<String> {
-            let decoded = percent_decode_path(raw_href);
-            let cleaned_ref = decoded.split('#').next().unwrap_or(&decoded).trim();
+            let no_frag = raw_href.split('#').next().unwrap_or(raw_href);
+            let decoded = percent_decode_path(no_frag);
+            let cleaned_ref = decoded.trim();
             let candidate_rel = resolve_relative_posix(&base_dir, cleaned_ref);
             let file_key = asset_files
                 .get(&candidate_rel.to_ascii_lowercase())
@@ -671,8 +672,9 @@ pub(crate) fn rewrite_internal_links(
     title_to_page: &HashMap<String, (String, String)>,
 ) {
     let lookup_target = |raw_target: &str| -> Option<(String, String)> {
-        let decoded = percent_decode_path(raw_target);
-        let no_frag = decoded.split('#').next().unwrap_or(&decoded).trim();
+        let no_frag_raw = raw_target.split('#').next().unwrap_or(raw_target);
+        let decoded = percent_decode_path(no_frag_raw);
+        let no_frag = decoded.trim();
         if no_frag.is_empty() {
             return None;
         }

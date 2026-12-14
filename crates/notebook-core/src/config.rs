@@ -245,6 +245,9 @@ pub struct AppConfig {
 impl AppConfig {
     /// Clamp out-of-range numeric preferences to safe engineering bounds.
     pub fn sanitize(&mut self) {
+        if !self.appearance.math_scale.is_finite() {
+            self.appearance.math_scale = AppearanceConfig::default().math_scale;
+        }
         self.appearance.math_scale = self.appearance.math_scale.clamp(0.7, 1.8);
         self.appearance.font_size = self.appearance.font_size.clamp(12, 28);
         self.appearance.code_font_size = self.appearance.code_font_size.clamp(11, 24);
@@ -252,6 +255,13 @@ impl AppConfig {
 
         self.block_colors.sanitize();
 
+        let editor_defaults = EditorConfig::default();
+        if !self.editor.smooth_caret_speed.is_finite() {
+            self.editor.smooth_caret_speed = editor_defaults.smooth_caret_speed;
+        }
+        if !self.editor.smooth_caret_width.is_finite() {
+            self.editor.smooth_caret_width = editor_defaults.smooth_caret_width;
+        }
         self.editor.smooth_caret_speed = self.editor.smooth_caret_speed.clamp(1.0, 10.0);
         self.editor.smooth_caret_width = self.editor.smooth_caret_width.clamp(1.0, 4.0);
         if self.editor.tab_size != 2 && self.editor.tab_size != 4 {
@@ -263,6 +273,10 @@ impl AppConfig {
         self.advanced.manual_snapshot_interval_sec =
             self.advanced.manual_snapshot_interval_sec.min(31_536_000);
         self.advanced.trash_retention_days = self.advanced.trash_retention_days.clamp(1, 365);
+        self.advanced.html_default_aspect_ratio =
+            crate::html_template::validate_aspect_ratio(&self.advanced.html_default_aspect_ratio)
+                .map(|(_, _, norm)| norm)
+                .unwrap_or_else(|_| AdvancedConfig::default().html_default_aspect_ratio);
         self.advanced.html_default_width_pct = self.advanced.html_default_width_pct.clamp(20, 100);
         self.advanced.html_default_viewport_height_pct = self
             .advanced
@@ -318,7 +332,17 @@ pub fn save_config(path: &Path, config: &AppConfig) -> CoreResult<()> {
         .parent()
         .map(|p| p.join(&tmp_name))
         .unwrap_or_else(|| Path::new(&tmp_name).to_path_buf());
-    if let Err(err) = fs::write(&tmp_path, json) {
+    let write_res = (|| -> std::io::Result<()> {
+        use std::io::Write;
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
+        f.write_all(json.as_bytes())?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
         let _ = fs::remove_file(&tmp_path);
         return Err(err.into());
     }

@@ -72,9 +72,13 @@ function sanitizeInlineContent(content: unknown, fallbackPlainText?: string): JS
         out.push({
           type: 'inlineMath',
           attrs: { latex: String(node.attrs?.latex ?? '') },
+          ...(Array.isArray(node.marks) && node.marks.length > 0 ? { marks: node.marks } : {}),
         })
       } else if (node.type === 'hardBreak') {
-        out.push({ type: 'hardBreak' })
+        out.push({
+          type: 'hardBreak',
+          ...(Array.isArray(node.marks) && node.marks.length > 0 ? { marks: node.marks } : {}),
+        })
       }
     }
     return out
@@ -597,7 +601,11 @@ function serializeNodeToBlock(
       const extraChildren: Block[] = []
       let plainParts: string[] = []
 
-      if (firstChild && firstChild.type.name === 'paragraph') {
+      if (
+        firstChild &&
+        firstChild.type.name === 'paragraph' &&
+        (firstChild.content.size > 0 || node.childCount === 1)
+      ) {
         inlineContent = (firstChild.toJSON() as JSONContent).content ?? []
         plainParts.push(extractInlinePlainText(firstChild))
         for (let i = 1; i < node.childCount; i++) {

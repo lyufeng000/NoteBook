@@ -1,5 +1,5 @@
 import katex from 'katex'
-import { Download, Keyboard, Paintbrush, Palette, RefreshCw, RotateCcw, Sliders } from 'lucide-react'
+import { Download, Keyboard, Paintbrush, Palette, RefreshCw, RotateCcw, Sliders, X } from 'lucide-react'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { RangeSlider } from '@/components/liquid-glass/controls/RangeSlider'
 import { Switch } from '@/components/liquid-glass/controls/Switch'
@@ -17,6 +17,7 @@ import {
   findShortcutConflict,
   formatShortcutDisplay,
   isModifierKey,
+  isReservedSystemShortcut,
 } from '@/lib/shortcuts'
 import {
   DEFAULT_APP_CONFIG,
@@ -135,6 +136,10 @@ export function SettingsDialog({
     const handleKeyDown = (e: KeyboardEvent) => {
       e.preventDefault()
       e.stopPropagation()
+      if (e.isComposing || e.keyCode === 229 || e.key === 'Process' || e.key === 'Dead' || e.key === 'Unidentified') {
+        setShortcutError('请切换至英文输入法后再录制快捷键')
+        return
+      }
       if (e.key === 'Escape') {
         setRecordingKey(null)
         setShortcutError(null)
@@ -145,6 +150,12 @@ export function SettingsDialog({
       if (!combo) {
         setShortcutError(
           '请使用 Ctrl、Alt 或 Meta 组合键；Shift 单独修饰普通字符无效。F1–F24 可直接设置。'
+        )
+        return
+      }
+      if (isReservedSystemShortcut(combo)) {
+        setShortcutError(
+          `快捷键 ${formatShortcutDisplay(combo)} 为系统或编辑器保留快捷键，不能覆盖绑定`
         )
         return
       }
@@ -165,6 +176,15 @@ export function SettingsDialog({
     window.addEventListener('keydown', handleKeyDown, { capture: true })
     return () => window.removeEventListener('keydown', handleKeyDown, { capture: true })
   }, [recordingKey, config, onChangeConfig])
+
+  const clearShortcut = (key: keyof ShortcutConfig) => {
+    onChangeConfig({
+      ...config,
+      shortcuts: { ...config.shortcuts, [key]: '' },
+    })
+    setShortcutError(null)
+    if (recordingKey === key) setRecordingKey(null)
+  }
 
   const restoreShortcut = (key: keyof ShortcutConfig) => {
     const fallback = DEFAULT_APP_CONFIG.shortcuts[key]
@@ -288,7 +308,11 @@ export function SettingsDialog({
           glassEnabled={glassEnabled}
           aria-label="设置分组"
           value={tab}
-          onValueChange={setTab}
+          onValueChange={(next) => {
+            setRecordingKey(null)
+            setShortcutError(null)
+            setTab(next)
+          }}
           options={[
             { value: 'appearance', label: '外观与排版', icon: <Palette className="size-3.5" /> },
             { value: 'colors', label: '重点颜色', icon: <Paintbrush className="size-3.5" /> },
@@ -602,10 +626,22 @@ export function SettingsDialog({
                     <div className="text-[11.5px] text-[var(--nb-muted)]">{item.desc}</div>
                   </div>
                   <div className="flex shrink-0 items-center gap-1.5">
+                    {current && !isRecording && (
+                      <button
+                        type="button"
+                        title="清空快捷键"
+                        aria-label={`清空${item.label}快捷键`}
+                        onClick={() => clearShortcut(item.key)}
+                        className="flex h-7 w-7 cursor-pointer items-center justify-center rounded-md text-[var(--nb-muted)] hover:bg-black/8 hover:text-[var(--nb-text)] dark:hover:bg-white/10"
+                      >
+                        <X className="size-3.5" />
+                      </button>
+                    )}
                     {isCustom && !isRecording && (
                       <button
                         type="button"
                         title="恢复该项默认快捷键"
+                        aria-label={`恢复${item.label}默认快捷键`}
                         onClick={() => restoreShortcut(item.key)}
                         className="flex h-7 w-7 cursor-pointer items-center justify-center rounded-md text-[var(--nb-muted)] hover:bg-black/8 hover:text-[var(--nb-text)] dark:hover:bg-white/10"
                       >
@@ -717,6 +753,7 @@ export function SettingsDialog({
                     pendingLabel="正在更新…"
                     successLabel="即将重启"
                     errorLabel="重试更新"
+                    resetAfter={2500}
                     disabled={updateInstalling}
                     onAction={onInstallUpdate}
                     className="bg-blue-600 text-white"
@@ -1112,7 +1149,7 @@ function SettingToggleRow({
   return (
     <SettingRow label={label} desc={desc}>
       {glassEnabled ? (
-        <Switch checked={checked} onChange={onChange} label="" size="sm" theme={theme} />
+        <Switch checked={checked} onChange={onChange} label="" ariaLabel={label} size="sm" theme={theme} />
       ) : (
         <button
           type="button"

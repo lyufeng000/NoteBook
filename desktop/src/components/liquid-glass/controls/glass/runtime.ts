@@ -448,13 +448,16 @@ async function createRuntime() {
   }
 
   const views = new Set<View>()
-  const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)')
+  const isReducedMotion = () =>
+    window.matchMedia('(prefers-reduced-motion: reduce)').matches ||
+    document.documentElement.classList.contains('nb-reduced-motion')
+  let disposed = false
 
   // The loop runs only while a control moves, a view is dirty or the cursor light changes;
   // at rest it stops completely, and whatever can change a control wakes it.
   let raf = 0
   const wake = () => {
-    if (!raf) raf = requestAnimationFrame(tick)
+    if (!raf && !disposed && views.size > 0) raf = requestAnimationFrame(tick)
   }
 
   // A lost context takes the program and every texture with it. When it comes back they are
@@ -487,16 +490,18 @@ async function createRuntime() {
   })
   // Theme switches anywhere re-render every view.
   const themeChanged = () => {
+    if (views.size === 0) return
     views.forEach((v) => (v.dirty = true))
     wake()
   }
-  new MutationObserver(themeChanged).observe(document.documentElement, {
+  const moTheme = new MutationObserver(themeChanged)
+  moTheme.observe(document.documentElement, {
     attributes: true,
     attributeFilter: ['data-theme'],
     subtree: true,
   })
-  // class="dark" is only watched on <html> (a subtree class watch would fire on every re-render).
-  new MutationObserver(themeChanged).observe(document.documentElement, { attributes: true, attributeFilter: ['class'] })
+  const moClass = new MutationObserver(themeChanged)
+  moClass.observe(document.documentElement, { attributes: true, attributeFilter: ['class'] })
 
   function resizeLayers(v: View, spec: GlassViewSpec) {
     const dpr = Math.min(window.devicePixelRatio || 1, 2)
@@ -517,62 +522,53 @@ async function createRuntime() {
   // Cursor light, shared by every view. `mix` fades in on the first move and out when the
   // pointer leaves the window, so touch-only or idle pages keep the original fixed lighting.
   const pointer = { x: 0, y: 0, active: false, moved: false, mix: 0 }
-  window.addEventListener(
-    'pointermove',
-    (e) => {
-      pointer.x = e.clientX
-      pointer.y = e.clientY
-      pointer.active = true
-      pointer.moved = true
-      wake()
-    },
-    { passive: true },
-  )
-  // Scrolling moves the controls under a still cursor.
-  window.addEventListener(
-    'scroll',
-    () => {
-      pointer.moved = true
-      wake()
-    },
-    { passive: true, capture: true },
-  )
-  document.documentElement.addEventListener('pointerleave', () => {
+  const onPointerMoveBase = (e: PointerEvent) => {
+    if (views.size === 0) return
+    pointer.x = e.clientX
+    pointer.y = e.clientY
+    pointer.active = true
+    pointer.moved = true
+    wake()
+  }
+  window.addEventListener('pointermove', onPointerMoveBase, { passive: true })
+
+  const onScrollBase = () => {
+    if (views.size === 0) return
+    pointer.moved = true
+    wake()
+  }
+  window.addEventListener('scroll', onScrollBase, { passive: true, capture: true })
+
+  const onPointerLeaveBase = () => {
+    if (views.size === 0) return
     pointer.active = false
     pointer.moved = true
     wake()
-  })
-  // A control answers a press by writing to the refs its `step` reads, and tells no one:
-  // any press or release on the page starts the loop, which stops again if nothing moved.
+  }
+  document.documentElement.addEventListener('pointerleave', onPointerLeaveBase)
+
   for (const type of ['pointerdown', 'pointerup', 'pointercancel', 'pointerout'] as const) {
     window.addEventListener(type, wake, { passive: true, capture: true })
   }
 
-  // Pointer light (LIGHT in engine.ts), as the kit's own engine does it: a held pointer (or
-  // Space / Enter on the focused control) lights the glass where the press landed, and the light
-  // stays at that point of the glass until it lets go. It follows nothing.
   const beam = { x: 0, y: 0, over: null as EventTarget | null, id: -1 }
-  window.addEventListener(
-    'pointermove',
-    (e) => {
-      if (!LIGHT.on || e.pointerId !== beam.id) return
-      beam.x = e.clientX
-      beam.y = e.clientY
-      beam.over = e.target
-    },
-    { passive: true, capture: true },
-  )
-  window.addEventListener(
-    'pointerdown',
-    (e) => {
-      if (!LIGHT.on || e.button !== 0 || HANDED_ON.has(e)) return
-      beam.x = e.clientX
-      beam.y = e.clientY
-      beam.over = e.target
-      beam.id = e.pointerId
-    },
-    { passive: true, capture: true },
-  )
+  const onLightMove = (e: PointerEvent) => {
+    if (views.size === 0 || !LIGHT.on || e.pointerId !== beam.id) return
+    beam.x = e.clientX
+    beam.y = e.clientY
+    beam.over = e.target
+  }
+  window.addEventListener('pointermove', onLightMove, { passive: true, capture: true })
+
+  const onLightDown = (e: PointerEvent) => {
+    if (views.size === 0 || !LIGHT.on || e.button !== 0 || HANDED_ON.has(e)) return
+    beam.x = e.clientX
+    beam.y = e.clientY
+    beam.over = e.target
+    beam.id = e.pointerId
+  }
+  window.addEventListener('pointerdown', onLightDown, { passive: true, capture: true })
+
   const lift = (e: PointerEvent) => {
     if (e.pointerId !== beam.id) return
     beam.id = -1
@@ -581,7 +577,7 @@ async function createRuntime() {
   window.addEventListener('pointerup', lift, { passive: true, capture: true })
   window.addEventListener('pointercancel', lift, { passive: true, capture: true })
   const key = (e: KeyboardEvent) => {
-    if (e.key !== ' ' && e.key !== 'Enter') return
+    if (views.size === 0 || (e.key !== ' ' && e.key !== 'Enter')) return
     const down = e.type === 'keydown'
     if (down && (!LIGHT.on || e.repeat)) return
     const focused = document.activeElement
@@ -595,14 +591,12 @@ async function createRuntime() {
   }
   window.addEventListener('keydown', key, true)
   window.addEventListener('keyup', key, true)
-  window.addEventListener(
-    'focusout',
-    () => {
-      for (const v of views) v.light.key = false
-      wake()
-    },
-    true,
-  )
+  const onFocusOut = () => {
+    if (views.size === 0) return
+    for (const v of views) v.light.key = false
+    wake()
+  }
+  window.addEventListener('focusout', onFocusOut, true)
 
   /** Works out and advances a view's pointer light. `changed`: it must be drawn again; `moving`: it still changes. */
   function pointerLight(v: View, spec: GlassViewSpec, dt: number, still: boolean) {
@@ -789,19 +783,20 @@ async function createRuntime() {
     raf = 0
     const dt = last ? Math.min((now - last) / 1000, 1 / 30) : 1 / 60
     last = now
-    const mixTarget = pointer.active ? 1 : 0
+    const reduced = isReducedMotion()
+    const mixTarget = pointer.active && !reduced ? 1 : 0
     const mixBefore = pointer.mix
-    pointer.mix = reducedMotion.matches ? mixTarget : pointer.mix + (mixTarget - pointer.mix) * Math.min(1, dt * 6)
+    pointer.mix = reduced ? mixTarget : pointer.mix + (mixTarget - pointer.mix) * Math.min(1, dt * 6)
     if (Math.abs(pointer.mix - mixTarget) < 0.002) pointer.mix = mixTarget
     const relight = pointer.moved || pointer.mix !== mixBefore
     pointer.moved = false
     let running = pointer.mix !== mixTarget
     for (const v of views) {
       const spec = v.spec()
-      const moving = spec.step?.(dt, reducedMotion.matches) ?? false
+      const moving = spec.step?.(dt, reduced) ?? false
       if (moving) running = true
       if (!v.visible) continue
-      const lit = pointerLight(v, spec, dt, reducedMotion.matches)
+      const lit = pointerLight(v, spec, dt, reduced)
       if (lit.moving) running = true
       if (moving || v.dirty || spec.alwaysRender) {
         const refresh = v.dirty
@@ -866,6 +861,35 @@ async function createRuntime() {
         },
       }
     },
+    disposeAll: () => {
+      disposed = true
+      if (raf) {
+        cancelAnimationFrame(raf)
+        raf = 0
+      }
+      io.disconnect()
+      moTheme.disconnect()
+      moClass.disconnect()
+      window.removeEventListener('pointermove', onPointerMoveBase)
+      window.removeEventListener('scroll', onScrollBase, true)
+      document.documentElement.removeEventListener('pointerleave', onPointerLeaveBase)
+      for (const type of ['pointerdown', 'pointerup', 'pointercancel', 'pointerout'] as const) {
+        window.removeEventListener(type, wake, true)
+      }
+      window.removeEventListener('pointermove', onLightMove, true)
+      window.removeEventListener('pointerdown', onLightDown, true)
+      window.removeEventListener('pointerup', lift, true)
+      window.removeEventListener('pointercancel', lift, true)
+      window.removeEventListener('keydown', key, true)
+      window.removeEventListener('keyup', key, true)
+      window.removeEventListener('focusout', onFocusOut, true)
+      for (const v of views) {
+        gl.deleteTexture(v.bgTex)
+        gl.deleteTexture(v.fgTex)
+      }
+      views.clear()
+      gl.getExtension('WEBGL_lose_context')?.loseContext()
+    },
   }
 }
 
@@ -875,4 +899,12 @@ let runtime: ReturnType<typeof createRuntime> | null = null
 export function getGlassRuntime() {
   runtime ??= createRuntime()
   return runtime
+}
+
+export function disposeGlassRuntime() {
+  const current = runtime
+  if (current) {
+    runtime = null
+    void current.then((inst) => inst.disposeAll()).catch(() => {})
+  }
 }

@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -131,6 +131,7 @@ pub struct TrashItemDto {
     pub parent_id: Option<String>,
     pub deleted_at: i64,
     pub expires_at: i64,
+    pub child_page_count: usize,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -248,18 +249,40 @@ fn map_err(err: CoreError) -> String {
     format!("[{}] {}", payload.code, payload.message)
 }
 
-fn with_store<T>(
-    state: &AppState,
-    f: impl FnOnce(&mut NotebookStore) -> Result<T, String>,
+async fn run_store<T: Send + 'static>(
+    state: &State<'_, AppState>,
+    f: impl FnOnce(&AppState, &mut NotebookStore) -> Result<T, String> + Send + 'static,
 ) -> Result<T, String> {
-    let mut guard = state
-        .store
-        .lock()
-        .map_err(|_| "[INTERNAL_ERROR] Store mutex poisoned".to_string())?;
-    let store = guard
-        .as_mut()
-        .ok_or_else(|| "[STORE_CLOSED] Database store is already closed".to_string())?;
-    f(store)
+    let cloned = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut guard = cloned
+            .store
+            .lock()
+            .map_err(|_| "[INTERNAL_ERROR] Store mutex poisoned".to_string())?;
+        let store = guard
+            .as_mut()
+            .ok_or_else(|| "[STORE_CLOSED] Database store is already closed".to_string())?;
+        f(&cloned, store)
+    })
+    .await
+    .map_err(|e| format!("[INTERNAL_ERROR] Worker task panicked: {e}"))?
+}
+
+fn same_canonical_or_parent_path(a: &Path, b: &Path) -> bool {
+    if let (Ok(ca), Ok(cb)) = (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        return ca == cb;
+    }
+    if let (Some(ap), Some(af), Ok(cb)) = (a.parent(), a.file_name(), std::fs::canonicalize(b)) {
+        let ap_resolved = if ap.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            ap
+        };
+        if let Ok(cap) = std::fs::canonicalize(ap_resolved) {
+            return cap.join(af) == cb;
+        }
+    }
+    false
 }
 
 fn core_block_to_dto(block: &CoreBlock, loaded_children: Option<Vec<BlockDto>>) -> BlockDto {
@@ -331,26 +354,31 @@ pub(crate) fn build_block_tree(
     fn assemble(
         parent_key: &Option<String>,
         by_parent: &HashMap<Option<String>, Vec<CoreBlock>>,
+        visited: &mut HashSet<String>,
     ) -> Vec<BlockDto> {
         let Some(siblings) = by_parent.get(parent_key) else {
             return Vec::new();
         };
         siblings
             .iter()
-            .map(|b| {
+            .filter_map(|b| {
+                if !visited.insert(b.id.clone()) {
+                    return None;
+                }
                 let child_key = Some(b.id.clone());
                 let loaded_children = if by_parent.contains_key(&child_key) {
-                    Some(assemble(&child_key, by_parent))
+                    Some(assemble(&child_key, by_parent, visited))
                 } else {
                     None
                 };
-                core_block_to_dto(b, loaded_children)
+                Some(core_block_to_dto(b, loaded_children))
             })
             .collect()
     }
 
     let root_key = root_parent_id.map(str::to_string);
-    assemble(&root_key, &by_parent)
+    let mut visited = HashSet::new();
+    assemble(&root_key, &by_parent, &mut visited)
 }
 
 fn is_lazy_unloaded_placeholder(block: &BlockDto) -> bool {
@@ -445,6 +473,13 @@ pub(crate) fn flatten_blocks_with_lazy_preserve(
             // `notebook-core` recomputes accurate `has_children` and `child_count` on read.
             if let Some(obj) = props_val.as_object_mut() {
                 obj.remove("has_children");
+                if node.children.is_some() {
+                    // Caller explicitly supplied authoritative children (including empty `[]`);
+                    // never resurrect deleted disk children under a newly emptied collapsed toggle.
+                    obj.insert("preserve_unloaded_children".to_string(), Value::Bool(false));
+                    obj.insert("has_children".to_string(), Value::Bool(false));
+                    obj.remove("children_count");
+                }
             }
 
             let props_json =
@@ -515,17 +550,18 @@ fn file_path_to_string(fp: FilePath) -> Option<String> {
 // ============================================================================
 
 #[tauri::command]
-pub fn get_workspace_tree(state: State<'_, AppState>) -> Result<WorkspaceTreeDto, String> {
-    with_store(&state, |store| {
+pub async fn get_workspace_tree(state: State<'_, AppState>) -> Result<WorkspaceTreeDto, String> {
+    run_store(&state, |_state, store| {
         let groups = store.list_groups(false).map_err(map_err)?;
         let pages = store.list_pages(false).map_err(map_err)?;
         Ok(WorkspaceTreeDto { groups, pages })
     })
+    .await
 }
 
 #[tauri::command(rename_all = "snake_case")]
-pub fn create_group(state: State<'_, AppState>, name: String) -> Result<Group, String> {
-    with_store(&state, |store| {
+pub async fn create_group(state: State<'_, AppState>, name: String) -> Result<Group, String> {
+    run_store(&state, move |_state, store| {
         store
             .create_group(CreateGroupInput {
                 name,
@@ -533,17 +569,18 @@ pub fn create_group(state: State<'_, AppState>, name: String) -> Result<Group, S
             })
             .map_err(map_err)
     })
+    .await
 }
 
 #[tauri::command(rename_all = "snake_case")]
-pub fn update_group(
+pub async fn update_group(
     state: State<'_, AppState>,
     id: String,
     name: Option<String>,
     collapsed: Option<bool>,
     sort_order: Option<f64>,
 ) -> Result<Group, String> {
-    with_store(&state, |store| {
+    run_store(&state, move |_state, store| {
         store
             .update_group(
                 &id,
@@ -555,19 +592,21 @@ pub fn update_group(
             )
             .map_err(map_err)
     })
+    .await
 }
 
 #[tauri::command(rename_all = "snake_case")]
-pub fn delete_group(state: State<'_, AppState>, id: String) -> Result<(), String> {
-    with_store(&state, |store| {
+pub async fn delete_group(state: State<'_, AppState>, id: String) -> Result<(), String> {
+    run_store(&state, move |state, store| {
         store.soft_delete_group(&id).map_err(map_err)?;
         state.sync_watcher_baseline(store);
         Ok(())
     })
+    .await
 }
 
 #[tauri::command(rename_all = "snake_case")]
-pub fn create_page(
+pub async fn create_page(
     state: State<'_, AppState>,
     name: String,
     group_id: String,
@@ -575,7 +614,7 @@ pub fn create_page(
     icon: Option<String>,
     full_width: Option<bool>,
 ) -> Result<Page, String> {
-    with_store(&state, |store| {
+    run_store(&state, move |state, store| {
         let page = store
             .create_page(CreatePageInput {
                 name,
@@ -589,17 +628,19 @@ pub fn create_page(
         state.record_page_state(&page.id, page.version, page.updated_at);
         Ok(page)
     })
+    .await
 }
 
 #[tauri::command(rename_all = "snake_case")]
-pub fn get_page(
+pub async fn get_page(
     state: State<'_, AppState>,
     page_id: String,
     lazy_collapsed: Option<bool>,
 ) -> Result<PageDetailDto, String> {
-    with_store(&state, |store| {
+    run_store(&state, move |_state, store| {
         build_page_detail(store, &page_id, lazy_collapsed.unwrap_or(true))
     })
+    .await
 }
 
 /// Apply a page metadata update and optional move through one atomic core transaction.
@@ -652,7 +693,7 @@ fn apply_update_page(store: &mut NotebookStore, params: UpdatePageParams) -> Res
 }
 
 #[tauri::command]
-pub fn update_page(state: State<'_, AppState>, request: Request<'_>) -> Result<Page, String> {
+pub async fn update_page(state: State<'_, AppState>, request: Request<'_>) -> Result<Page, String> {
     let params: UpdatePageParams = match request.body() {
         InvokeBody::Json(val) => serde_json::from_value(val.clone())
             .map_err(|e| format!("[VALIDATION_ERROR] Invalid update_page payload: {e}"))?,
@@ -661,22 +702,27 @@ pub fn update_page(state: State<'_, AppState>, request: Request<'_>) -> Result<P
         }
     };
 
-    with_store(&state, |store| {
+    run_store(&state, move |state, store| {
+        let moved = params.group_id.is_some() || params.parent_id.is_some();
         let page = apply_update_page(store, params)?;
         state.record_page_state(&page.id, page.version, page.updated_at);
+        if moved {
+            state.sync_watcher_baseline(store);
+        }
         Ok(page)
     })
+    .await
 }
 
 #[tauri::command(rename_all = "snake_case")]
-pub fn move_page(
+pub async fn move_page(
     state: State<'_, AppState>,
     id: String,
     target_group_id: String,
     target_parent_id: Option<String>,
     target_sort_order: f64,
 ) -> Result<Page, String> {
-    with_store(&state, |store| {
+    run_store(&state, move |state, store| {
         let page = store
             .move_page(MovePageInput {
                 page_id: id,
@@ -688,16 +734,18 @@ pub fn move_page(
         state.sync_watcher_baseline(store);
         Ok(page)
     })
+    .await
 }
 
 #[tauri::command(rename_all = "snake_case")]
-pub fn delete_page(state: State<'_, AppState>, id: String) -> Result<(), String> {
-    with_store(&state, |store| {
+pub async fn delete_page(state: State<'_, AppState>, id: String) -> Result<(), String> {
+    run_store(&state, move |state, store| {
         store.soft_delete_page(&id).map_err(map_err)?;
         state.remove_page_state(&id);
         state.sync_watcher_baseline(store);
         Ok(())
     })
+    .await
 }
 
 // ============================================================================
@@ -705,28 +753,29 @@ pub fn delete_page(state: State<'_, AppState>, id: String) -> Result<(), String>
 // ============================================================================
 
 #[tauri::command(rename_all = "snake_case")]
-pub fn get_child_blocks(
+pub async fn get_child_blocks(
     state: State<'_, AppState>,
     page_id: String,
     parent_block_id: String,
 ) -> Result<Vec<BlockDto>, String> {
-    with_store(&state, |store| {
+    run_store(&state, move |_state, store| {
         let flat = store
             .get_block_children(&page_id, &parent_block_id, true)
             .map_err(map_err)?;
         Ok(build_block_tree(flat, Some(&parent_block_id)))
     })
+    .await
 }
 
 #[tauri::command(rename_all = "snake_case")]
-pub fn save_page_blocks(
+pub async fn save_page_blocks(
     state: State<'_, AppState>,
     page_id: String,
     expected_version: i64,
     blocks: Vec<BlockDto>,
     source: Option<String>,
 ) -> Result<SaveBlocksResultDto, String> {
-    with_store(&state, |store| {
+    run_store(&state, move |state, store| {
         // Load existing blocks so any collapsed blocks that haven't been lazily expanded yet
         // preserve their persisted child subtrees instead of getting truncated.
         let existing_flat = store.get_page_blocks(&page_id).map_err(map_err)?;
@@ -757,6 +806,7 @@ pub fn save_page_blocks(
             updated_at: result.updated_at,
         })
     })
+    .await
 }
 
 // ============================================================================
@@ -764,12 +814,12 @@ pub fn save_page_blocks(
 // ============================================================================
 
 #[tauri::command(rename_all = "snake_case")]
-pub fn search_global(
+pub async fn search_global(
     state: State<'_, AppState>,
     query: String,
     limit: Option<usize>,
 ) -> Result<Vec<GlobalSearchHitDto>, String> {
-    with_store(&state, |store| {
+    run_store(&state, move |_state, store| {
         let hits = store
             .search_global(
                 &query,
@@ -794,15 +844,16 @@ pub fn search_global(
             })
             .collect())
     })
+    .await
 }
 
 #[tauri::command(rename_all = "snake_case")]
-pub fn search_in_page(
+pub async fn search_in_page(
     state: State<'_, AppState>,
     page_id: String,
     query: String,
 ) -> Result<Vec<PageFindMatchDto>, String> {
-    with_store(&state, |store| {
+    run_store(&state, move |_state, store| {
         let res = store
             .search_in_page(&page_id, &query, false)
             .map_err(map_err)?;
@@ -825,6 +876,7 @@ pub fn search_in_page(
             })
             .collect())
     })
+    .await
 }
 
 // ============================================================================
@@ -832,13 +884,19 @@ pub fn search_in_page(
 // ============================================================================
 
 #[tauri::command(rename_all = "snake_case")]
-pub fn upload_asset(
+pub async fn upload_asset(
     state: State<'_, AppState>,
     filename: String,
     mime: String,
     bytes: Vec<u8>,
 ) -> Result<AssetUploadResultDto, String> {
-    with_store(&state, |store| {
+    if bytes.len() > notebook_core::repo::assets::MAX_ASSET_BYTES {
+        return Err(format!(
+            "[VALIDATION_ERROR] 附件大小超过 {} MiB 上限",
+            notebook_core::repo::assets::MAX_ASSET_BYTES / (1024 * 1024)
+        ));
+    }
+    run_store(&state, move |_state, store| {
         let meta = store
             .put_asset(&bytes, &mime, Some(&filename))
             .map_err(map_err)?;
@@ -851,14 +909,15 @@ pub fn upload_asset(
             url,
         })
     })
+    .await
 }
 
 #[tauri::command(rename_all = "snake_case")]
-pub fn list_snapshots(
+pub async fn list_snapshots(
     state: State<'_, AppState>,
     page_id: String,
 ) -> Result<Vec<PageSnapshotDto>, String> {
-    with_store(&state, |store| {
+    run_store(&state, move |_state, store| {
         let snaps = store.list_snapshots(&page_id).map_err(map_err)?;
         Ok(snaps
             .into_iter()
@@ -876,15 +935,16 @@ pub fn list_snapshots(
             })
             .collect())
     })
+    .await
 }
 
 #[tauri::command(rename_all = "snake_case")]
-pub fn create_snapshot(
+pub async fn create_snapshot(
     state: State<'_, AppState>,
     page_id: String,
     note: Option<String>,
 ) -> Result<PageSnapshotDto, String> {
-    with_store(&state, |store| {
+    run_store(&state, move |_state, store| {
         let block_count = store.get_page_blocks(&page_id).map(|b| b.len()).ok();
         let snap = store
             .create_snapshot(&page_id, SnapshotSource::Manual, note.as_deref())
@@ -902,15 +962,16 @@ pub fn create_snapshot(
             block_count,
         })
     })
+    .await
 }
 
 #[tauri::command(rename_all = "snake_case")]
-pub fn restore_snapshot(
+pub async fn restore_snapshot(
     state: State<'_, AppState>,
     page_id: String,
     snapshot_id: String,
 ) -> Result<PageDetailDto, String> {
-    with_store(&state, |store| {
+    run_store(&state, move |state, store| {
         let _ = store
             .rollback_snapshot(&page_id, &snapshot_id)
             .map_err(map_err)?;
@@ -918,11 +979,12 @@ pub fn restore_snapshot(
         state.record_page_state(&detail.page.id, detail.page.version, detail.page.updated_at);
         Ok(detail)
     })
+    .await
 }
 
 #[tauri::command]
-pub fn list_trash(state: State<'_, AppState>) -> Result<Vec<TrashItemDto>, String> {
-    with_store(&state, |store| {
+pub async fn list_trash(state: State<'_, AppState>) -> Result<Vec<TrashItemDto>, String> {
+    run_store(&state, |_state, store| {
         let items = store.list_trash().map_err(map_err)?;
         Ok(items
             .into_iter()
@@ -937,18 +999,20 @@ pub fn list_trash(state: State<'_, AppState>) -> Result<Vec<TrashItemDto>, Strin
                 parent_id: item.parent_id,
                 deleted_at: item.deleted_at,
                 expires_at: item.expires_at,
+                child_page_count: item.child_page_count,
             })
             .collect())
     })
+    .await
 }
 
 #[tauri::command(rename_all = "snake_case")]
-pub fn restore_trash_item(
+pub async fn restore_trash_item(
     state: State<'_, AppState>,
     kind: String,
     id: String,
 ) -> Result<(), String> {
-    with_store(&state, |store| {
+    run_store(&state, move |state, store| {
         match kind.as_str() {
             "group" => {
                 store.restore_group(&id).map_err(map_err)?;
@@ -965,15 +1029,16 @@ pub fn restore_trash_item(
         state.sync_watcher_baseline(store);
         Ok(())
     })
+    .await
 }
 
 #[tauri::command(rename_all = "snake_case")]
-pub fn purge_trash_item(
+pub async fn purge_trash_item(
     state: State<'_, AppState>,
     kind: String,
     id: String,
 ) -> Result<(), String> {
-    with_store(&state, |store| match kind.as_str() {
+    run_store(&state, move |_state, store| match kind.as_str() {
         "group" => {
             store.permanently_delete_group(&id).map_err(map_err)?;
             Ok(())
@@ -986,17 +1051,20 @@ pub fn purge_trash_item(
             "[VALIDATION_ERROR] Unsupported trash item kind: {other}"
         )),
     })
+    .await
 }
 
 #[tauri::command]
-pub fn empty_trash(state: State<'_, AppState>) -> Result<EmptyTrashDto, String> {
-    with_store(&state, |store| {
+pub async fn empty_trash(state: State<'_, AppState>) -> Result<EmptyTrashDto, String> {
+    run_store(&state, |state, store| {
         let res = store.empty_trash(None).map_err(map_err)?;
+        state.sync_watcher_baseline(store);
         Ok(EmptyTrashDto {
             purged_count: res.purged_groups + res.purged_pages,
             freed_bytes: res.gc.map(|g| g.reclaimed_bytes.max(0) as u64),
         })
     })
+    .await
 }
 
 // ============================================================================
@@ -1004,32 +1072,51 @@ pub fn empty_trash(state: State<'_, AppState>) -> Result<EmptyTrashDto, String> 
 // ============================================================================
 
 #[tauri::command]
-pub fn get_config(state: State<'_, AppState>) -> Result<AppConfig, String> {
-    with_store(&state, |store| Ok(store.config().clone()))
+pub async fn get_config(state: State<'_, AppState>) -> Result<AppConfig, String> {
+    run_store(&state, |state, store| {
+        let cfg = store.reload_config().map_err(map_err)?;
+        state.set_hot_reload_enabled(cfg.advanced.hot_reload_enabled);
+        Ok(cfg)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn reload_config(app: AppHandle, state: State<'_, AppState>) -> Result<AppConfig, String> {
+    let cfg = run_store(&state, |state, store| {
+        let cfg = store.reload_config().map_err(map_err)?;
+        state.set_hot_reload_enabled(cfg.advanced.hot_reload_enabled);
+        Ok(cfg)
+    })
+    .await?;
+    let _ = crate::apply_window_theme(&app, cfg.appearance.theme);
+    Ok(cfg)
 }
 
 #[tauri::command(rename_all = "snake_case")]
-pub fn update_config(
+pub async fn update_config(
     app: AppHandle,
     state: State<'_, AppState>,
     config: AppConfig,
 ) -> Result<AppConfig, String> {
-    let saved = with_store(&state, |store| {
+    let saved = run_store(&state, move |state, store| {
         let saved = store.save_config(config).map_err(map_err)?;
         state.set_hot_reload_enabled(saved.advanced.hot_reload_enabled);
         Ok(saved)
-    })?;
+    })
+    .await?;
     let _ = crate::apply_window_theme(&app, saved.appearance.theme);
     Ok(saved)
 }
 
 #[tauri::command]
-pub fn reset_config(app: AppHandle, state: State<'_, AppState>) -> Result<AppConfig, String> {
-    let cfg = with_store(&state, |store| {
+pub async fn reset_config(app: AppHandle, state: State<'_, AppState>) -> Result<AppConfig, String> {
+    let cfg = run_store(&state, |state, store| {
         let cfg = store.reset_config().map_err(map_err)?;
         state.set_hot_reload_enabled(cfg.advanced.hot_reload_enabled);
         Ok(cfg)
-    })?;
+    })
+    .await?;
     let _ = crate::apply_window_theme(&app, cfg.appearance.theme);
     Ok(cfg)
 }
@@ -1040,16 +1127,18 @@ pub fn set_window_theme(app: AppHandle, theme: ThemeMode) -> Result<(), String> 
 }
 
 #[tauri::command]
-pub fn list_system_fonts() -> Result<Vec<String>, String> {
-    Ok(fonts::list_installed_fonts())
+pub async fn list_system_fonts() -> Result<Vec<String>, String> {
+    tauri::async_runtime::spawn_blocking(fonts::list_installed_fonts)
+        .await
+        .map_err(|e| format!("[FONT_ERROR] {e}"))
 }
 
 #[tauri::command(rename_all = "snake_case")]
-pub fn generate_html_template(
+pub async fn generate_html_template(
     state: State<'_, AppState>,
     req: HtmlTemplateRequestDto,
 ) -> Result<String, String> {
-    with_store(&state, |store| {
+    run_store(&state, move |_state, store| {
         let mut core_req = store.default_html_template_request();
         if let Some(title) = req.title {
             core_req.title = Some(title);
@@ -1086,6 +1175,7 @@ pub fn generate_html_template(
         let output = store.generate_html_template(&core_req).map_err(map_err)?;
         Ok(output.html)
     })
+    .await
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -1169,13 +1259,28 @@ fn execute_export_notebook(
     store: &NotebookStore,
     req: &ExportRequestDto,
 ) -> Result<TransferResultDto, String> {
-    let dest = req
+    let dest_raw = req
         .output_path
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
         .ok_or_else(|| "[VALIDATION_ERROR] 请先选择导出路径".to_string())?;
+    if dest_raw.contains('\0') {
+        return Err("[VALIDATION_ERROR] 导出路径包含非法字符".to_string());
+    }
+    let dest = PathBuf::from(dest_raw);
+    if let Some(current_db) = store.db().path() {
+        if same_canonical_or_parent_path(&dest, current_db) {
+            return Err("[VALIDATION_ERROR] 导出路径不能覆盖当前正在使用的笔记库文件".to_string());
+        }
+    }
+    if req.format == "markdown" {
+        if dest.exists() && !dest.is_dir() {
+            return Err("[VALIDATION_ERROR] Markdown 导出目标必须是目录路径".to_string());
+        }
+    } else if dest.is_dir() {
+        return Err("[VALIDATION_ERROR] 该导出格式需要文件路径，不能选择文件夹".to_string());
+    }
 
     let root_id = req
         .root_page_id
@@ -1266,8 +1371,14 @@ fn execute_import_notebook(
     req: &ImportRequestDto,
 ) -> Result<TransferResultDto, String> {
     let source = req.source_path.trim();
-    if source.is_empty() || !Path::new(source).exists() {
+    if source.is_empty() || source.contains('\0') || !Path::new(source).exists() {
         return Err(format!("[VALIDATION_ERROR] 导入源路径不存在: {source}"));
+    }
+    let source_path = Path::new(source);
+    if let Some(current_db) = store.db().path() {
+        if same_canonical_or_parent_path(source_path, current_db) {
+            return Err("[VALIDATION_ERROR] 不能将当前打开的笔记库导入自身".to_string());
+        }
     }
 
     let opts = ImportOptions {
@@ -1317,23 +1428,24 @@ fn execute_import_notebook(
 }
 
 #[tauri::command(rename_all = "snake_case")]
-pub fn export_notebook(
+pub async fn export_notebook(
     state: State<'_, AppState>,
     req: ExportRequestDto,
 ) -> Result<TransferResultDto, String> {
-    with_store(&state, |store| execute_export_notebook(store, &req))
+    run_store(&state, move |_state, store| execute_export_notebook(store, &req)).await
 }
 
 #[tauri::command(rename_all = "snake_case")]
-pub fn import_notebook(
+pub async fn import_notebook(
     state: State<'_, AppState>,
     req: ImportRequestDto,
 ) -> Result<TransferResultDto, String> {
-    with_store(&state, |store| {
+    run_store(&state, move |state, store| {
         let res = execute_import_notebook(store, &req)?;
         state.sync_watcher_baseline(store);
         Ok(res)
     })
+    .await
 }
 
 #[tauri::command]
@@ -1427,11 +1539,39 @@ fn emit_update_progress(
     );
 }
 
+struct UpdateInstallGuard {
+    flag: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Drop for UpdateInstallGuard {
+    fn drop(&mut self) {
+        self.flag.store(false, Ordering::Release);
+    }
+}
+
 #[tauri::command]
 pub async fn install_update(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    if state
+        .update_installing
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return Err("[UPDATE_BUSY] 已有更新任务正在进行中，请稍候".to_string());
+    }
+    let _guard = UpdateInstallGuard {
+        flag: Arc::clone(&state.update_installing),
+    };
+
     emit_update_progress(&app, 0, None, "checking", Some("正在检查最新更新…".into()));
 
-    let updater = app.updater().map_err(|err| {
+    #[allow(unused_mut)]
+    let mut updater_builder = app.updater_builder();
+    #[cfg(target_os = "windows")]
+    {
+        updater_builder =
+            updater_builder.installer_arg(format!("/D={}", state.paths.base_dir().display()));
+    }
+    let updater = updater_builder.build().map_err(|err| {
         let msg = format!("[UPDATE_ERROR] 无法初始化更新器: {err}");
         emit_update_progress(&app, 0, None, "error", Some(msg.clone()));
         msg
@@ -1518,14 +1658,22 @@ pub async fn install_update(app: AppHandle, state: State<'_, AppState>) -> Resul
         Some("正在安装新版本并重启 NoteBook…".into()),
     );
 
-    if let Err(err) = update.install(&bytes) {
+    let install_res = tauri::async_runtime::spawn_blocking(move || update.install(&bytes))
+        .await
+        .map_err(|e| format!("更新安装任务异常中断: {e}"));
+
+    if let Err(err) = match install_res {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(e)) => Err(e.to_string()),
+        Err(e) => Err(e),
+    } {
         // The renderer still has live IPC handles to this AppState: reopen the portable store and
         // restart the watcher before reporting the failure so the running app stays usable.
         let app_for_recovery = app.clone();
         let recovery = state.recover_after_failed_shutdown(move |store, enabled| {
             crate::watcher::DbWatcher::start(app_for_recovery, store, enabled)
         });
-        let msg = format_install_failure(&err.to_string(), &recovery);
+        let msg = format_install_failure(&err, &recovery);
         emit_update_progress(&app, final_done, final_total, "error", Some(msg.clone()));
         return Err(msg);
     }
@@ -1946,5 +2094,75 @@ mod tests {
         assert!(unrecovered.contains("disk full"));
         assert!(unrecovered.contains("恢复当前会话失败"));
         assert!(unrecovered.contains("db locked"));
+    }
+
+    #[test]
+    fn explicit_empty_children_in_save_does_not_resurrect_unloaded_subtree() {
+        let mut store = NotebookStore::open_in_memory().unwrap();
+        let g = store
+            .create_group(CreateGroupInput {
+                name: "G".into(),
+                sort_order: None,
+            })
+            .unwrap();
+        let p = mk_page(&mut store, &g.id, "P");
+        store
+            .save_page_blocks(SavePageBlocksInput {
+                page_id: p.id.clone(),
+                expected_version: p.version,
+                source: SnapshotSource::Manual,
+                snapshot_note: None,
+                force_snapshot: None,
+                blocks: vec![
+                    BlockUpsertInput {
+                        id: Some("bk_tog".into()),
+                        parent_block_id: None,
+                        block_type: "toggle".into(),
+                        sort_order: 1000.0,
+                        props_json: r#"{"collapsed":true}"#.into(),
+                        content_json: r#"[{"type":"text","text":"Parent"}]"#.into(),
+                        plain_text: None,
+                    },
+                    BlockUpsertInput {
+                        id: Some("bk_kid".into()),
+                        parent_block_id: Some("bk_tog".into()),
+                        block_type: "paragraph".into(),
+                        sort_order: 1000.0,
+                        props_json: "{}".into(),
+                        content_json: r#"[{"type":"text","text":"Child"}]"#.into(),
+                        plain_text: None,
+                    },
+                ],
+            })
+            .unwrap();
+
+        let existing = store.get_page_blocks(&p.id).unwrap();
+        // Frontend explicitly sends `children: Some(vec![])` after user clears the toggle's body.
+        let incoming = vec![BlockDto {
+            id: "bk_tog".into(),
+            page_id: p.id.clone(),
+            parent_block_id: None,
+            block_type: "toggle".into(),
+            sort_order: 1000.0,
+            props: serde_json::json!({ "collapsed": true }),
+            content: serde_json::json!([{"type": "text", "text": "Parent"}]),
+            plain_text: "Parent".into(),
+            updated_at: 2,
+            children: Some(Vec::new()),
+            children_count: Some(0),
+        }];
+        let flat = flatten_blocks_with_lazy_preserve(&incoming, &existing);
+        let ver = store.get_page(&p.id).unwrap().version;
+        let saved = store
+            .save_page_blocks(SavePageBlocksInput {
+                page_id: p.id.clone(),
+                expected_version: ver,
+                source: SnapshotSource::Manual,
+                snapshot_note: None,
+                force_snapshot: None,
+                blocks: flat,
+            })
+            .unwrap();
+        assert_eq!(saved.saved_count, 1, "cleared child must not be resurrected");
     }
 }

@@ -47,6 +47,19 @@ export function PageFindBar({
     return () => window.clearTimeout(timer)
   }, [open, focusSignal])
 
+  useEffect(() => {
+    if (!open) return
+    const onWindowKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || e.isComposing || e.keyCode === 229) return
+      if (e.key === 'Escape') {
+        e.preventDefault()
+        onClose()
+      }
+    }
+    window.addEventListener('keydown', onWindowKeyDown)
+    return () => window.removeEventListener('keydown', onWindowKeyDown)
+  }, [open, onClose])
+
   if (!open) return null
 
   const activeMatch = activeIndex >= 0 && activeIndex < matches.length ? matches[activeIndex] : null
@@ -62,25 +75,19 @@ export function PageFindBar({
   return (
     <div
       ref={containerRef}
-      className="pointer-events-none absolute top-14 right-5 z-30 flex flex-col items-end gap-1.5"
+      className="relative z-[45] flex shrink-0 flex-col items-end gap-1.5 border-b border-[var(--nb-border)] bg-[var(--nb-bg)]/95 px-3 py-1.5 backdrop-blur-md"
     >
-      <div className="pointer-events-auto flex items-center gap-2">
+      <div className="flex w-full flex-wrap items-center justify-end gap-2">
         <AdaptiveGlassInput
           glassEnabled={glassEnabled}
           size="sm"
           start={<Search className="size-3.5" />}
-          end={
-            countText ? (
-              <span className="shrink-0 font-mono text-[11px] tabular-nums opacity-70">
-                {countText}
-              </span>
-            ) : undefined
-          }
           clearable
           clearLabel="清空查找"
           value={query}
           onValueChange={(val) => onQueryChange(val)}
           onKeyDown={(e) => {
+            if (e.nativeEvent.isComposing || e.keyCode === 229) return
             if (e.key === 'Escape') {
               e.preventDefault()
               onClose()
@@ -91,8 +98,17 @@ export function PageFindBar({
             }
           }}
           placeholder="页内查找（自动穿透折叠块）…"
-          className="w-72"
+          className="w-full max-w-[280px] min-w-[160px] flex-1 sm:w-64 sm:flex-initial"
         />
+
+        {countText && (
+          <span
+            aria-live="polite"
+            className="shrink-0 whitespace-nowrap rounded-full bg-black/[0.04] px-2 py-0.5 font-mono text-[11.5px] tabular-nums text-[var(--nb-muted)] dark:bg-white/[0.08]"
+          >
+            {countText}
+          </span>
+        )}
 
         <AdaptiveGlassButtonGroup
           glassEnabled={glassEnabled}
@@ -131,7 +147,7 @@ export function PageFindBar({
       </div>
 
       {piercedFold && (
-        <div className="pointer-events-auto flex items-center gap-1.5 rounded-full border border-[var(--nb-accent)]/25 bg-[var(--nb-accent-soft)] px-2.5 py-0.5 text-[11px] font-medium text-[var(--nb-accent-text)] backdrop-blur-md">
+        <div className="flex items-center gap-1.5 rounded-full border border-[var(--nb-accent)]/25 bg-[var(--nb-accent-soft)] px-2.5 py-0.5 text-[11px] font-medium text-[var(--nb-accent-text)] backdrop-blur-md">
           <CornerDownRight className="size-3 shrink-0" />
           <span>已自动展开折叠块以定位匹配项</span>
         </div>

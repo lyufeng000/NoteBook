@@ -272,9 +272,13 @@ pub enum PageAction {
         #[arg(long)]
         icon: Option<String>,
 
-        /// Enable full-width reading layout
-        #[arg(long)]
+        /// Enable full-width reading layout (defaults to `appearance.default_full_width` in config)
+        #[arg(long, conflicts_with = "standard_width")]
         full_width: bool,
+
+        /// Force standard reading width regardless of config default
+        #[arg(long, conflicts_with = "full_width")]
+        standard_width: bool,
 
         /// Initial page body from a Markdown file (local attachments must resolve inside this file's parent directory)
         #[arg(long, conflicts_with = "markdown")]

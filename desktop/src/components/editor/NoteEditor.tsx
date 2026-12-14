@@ -30,7 +30,12 @@ import type {
   TocItem,
 } from '@/lib/types'
 import { generateShortId } from '@/lib/utils'
-import { EditorContextProvider, type EditorViewportSize } from './EditorContext'
+import {
+  EditorContextProvider,
+  EditorLoadingProvider,
+  EditorTocProvider,
+  type EditorViewportSize,
+} from './EditorContext'
 import {
   blocksToTipTapDoc,
   extractTocItemsFromDoc,
@@ -85,6 +90,7 @@ export const NoteEditor = forwardRef<NoteEditorHandle, NoteEditorProps>(function
     activeFindMatch = null,
     onSaveBlocks,
     onSaved,
+    onConflictChange,
     onLoadChildBlocks,
     onUploadAsset,
     onGenerateHtmlTemplate,
@@ -118,6 +124,8 @@ export const NoteEditor = forwardRef<NoteEditorHandle, NoteEditorProps>(function
   const saveTimerRef = useRef<number | null>(null)
   const suppressSaveRef = useRef(false)
   const lastTocSigRef = useRef('')
+  const findHighlightSeqRef = useRef(0)
+  const pendingExternalBlocksRef = useRef<{ pageId: string; version: number; blocks: typeof blocks } | null>(null)
 
   const configRef = useRef(config)
   configRef.current = config
@@ -125,6 +133,8 @@ export const NoteEditor = forwardRef<NoteEditorHandle, NoteEditorProps>(function
   onSaveBlocksRef.current = onSaveBlocks
   const onSavedRef = useRef(onSaved)
   onSavedRef.current = onSaved
+  const onConflictChangeRef = useRef(onConflictChange)
+  onConflictChangeRef.current = onConflictChange
   const onUploadAssetRef = useRef(onUploadAsset)
   onUploadAssetRef.current = onUploadAsset
   const onNotifyRef = useRef(onNotify)
@@ -227,12 +237,23 @@ export const NoteEditor = forwardRef<NoteEditorHandle, NoteEditorProps>(function
         linkOnPaste: true,
       }),
       Placeholder.configure({
-        placeholder: ({ node }) => {
+        placeholder: ({ editor: ed, node, pos }) => {
           if (node.type.name === 'heading') return `标题 H${node.attrs.level ?? 1}`
           if (node.type.name === 'toggleSummary') {
             return node.attrs.level > 0 ? `可折叠标题 H${node.attrs.level}` : '折叠块标题…'
           }
           if (node.type.name === 'paragraph') {
+            try {
+              const $p = ed.state.doc.resolve(pos)
+              for (let d = $p.depth; d >= 1; d--) {
+                const ancName = $p.node(d).type.name
+                if (ancName === 'tableCell' || ancName === 'tableHeader') {
+                  return ''
+                }
+              }
+            } catch {
+              // ignore resolve failures
+            }
             return '输入正文，键入 / 插入块或 $ 输入 LaTeX 公式…'
           }
           return ''
@@ -274,11 +295,16 @@ export const NoteEditor = forwardRef<NoteEditorHandle, NoteEditorProps>(function
           }
         }
         if (imageFiles.length > 0) {
+          if (!view.editable) return false
           event.preventDefault()
+          const originPageId = pageIdRef.current
           void (async () => {
             for (const file of imageFiles) {
               try {
                 const res = await onUploadAssetRef.current(file)
+                if (view.isDestroyed || !mountedRef.current || pageIdRef.current !== originPageId || !view.editable) {
+                  return
+                }
                 const node = view.state.schema.nodes.imageBlock.create({
                   blockId: generateShortId('blk'),
                   assetHash: res.hash,
@@ -286,14 +312,16 @@ export const NoteEditor = forwardRef<NoteEditorHandle, NoteEditorProps>(function
                   widthPct: 100,
                   caption: '',
                 })
-                const tr = view.state.tr.replaceSelectionWith(node)
-                view.dispatch(tr)
+                const tr = insertPastedBlockNodes(view.state, [node])
+                view.dispatch(tr.scrollIntoView())
                 onNotifyRef.current?.(`已粘贴并去重入库图片（${res.filename}）`, 'success')
               } catch (err) {
-                onNotifyRef.current?.(
-                  `图片粘贴入库失败：${err instanceof Error ? err.message : String(err)}`,
-                  'error'
-                )
+                if (mountedRef.current && pageIdRef.current === originPageId) {
+                  onNotifyRef.current?.(
+                    `图片粘贴入库失败：${err instanceof Error ? err.message : String(err)}`,
+                    'error'
+                  )
+                }
               }
             }
           })()
@@ -304,15 +332,22 @@ export const NoteEditor = forwardRef<NoteEditorHandle, NoteEditorProps>(function
         if (!configRef.current.editor.smart_paste_markdown) return false
         const { $from } = view.state.selection
         if ($from.parent.type.name === 'codeBlock') return false
+        if (dt.types.includes('vscode-editor-data')) return false
 
         const plain = dt.getData('text/plain')
         const html = dt.getData('text/html')
-        // Prefer rich Markdown parser when text looks like Markdown/LaTeX (including AI chat copy)
-        if (plain && looksLikeRichMarkdown(plain) && (!html || /\$\$|(?<!\\)\$[^$\n]+\$|```|\|.+\|\n\|[-:\s|]+\|/.test(plain))) {
+        // Prefer rich Markdown parser when text looks like Markdown/LaTeX (avoid discarding rich HTML on currency like $100)
+        if (
+          plain &&
+          looksLikeRichMarkdown(plain) &&
+          (!html ||
+            /(^|\n)\s*(\$\$|`{3,})|(?<!\\)\$(?!\s)(?!\d+(?:[.,]\d+)?(?:\s|-|\$))([^$\n]+?)(?<!\s)\$(?![A-Za-z0-9_])|\|.+\|\s*\n\|[\s:|-]+\|/.test(
+              plain
+            ))
+        ) {
           const parsedNodes = parseMarkdownToTipTapNodes(plain)
           if (parsedNodes.length > 0) {
             event.preventDefault()
-            // Insert via TipTap chain safely
             const pmNodes = parsedNodes
               .map((n) => {
                 try {
@@ -323,8 +358,6 @@ export const NoteEditor = forwardRef<NoteEditorHandle, NoteEditorProps>(function
               })
               .filter((n): n is NonNullable<typeof n> => n !== null)
             if (pmNodes.length > 0) {
-              // Block nodes pasted inside an inline-only toggle title are moved after the owning
-              // toggle instead of letting ProseMirror split the toggle (and duplicate its attrs).
               const tr = insertPastedBlockNodes(view.state, pmNodes)
               view.dispatch(tr.scrollIntoView())
               return true
@@ -335,17 +368,22 @@ export const NoteEditor = forwardRef<NoteEditorHandle, NoteEditorProps>(function
         return false
       },
       handleDrop(view, event, _slice, moved) {
-        if (moved) return false
+        if (moved || !view.editable) return false
         const files = event.dataTransfer?.files
         if (!files || files.length === 0) return false
         const images = Array.from(files).filter((f) => f.type.startsWith('image/'))
         if (images.length === 0) return false
         event.preventDefault()
+        const originPageId = pageIdRef.current
         const coords = view.posAtCoords({ left: event.clientX, top: event.clientY })
+        let targetPos = coords?.pos ?? view.state.selection.from
         void (async () => {
           for (const file of images) {
             try {
               const res = await onUploadAssetRef.current(file)
+              if (view.isDestroyed || !mountedRef.current || pageIdRef.current !== originPageId || !view.editable) {
+                return
+              }
               const node = view.state.schema.nodes.imageBlock.create({
                 blockId: generateShortId('blk'),
                 assetHash: res.hash,
@@ -353,15 +391,18 @@ export const NoteEditor = forwardRef<NoteEditorHandle, NoteEditorProps>(function
                 widthPct: 100,
                 caption: '',
               })
-              const insertPos = coords?.pos ?? view.state.selection.from
-              const tr = view.state.tr.insert(insertPos, node)
-              view.dispatch(tr)
+              const clampedPos = Math.max(0, Math.min(targetPos, view.state.doc.content.size))
+              const tr = insertPastedBlockNodes(view.state, [node], clampedPos)
+              targetPos = Math.min(tr.doc.content.size, clampedPos + node.nodeSize)
+              view.dispatch(tr.scrollIntoView())
               onNotifyRef.current?.(`已拖入图片（${res.filename}）`, 'success')
             } catch (err) {
-              onNotifyRef.current?.(
-                `拖入图片失败：${err instanceof Error ? err.message : String(err)}`,
-                'error'
-              )
+              if (mountedRef.current && pageIdRef.current === originPageId) {
+                onNotifyRef.current?.(
+                  `拖入图片失败：${err instanceof Error ? err.message : String(err)}`,
+                  'error'
+                )
+              }
             }
           }
         })()
@@ -453,15 +494,24 @@ export const NoteEditor = forwardRef<NoteEditorHandle, NoteEditorProps>(function
           } catch (err) {
             dirtyRef.current = true
             ok = false
-            if (
+            const errMsg = err instanceof Error ? err.message : String(err)
+            if (errMsg.includes('VERSION_CONFLICT') || errMsg.includes('版本冲突')) {
+              if (pageIdRef.current === savePageId && mountedRef.current) {
+                conflictVersionRef.current = expectedVersion + 1
+                onConflictChangeRef.current?.(true)
+                onNotifyRef.current?.(
+                  '检测到当前页面已被外部更新（版本冲突）：本地编辑已保留，请在顶部栏选择「重载磁盘版本」或「覆盖保存」。',
+                  'error'
+                )
+              }
+            } else if (
               conflictVersionRef.current === null &&
               pageIdRef.current === savePageId &&
               mountedRef.current
             ) {
-              onNotifyRef.current?.(
-                `保存页面失败：${err instanceof Error ? err.message : String(err)}`,
-                'error'
-              )
+              onNotifyRef.current?.(`保存页面失败：${errMsg}`, 'error')
+              // Retry transient non-conflict failures automatically
+              scheduleSaveRef.current()
             }
             break
           }
@@ -521,6 +571,7 @@ export const NoteEditor = forwardRef<NoteEditorHandle, NoteEditorProps>(function
   const markExternalConflict = useCallback((externalVersion: number) => {
     if (conflictVersionRef.current === externalVersion) return
     conflictVersionRef.current = externalVersion
+    onConflictChangeRef.current?.(true)
     dirtyRef.current = true
     if (saveTimerRef.current !== null) {
       window.clearTimeout(saveTimerRef.current)
@@ -528,11 +579,67 @@ export const NoteEditor = forwardRef<NoteEditorHandle, NoteEditorProps>(function
     }
     if (mountedRef.current) {
       onNotifyRef.current?.(
-        '检测到当前页面已有外部更新：本地编辑已保留且未覆盖外部版本，请先复制需要的本地修改，再刷新页面载入最新内容。',
+        '检测到当前页面已有外部更新：本地编辑已保留且未覆盖外部版本，可在顶部栏选择「重载磁盘版本」或「覆盖保存」。',
         'error'
       )
     }
   }, [])
+
+  const applyExternalDocWithoutHistory = useCallback(
+    (nextBlocks: typeof blocks) => {
+      if (!editor || editor.isDestroyed) return
+      suppressSaveRef.current = true
+      try {
+        const nextDoc = editor.schema.nodeFromJSON(blocksToTipTapDoc(nextBlocks))
+        const tr = editor.state.tr.replaceWith(0, editor.state.doc.content.size, nextDoc.content)
+        tr.setMeta('addToHistory', false)
+        editor.view.dispatch(tr)
+        const items = extractTocItemsFromDoc(editor.state.doc)
+        lastTocSigRef.current = tocSignature(items)
+        setTocItems(items)
+        onTocChangeRef.current(items)
+      } finally {
+        suppressSaveRef.current = false
+      }
+    },
+    [editor]
+  )
+
+  const reloadFromDisk = useCallback(
+    (nextBlocks?: typeof blocks, nextVersion?: number) => {
+      if (!editor || editor.isDestroyed) return
+      const resolvedBlocks = nextBlocks ?? lastPropBlocksRef.current
+      lastPropBlocksRef.current = resolvedBlocks
+      if (typeof nextVersion === 'number') {
+        pageVersionRef.current = nextVersion
+        lastSavedVersionRef.current = nextVersion
+      } else if (conflictVersionRef.current !== null) {
+        pageVersionRef.current = Math.max(pageVersionRef.current, conflictVersionRef.current)
+      }
+      dirtyRef.current = false
+      conflictVersionRef.current = null
+      pendingExternalBlocksRef.current = null
+      onConflictChangeRef.current?.(false)
+      if (saveTimerRef.current !== null) {
+        window.clearTimeout(saveTimerRef.current)
+        saveTimerRef.current = null
+      }
+      applyExternalDocWithoutHistory(resolvedBlocks)
+    },
+    [applyExternalDocWithoutHistory, editor]
+  )
+
+  const forceOverwrite = useCallback(
+    async (latestVersion: number): Promise<boolean> => {
+      if (!editor || editor.isDestroyed) return false
+      conflictVersionRef.current = null
+      onConflictChangeRef.current?.(false)
+      pageVersionRef.current = latestVersion
+      dirtyRef.current = true
+      return flushSave()
+    },
+    [editor, flushSave]
+  )
 
   const onToggleFoldPersist = useCallback(() => {
     if (configRef.current.editor.remember_fold_state) {
@@ -560,9 +667,8 @@ export const NoteEditor = forwardRef<NoteEditorHandle, NoteEditorProps>(function
 
     if (!blocksChanged) {
       if (page.version > pageVersionRef.current) {
-        // Own metadata updates and save acknowledgements bump the backend version without
-        // replacing document content; follow that version so the next save keeps its lock.
-        if (conflictVersionRef.current !== null) return
+        // Never silently adopt a newer backend version while in conflict or when local edits are dirty
+        if (conflictVersionRef.current !== null || dirtyRef.current) return
         pageVersionRef.current = page.version
         lastSavedVersionRef.current = Math.max(lastSavedVersionRef.current, page.version)
       }
@@ -570,10 +676,14 @@ export const NoteEditor = forwardRef<NoteEditorHandle, NoteEditorProps>(function
     }
 
     if (!isDifferentPage && (dirtyRef.current || inFlightRef.current !== null)) {
-      // Do not advance pageVersionRef here: the in-memory document must never be written under
-      // an external version it does not contain.
       lastPropBlocksRef.current = blocks
       markExternalConflict(page.version)
+      return
+    }
+
+    // Defer external doc replacement while IME composition is active
+    if (!isDifferentPage && editor.view.composing) {
+      pendingExternalBlocksRef.current = { pageId: page.id, version: page.version, blocks }
       return
     }
 
@@ -583,21 +693,39 @@ export const NoteEditor = forwardRef<NoteEditorHandle, NoteEditorProps>(function
     lastSavedVersionRef.current = page.version
     dirtyRef.current = false
     conflictVersionRef.current = null
+    pendingExternalBlocksRef.current = null
+    onConflictChangeRef.current?.(false)
     if (saveTimerRef.current !== null) {
       window.clearTimeout(saveTimerRef.current)
       saveTimerRef.current = null
     }
-    suppressSaveRef.current = true
-    try {
-      editor.commands.setContent(blocksToTipTapDoc(blocks), false)
-      const items = extractTocItemsFromDoc(editor.state.doc)
-      lastTocSigRef.current = tocSignature(items)
-      setTocItems(items)
-      onTocChangeRef.current(items)
-    } finally {
-      suppressSaveRef.current = false
+    applyExternalDocWithoutHistory(blocks)
+  }, [editor, page.id, page.version, blocks, markExternalConflict, applyExternalDocWithoutHistory])
+
+  // Apply deferred external doc reload once active IME composition finishes
+  useEffect(() => {
+    if (!editor || editor.isDestroyed) return
+    const onCompositionEnd = () => {
+      const pending = pendingExternalBlocksRef.current
+      if (!pending || pending.pageId !== pageIdRef.current) return
+      pendingExternalBlocksRef.current = null
+      if (dirtyRef.current || inFlightRef.current !== null) {
+        lastPropBlocksRef.current = pending.blocks
+        markExternalConflict(pending.version)
+        return
+      }
+      lastPropBlocksRef.current = pending.blocks
+      pageVersionRef.current = pending.version
+      lastSavedVersionRef.current = pending.version
+      dirtyRef.current = false
+      conflictVersionRef.current = null
+      onConflictChangeRef.current?.(false)
+      applyExternalDocWithoutHistory(pending.blocks)
     }
-  }, [editor, page.id, page.version, blocks, markExternalConflict])
+    const dom = editor.view.dom
+    dom.addEventListener('compositionend', onCompositionEnd)
+    return () => dom.removeEventListener('compositionend', onCompositionEnd)
+  }, [editor, applyExternalDocWithoutHistory, markExternalConflict])
 
   // Unmount only cancels the debounce timer. Closing/switching is driven by the shell, which
   // awaits flushSave() before proceeding and keeps the current page/window when it fails.
@@ -686,14 +814,20 @@ export const NoteEditor = forwardRef<NoteEditorHandle, NoteEditorProps>(function
   const setFindHighlight = useCallback(
     (query: string, match: PageFindMatch | null) => {
       if (!editor || editor.isDestroyed) return
+      const seq = ++findHighlightSeqRef.current
+      if (!query && !match) {
+        setFindHighlightState(editor.view, { query: '', activeMatch: null })
+        return
+      }
       void (async () => {
         if (match?.block_id) {
           await expandPathToBlock(match.block_id, match.ancestor_block_ids)
         }
-        if (editor.isDestroyed) return
+        if (editor.isDestroyed || seq !== findHighlightSeqRef.current) return
         setFindHighlightState(editor.view, { query, activeMatch: match })
         if (match?.block_id) {
           requestAnimationFrame(() => {
+            if (editor.isDestroyed || seq !== findHighlightSeqRef.current) return
             const behavior: ScrollBehavior = configRef.current.appearance.reduced_motion
               ? 'auto'
               : 'smooth'
@@ -796,8 +930,8 @@ export const NoteEditor = forwardRef<NoteEditorHandle, NoteEditorProps>(function
         if (!editor || editor.isDestroyed) return
         collapseAllCollapsibles(editor, onToggleFoldPersist)
       },
-      expandPathToBlock(blockId: string) {
-        return expandPathToBlock(blockId)
+      expandPathToBlock(blockId: string, knownAncestors?: string[]) {
+        return expandPathToBlock(blockId, knownAncestors)
       },
       scrollToBlock,
       setFindHighlight,
@@ -807,6 +941,8 @@ export const NoteEditor = forwardRef<NoteEditorHandle, NoteEditorProps>(function
       },
       focusOrAppendTrailingParagraph,
       flushSave,
+      reloadFromDisk,
+      forceOverwrite,
     }),
     [
       editor,
@@ -818,6 +954,8 @@ export const NoteEditor = forwardRef<NoteEditorHandle, NoteEditorProps>(function
       focusOrAppendTrailingParagraph,
       performSave,
       flushSave,
+      reloadFromDisk,
+      forceOverwrite,
     ]
   )
 
@@ -825,26 +963,27 @@ export const NoteEditor = forwardRef<NoteEditorHandle, NoteEditorProps>(function
   const handleManualImagePick = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0]
     e.target.value = ''
-    if (!file || !editor || editor.isDestroyed) return
+    if (!file || !editor || editor.isDestroyed || !editor.isEditable) return
+    const originPageId = pageIdRef.current
     try {
       const res = await onUploadAsset(file)
-      editor
-        .chain()
-        .focus()
-        .insertContent({
-          type: 'imageBlock',
-          attrs: {
-            blockId: generateShortId('blk'),
-            assetHash: res.hash,
-            src: res.url,
-            widthPct: 100,
-            caption: '',
-          },
-        })
-        .run()
+      if (editor.isDestroyed || !mountedRef.current || pageIdRef.current !== originPageId || !editor.isEditable) {
+        return
+      }
+      const node = editor.state.schema.nodes.imageBlock.create({
+        blockId: generateShortId('blk'),
+        assetHash: res.hash,
+        src: res.url,
+        widthPct: 100,
+        caption: '',
+      })
+      const tr = insertPastedBlockNodes(editor.state, [node])
+      editor.view.dispatch(tr.scrollIntoView())
       onNotify?.(`图片已插入（${res.filename}）`, 'success')
     } catch (err) {
-      onNotify?.(`图片上传失败：${err instanceof Error ? err.message : String(err)}`, 'error')
+      if (mountedRef.current && pageIdRef.current === originPageId) {
+        onNotify?.(`图片上传失败：${err instanceof Error ? err.message : String(err)}`, 'error')
+      }
     }
   }
 
@@ -854,9 +993,7 @@ export const NoteEditor = forwardRef<NoteEditorHandle, NoteEditorProps>(function
       config,
       resolvedTheme,
       allPages,
-      tocItems,
       viewportSize,
-      loadingBlockIds,
       setBlockLoading,
       onLoadChildBlocks,
       onUploadAsset,
@@ -877,9 +1014,7 @@ export const NoteEditor = forwardRef<NoteEditorHandle, NoteEditorProps>(function
       config,
       resolvedTheme,
       allPages,
-      tocItems,
       viewportSize,
-      loadingBlockIds,
       setBlockLoading,
       onLoadChildBlocks,
       onUploadAsset,
@@ -894,33 +1029,37 @@ export const NoteEditor = forwardRef<NoteEditorHandle, NoteEditorProps>(function
 
   return (
     <EditorContextProvider value={contextValue}>
-      <article
-        ref={rootRef}
-        onClick={handleRootBlankClick}
-        className="nb-editor-root nb-editor-canvas"
-      >
-        <div ref={surfaceRef} className="nb-editor-surface pl-[68px]">
-          {editor && <BlockGutterControls editor={editor} surfaceRef={surfaceRef} />}
-          <EditorContent editor={editor} />
-        </div>
+      <EditorTocProvider value={tocItems}>
+        <EditorLoadingProvider value={loadingBlockIds}>
+          <article
+            ref={rootRef}
+            onClick={handleRootBlankClick}
+            className="nb-editor-root nb-editor-canvas"
+          >
+            <div ref={surfaceRef} className="nb-editor-surface pl-[68px]">
+              {editor && <BlockGutterControls editor={editor} surfaceRef={surfaceRef} />}
+              <EditorContent editor={editor} />
+            </div>
 
-        <input
-          ref={imageInputRef}
-          type="file"
-          accept="image/*"
-          className="hidden"
-          onChange={handleManualImagePick}
-        />
-      </article>
+            <input
+              ref={imageInputRef}
+              type="file"
+              accept="image/*"
+              className="hidden"
+              onChange={handleManualImagePick}
+            />
+          </article>
 
-      {/* Floating Liquid Glass Overlays & Contextual Menus (outside pure-DOM .nb-editor-canvas) */}
-      {editor && (
-        <>
-          <SlashCommandMenu editor={editor} />
-          <SelectionBubbleMenu editor={editor} />
-          <TableControls editor={editor} />
-        </>
-      )}
+          {/* Floating Liquid Glass Overlays & Contextual Menus (outside pure-DOM .nb-editor-canvas) */}
+          {editor && (
+            <>
+              <SlashCommandMenu editor={editor} />
+              <SelectionBubbleMenu editor={editor} />
+              <TableControls editor={editor} />
+            </>
+          )}
+        </EditorLoadingProvider>
+      </EditorTocProvider>
     </EditorContextProvider>
   )
 })

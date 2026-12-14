@@ -7,6 +7,7 @@ import { common, createLowlight } from 'lowlight'
 import { Check, Copy, Hash, Palette, WrapText } from 'lucide-react'
 import { isCustomHexColor, isPastelHex } from '@/lib/colors'
 import type { BlockBgColor } from '@/lib/types'
+import { generateShortId } from '@/lib/utils'
 import { normalizeBgColor } from '../serializer'
 import { BlockBgColorPalette } from '../menus/BlockColorPicker'
 import { useEditorContext } from '../EditorContext'
@@ -17,11 +18,12 @@ import {
   AdaptiveGlassSelect,
   FloatingGlassSurface,
 } from '../FloatingGlassSurface'
-import { computeCodeBlockIndent } from './codeBlockIndent'
+import { computeCodeBlockBackspace, computeCodeBlockIndent } from './codeBlockIndent'
 import { LineHeightCache } from './codeBlockMetrics'
 
-export { computeCodeBlockIndent } from './codeBlockIndent'
+export { computeCodeBlockBackspace, computeCodeBlockIndent } from './codeBlockIndent'
 export type {
+  CodeBlockBackspaceOptions,
   CodeBlockIndentDirection,
   CodeBlockIndentOptions,
   CodeBlockIndentResult,
@@ -39,6 +41,7 @@ const CODE_LANGUAGES: ReadonlyArray<{ value: string; label: string }> = [
   { value: 'python', label: 'Python' },
   { value: 'c', label: 'C' },
   { value: 'cpp', label: 'C++' },
+  { value: 'csharp', label: 'C#' },
   { value: 'java', label: 'Java' },
   { value: 'go', label: 'Go' },
   { value: 'sql', label: 'SQL' },
@@ -50,6 +53,43 @@ const CODE_LANGUAGES: ReadonlyArray<{ value: string; label: string }> = [
   { value: 'markdown', label: 'Markdown' },
   { value: 'diff', label: 'Diff' },
 ]
+
+const LANGUAGE_ALIAS_MAP: Record<string, string> = {
+  text: 'plaintext',
+  txt: 'plaintext',
+  plain: 'plaintext',
+  ts: 'typescript',
+  tsx: 'typescript',
+  js: 'javascript',
+  jsx: 'javascript',
+  mjs: 'javascript',
+  cjs: 'javascript',
+  rs: 'rust',
+  py: 'python',
+  py3: 'python',
+  'c++': 'cpp',
+  cc: 'cpp',
+  cxx: 'cpp',
+  hpp: 'cpp',
+  'c#': 'csharp',
+  cs: 'csharp',
+  sh: 'bash',
+  shell: 'bash',
+  zsh: 'bash',
+  fish: 'bash',
+  html: 'xml',
+  htm: 'xml',
+  xhtml: 'xml',
+  svg: 'xml',
+  yml: 'yaml',
+  md: 'markdown',
+}
+
+export function normalizeCodeLanguage(raw: unknown): string {
+  const key = String(raw ?? '').trim().toLowerCase()
+  if (!key) return ''
+  return LANGUAGE_ALIAS_MAP[key] ?? key
+}
 
 // Shared runtime config for tab indentation
 export const codeBlockRuntimeConfig = {
@@ -73,7 +113,10 @@ function CodeBlockNodeView({ node, updateAttributes, editor }: NodeViewProps) {
   const measureFrameRef = useRef<number | null>(null)
   const previousFontConfigRef = useRef<string | null>(null)
 
-  const language = String(node.attrs.language || ctx.config.editor.default_code_language || 'plaintext')
+  const language =
+    normalizeCodeLanguage(node.attrs.language) ||
+    normalizeCodeLanguage(ctx.config.editor.default_code_language) ||
+    'plaintext'
   const showLineNumbers =
     typeof node.attrs.showLineNumbers === 'boolean'
       ? node.attrs.showLineNumbers
@@ -124,7 +167,13 @@ function CodeBlockNodeView({ node, updateAttributes, editor }: NodeViewProps) {
   }, [node.textContent])
   const lineCount = Math.max(1, codeLines.length)
 
-  useLayoutEffect(() => {
+  const codeLinesRef = useRef(codeLines)
+  codeLinesRef.current = codeLines
+  const fontSizeRef = useRef(ctx.config.appearance.code_font_size)
+  fontSizeRef.current = ctx.config.appearance.code_font_size
+  const scheduleMeasureRef = useRef<((invalidateCache?: boolean) => void) | null>(null)
+
+  useEffect(() => {
     const publishLineHeights = (next: number[] | null) => {
       const prev = publishedLineHeightsRef.current
       const unchanged =
@@ -139,18 +188,15 @@ function CodeBlockNodeView({ node, updateAttributes, editor }: NodeViewProps) {
       }
     }
 
-    const fontConfigKey = `${ctx.config.appearance.code_font_size}|${ctx.config.appearance.code_font_family}`
-    const fontConfigChanged =
-      previousFontConfigRef.current !== null && previousFontConfigRef.current !== fontConfigKey
-    previousFontConfigRef.current = fontConfigKey
-
     if (!showLineNumbers || !wrap) {
       publishLineHeights(null)
+      scheduleMeasureRef.current = null
       return
     }
     const pre = preRef.current
     if (!pre) {
       publishLineHeights(null)
+      scheduleMeasureRef.current = null
       return
     }
 
@@ -158,6 +204,8 @@ function CodeBlockNodeView({ node, updateAttributes, editor }: NodeViewProps) {
     let disposed = false
 
     const measure = () => {
+      if (disposed) return
+      const lines = codeLinesRef.current
       const codeEl = pre.querySelector<HTMLElement>('code') ?? pre
       const rectWidth = codeEl.getBoundingClientRect().width
       const contentWidth = rectWidth > 0 ? rectWidth : codeEl.clientWidth
@@ -165,9 +213,10 @@ function CodeBlockNodeView({ node, updateAttributes, editor }: NodeViewProps) {
 
       const cs = window.getComputedStyle(codeEl)
       const parsedLh = Number.parseFloat(cs.lineHeight)
-      const baseLineH = Number.isFinite(parsedLh) && parsedLh > 0
-        ? Math.round(parsedLh)
-        : Math.round(ctx.config.appearance.code_font_size * 1.62)
+      const baseLineH =
+        Number.isFinite(parsedLh) && parsedLh > 0
+          ? Math.round(parsedLh)
+          : Math.round(fontSizeRef.current * 1.62)
       const signature = [
         contentWidth,
         baseLineH,
@@ -187,8 +236,7 @@ function CodeBlockNodeView({ node, updateAttributes, editor }: NodeViewProps) {
         cs.textRendering,
       ].join('\u001f')
 
-      // A width or computed-font change invalidates every cached line height.
-      const { missing } = cache.resolve(codeLines, signature)
+      const { missing } = cache.resolve(lines, signature)
       if (missing.length > 0) {
         const measurer = document.createElement('div')
         measurer.setAttribute('aria-hidden', 'true')
@@ -218,7 +266,6 @@ function CodeBlockNodeView({ node, updateAttributes, editor }: NodeViewProps) {
         ms.textTransform = cs.textTransform
         ms.textRendering = cs.textRendering
 
-        // Build DOM only for distinct lines missing from the cache.
         const lineDivs = missing.map((line) => {
           const div = document.createElement('div')
           div.textContent = line.length > 0 ? line : '\u200b'
@@ -237,8 +284,8 @@ function CodeBlockNodeView({ node, updateAttributes, editor }: NodeViewProps) {
         }
       }
 
-      cache.prune(codeLines)
-      const next = codeLines.map((line) => cache.get(line) ?? baseLineH)
+      cache.prune(lines)
+      const next = lines.map((line) => cache.get(line) ?? baseLineH)
       publishLineHeights(next)
     }
 
@@ -251,23 +298,20 @@ function CodeBlockNodeView({ node, updateAttributes, editor }: NodeViewProps) {
       })
     }
 
-    measure()
+    scheduleMeasureRef.current = scheduleMeasure
+    scheduleMeasure()
 
-    const observer = typeof ResizeObserver !== 'undefined'
-      ? new ResizeObserver(() => scheduleMeasure())
-      : null
+    const observer =
+      typeof ResizeObserver !== 'undefined' ? new ResizeObserver(() => scheduleMeasure()) : null
     observer?.observe(pre)
 
     const onFontsLoadingDone = () => scheduleMeasure(true)
     const fonts = typeof document !== 'undefined' ? document.fonts : undefined
     fonts?.addEventListener('loadingdone', onFontsLoadingDone)
 
-    // The app applies root CSS variables in a passive effect, after child layout effects.
-    // Re-check on the next frame so a font setting change always remeasures with the new metrics.
-    if (fontConfigChanged) scheduleMeasure()
-
     return () => {
       disposed = true
+      scheduleMeasureRef.current = null
       observer?.disconnect()
       fonts?.removeEventListener('loadingdone', onFontsLoadingDone)
       if (measureFrameRef.current !== null) {
@@ -275,6 +319,15 @@ function CodeBlockNodeView({ node, updateAttributes, editor }: NodeViewProps) {
         measureFrameRef.current = null
       }
     }
+  }, [showLineNumbers, wrap])
+
+  useLayoutEffect(() => {
+    if (!showLineNumbers || !wrap) return
+    const fontConfigKey = `${ctx.config.appearance.code_font_size}|${ctx.config.appearance.code_font_family}`
+    const fontConfigChanged =
+      previousFontConfigRef.current !== null && previousFontConfigRef.current !== fontConfigKey
+    previousFontConfigRef.current = fontConfigKey
+    scheduleMeasureRef.current?.(fontConfigChanged)
   }, [
     showLineNumbers,
     wrap,
@@ -307,16 +360,16 @@ function CodeBlockNodeView({ node, updateAttributes, editor }: NodeViewProps) {
       style={isCustomBg ? ({ '--nb-custom-bg': bgColor } as CSSProperties) : undefined}
       className={`nb-code-block ${wrap ? 'is-wrapped' : ''} ${colorClass}`.trim()}
     >
-      <div className="nb-code-block-header" contentEditable={false}>
+      <div className="nb-code-block-header flex-wrap gap-2" contentEditable={false}>
         <AdaptiveGlassSelect
           glassEnabled={glassEnabled}
           label=""
           value={language}
           disabled={!editor.isEditable}
-          onValueChange={(val) => val && updateAttributes({ language: val })}
+          onValueChange={(val) => val && updateAttributes({ language: normalizeCodeLanguage(val) })}
           options={CODE_LANGUAGES as unknown as Array<{ value: string; label: string }>}
           tempo="quick"
-          className="nb-code-glass-select !w-40 !gap-0"
+          className="nb-code-glass-select !w-auto min-w-[128px] max-w-full !gap-0"
         />
 
         <AdaptiveGlassButtonGroup
@@ -430,10 +483,19 @@ export const NbCodeBlock = CodeBlockLowlight.extend({
       ...this.parent?.(),
       language: {
         default: null as string | null,
-        parseHTML: (el) =>
-          el.getAttribute('data-language') ||
-          el.querySelector('code')?.className.replace(/^language-/, '') ||
-          null,
+        parseHTML: (el) => {
+          const dataLang = el.getAttribute('data-language')
+          if (dataLang) return normalizeCodeLanguage(dataLang) || null
+          const codeEl = el.querySelector('code')
+          if (codeEl) {
+            for (const cls of Array.from(codeEl.classList)) {
+              if (cls.startsWith('language-') && cls.length > 'language-'.length) {
+                return normalizeCodeLanguage(cls.slice('language-'.length)) || null
+              }
+            }
+          }
+          return null
+        },
         renderHTML: (attrs) => ({
           'data-language': attrs.language || codeBlockRuntimeConfig.defaultLanguage || 'plaintext',
         }),
@@ -530,9 +592,22 @@ export const NbCodeBlock = CodeBlockLowlight.extend({
       const fromOffset = $from.parentOffset
       const toOffset = $to.parentOffset
 
-      // Preserve triple-Enter at end of block to exit back into body paragraph
-      if (selection.empty && fromOffset === blockText.length && blockText.endsWith('\n\n')) {
-        return parentShortcuts.Enter?.({ editor }) ?? false
+      // Preserve triple-Enter at end of block (even on auto-indented blank lines) to exit back into body paragraph
+      const trailingBlankMatch = blockText.match(/\n[ \t]*\n[ \t]*$/)
+      if (selection.empty && fromOffset === blockText.length && trailingBlankMatch) {
+        if (trailingBlankMatch[0] === '\n\n') {
+          return parentShortcuts.Enter?.({ editor }) ?? false
+        }
+        const trimLen = trailingBlankMatch[0].length
+        const cleanFrom = selection.from - trimLen
+        const tr = editor.state.tr
+        tr.delete(cleanFrom, selection.from)
+        const afterCode = tr.selection.$from.after()
+        const para = schema.nodes.paragraph.create({ blockId: generateShortId('blk') })
+        tr.insert(afterCode, para)
+        tr.setSelection(TextSelection.create(tr.doc, afterCode + 1))
+        editor.view.dispatch(tr.scrollIntoView())
+        return true
       }
 
       const lineStart = fromOffset <= 0 ? 0 : blockText.lastIndexOf('\n', fromOffset - 1) + 1
@@ -628,9 +703,42 @@ export const NbCodeBlock = CodeBlockLowlight.extend({
       return true
     }
 
+    const handleCodeBlockBackspace = (
+      editor: Parameters<NonNullable<typeof parentShortcuts.Tab>>[0]['editor']
+    ) => {
+      if (editor.view.composing) return false
+
+      const { selection } = editor.state
+      const { $from, $to } = selection
+      if (!selection.empty || $from.parent.type.name !== blockTypeName || !$from.sameParent($to)) {
+        return parentShortcuts.Backspace?.({ editor }) ?? false
+      }
+
+      const result = computeCodeBlockBackspace({
+        text: $from.parent.textContent,
+        from: $from.parentOffset,
+        to: $to.parentOffset,
+        tabSize: codeBlockRuntimeConfig.tabSize,
+      })
+      if (!result.changed || result.edits.length === 0) {
+        return parentShortcuts.Backspace?.({ editor }) ?? false
+      }
+
+      const blockStart = $from.start()
+      const tr = editor.state.tr
+      for (let i = result.edits.length - 1; i >= 0; i -= 1) {
+        const edit = result.edits[i]
+        tr.delete(blockStart + edit.from, blockStart + edit.to)
+      }
+      tr.setSelection(TextSelection.create(tr.doc, blockStart + result.selection.from))
+      editor.view.dispatch(tr.scrollIntoView())
+      return true
+    }
+
     return {
       ...parentShortcuts,
       Enter: ({ editor }) => handleCodeBlockEnter(editor),
+      Backspace: ({ editor }) => handleCodeBlockBackspace(editor),
       Tab: ({ editor }) => adjustCodeBlockIndent(editor, 'indent'),
       'Shift-Tab': ({ editor }) => adjustCodeBlockIndent(editor, 'outdent'),
       'Mod-Enter': ({ editor }) => {

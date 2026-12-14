@@ -617,16 +617,15 @@ export const notebookApi = {
   },
 
   async searchInPage(pageId: string, query: string): Promise<PageFindMatch[]> {
-    const trimmed = query.trim()
-    if (!trimmed) return []
+    if (!query.trim()) return []
     if (isTauriEnv()) {
       return invoke<PageFindMatch[]>('search_in_page', {
         page_id: pageId,
-        query: trimmed,
+        query,
       })
     }
     const matches: PageFindMatch[] = []
-    collectMatchesInTree(mockBlocksByPage[pageId] ?? [], trimmed.toLowerCase(), [], matches)
+    collectMatchesInTree(mockBlocksByPage[pageId] ?? [], query.toLowerCase(), [], matches)
     return matches
   },
 
@@ -751,6 +750,13 @@ export const notebookApi = {
   async getConfig(): Promise<AppConfig> {
     if (isTauriEnv()) {
       return invoke<AppConfig>('get_config')
+    }
+    return cloneDeep(mockConfig)
+  },
+
+  async reloadConfig(): Promise<AppConfig> {
+    if (isTauriEnv()) {
+      return invoke<AppConfig>('reload_config')
     }
     return cloneDeep(mockConfig)
   },
@@ -884,7 +890,7 @@ export const notebookApi = {
 
   async getAppInfo(): Promise<AppInfo> {
     const fallbackInfo: AppInfo = {
-      version: '0.1.7',
+      version: '0.1.8',
       update_endpoint:
         'https://github.com/lyufeng000/NoteBook/releases/latest/download/latest.json',
       repo_url: 'https://github.com/lyufeng000/NoteBook',
@@ -903,8 +909,8 @@ export const notebookApi = {
     if (!isTauriEnv()) {
       return {
         available: false,
-        current_version: '0.1.7',
-        latest_version: '0.1.7',
+        current_version: '0.1.8',
+        latest_version: '0.1.8',
         body: null,
         date: null,
       }
@@ -914,7 +920,7 @@ export const notebookApi = {
     } catch (err) {
       return {
         available: false,
-        current_version: '0.1.7',
+        current_version: '0.1.8',
         latest_version: null,
         body: null,
         date: null,

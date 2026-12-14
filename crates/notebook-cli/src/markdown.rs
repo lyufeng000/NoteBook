@@ -156,12 +156,23 @@ fn render_block(
         }
         "callout" => {
             let icon = props.get("icon").and_then(Value::as_str).unwrap_or("💡");
+            let collapsed = props
+                .get("collapsed")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             let text = render_inline_nodes(&content, &block.plain_text);
             let mut buf = format!("{indent}> [!NOTE] {icon} {text}\n");
-            for child in children {
-                let sub = render_block(child, children_by_parent, lazy, include_html, 0);
-                for line in sub.lines() {
-                    buf.push_str(&format!("{indent}> {line}\n"));
+            if children.is_empty() && lazy && collapsed && block.child_count > 0 {
+                buf.push_str(&format!(
+                    "{indent}<!-- collapsed block={} hidden_children={} (re-run without --lazy or use `nb block list --parent-block {}`) -->\n",
+                    block.id, block.child_count, block.id
+                ));
+            } else {
+                for child in children {
+                    let sub = render_block(child, children_by_parent, lazy, include_html, 0);
+                    for line in sub.lines() {
+                        buf.push_str(&format!("{indent}> {line}\n"));
+                    }
                 }
             }
             buf
@@ -173,7 +184,8 @@ fn render_block(
                 .and_then(Value::as_str)
                 .unwrap_or("");
             let code = extract_raw_code(&content, &block.plain_text);
-            format!("{indent}```{lang}\n{code}\n{indent}```\n")
+            let fence = backtick_fence_for(&code);
+            format!("{indent}{fence}{lang}\n{code}\n{indent}{fence}\n")
         }
         "math_block" => {
             let latex = props
@@ -262,7 +274,8 @@ fn render_block(
                 html.len()
             );
             if include_html && !html.is_empty() {
-                buf.push_str(&format!("{indent}```html\n{html}\n{indent}```\n"));
+                let fence = backtick_fence_for(html);
+                buf.push_str(&format!("{indent}{fence}html\n{html}\n{indent}{fence}\n"));
             }
             buf
         }
@@ -336,6 +349,7 @@ fn apply_marks(text: &str, marks: Option<&Vec<Value>>) -> String {
             "bold" | "strong" => s = format!("**{s}**"),
             "italic" | "em" => s = format!("*{s}*"),
             "strike" => s = format!("~~{s}~~"),
+            "highlight" => s = format!("=={s}=="),
             "underline" => s = format!("<u>{s}</u>"),
             "link" => {
                 if let Some(href) = mark
@@ -350,6 +364,20 @@ fn apply_marks(text: &str, marks: Option<&Vec<Value>>) -> String {
         }
     }
     s
+}
+
+fn backtick_fence_for(text: &str) -> String {
+    let mut max_run = 0_usize;
+    let mut cur = 0_usize;
+    for ch in text.chars() {
+        if ch == '`' {
+            cur += 1;
+            max_run = max_run.max(cur);
+        } else {
+            cur = 0;
+        }
+    }
+    "`".repeat(max_run.max(2) + 1)
 }
 
 fn extract_raw_code(content: &Value, fallback: &str) -> String {

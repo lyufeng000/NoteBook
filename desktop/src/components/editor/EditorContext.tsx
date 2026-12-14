@@ -19,9 +19,7 @@ export interface EditorContextValue {
   config: AppConfig
   resolvedTheme: 'light' | 'dark'
   allPages: Page[]
-  tocItems: TocItem[]
   viewportSize: EditorViewportSize
-  loadingBlockIds: ReadonlySet<string>
   setBlockLoading: (blockId: string, loading: boolean) => void
   onLoadChildBlocks: (parentBlockId: string) => Promise<Block[]>
   onUploadAsset: (file: File) => Promise<AssetUploadResult>
@@ -35,8 +33,12 @@ export interface EditorContextValue {
 }
 
 const EditorContext = createContext<EditorContextValue | null>(null)
+const EditorTocContext = createContext<TocItem[]>([])
+const EditorLoadingContext = createContext<ReadonlySet<string>>(new Set())
 
 export const EditorContextProvider = EditorContext.Provider
+export const EditorTocProvider = EditorTocContext.Provider
+export const EditorLoadingProvider = EditorLoadingContext.Provider
 
 export function useEditorContext(): EditorContextValue {
   const ctx = useContext(EditorContext)
@@ -44,4 +46,12 @@ export function useEditorContext(): EditorContextValue {
     throw new Error('useEditorContext must be used inside EditorContextProvider')
   }
   return ctx
+}
+
+export function useEditorToc(): TocItem[] {
+  return useContext(EditorTocContext)
+}
+
+export function useEditorLoading(): ReadonlySet<string> {
+  return useContext(EditorLoadingContext)
 }

@@ -20,7 +20,8 @@ pub fn search_global(
     query: &str,
     options: &SearchOptions,
 ) -> CoreResult<Vec<SearchHit>> {
-    let trimmed = query.trim();
+    let clean_query: String = query.chars().filter(|c| *c != '\0').collect();
+    let trimmed = clean_query.trim();
     if trimmed.is_empty() {
         return Ok(Vec::new());
     }
@@ -31,7 +32,7 @@ pub fn search_global(
     }
 
     let can_use_fts_trigram = terms.iter().all(|t| t.chars().count() >= 3);
-    let lower_terms: Vec<String> = terms.iter().map(|t| t.to_lowercase()).collect();
+    let lower_terms: Vec<String> = terms.iter().map(|t| fold_search_str(t)).collect();
 
     let raw_rows: Vec<(String, String, String, String, f64)> = if can_use_fts_trigram {
         let fts_expr = terms
@@ -70,7 +71,7 @@ pub fn search_global(
             let plain_text: String = row.get(3)?;
             let score: f64 = row.get(4)?;
             if !block_id.is_empty() {
-                let text_lower = plain_text.to_lowercase();
+                let text_lower = fold_search_str(&plain_text);
                 if !lower_terms.iter().any(|t| text_lower.contains(t)) {
                     continue;
                 }
@@ -108,8 +109,8 @@ pub fn search_global(
             let page_name: String = row.get(2)?;
             let plain_text: String = row.get(3)?;
             let updated_at: i64 = row.get(4)?;
-            let page_lower = page_name.to_lowercase();
-            let text_lower = plain_text.to_lowercase();
+            let page_lower = fold_search_str(&page_name);
+            let text_lower = fold_search_str(&plain_text);
             let (valid, score) = if block_id.is_empty() {
                 let title_matches = lower_terms.iter().all(|t| page_lower.contains(t));
                 (title_matches, -10.0_f64)
@@ -196,13 +197,13 @@ pub fn search_global(
                 block_id: None,
                 block_type: None,
                 matched_in: SearchMatchLocation::Title,
-                snippet: make_snippet(&page_name, terms[0], 40),
+                snippet: make_snippet_for_terms(&page_name, &terms, 40),
                 score,
                 ancestor_block_ids: Vec::new(),
             });
         } else {
             // Skip duplicate block hits that only matched on page_name when plain_text doesn't contain any term.
-            let text_lower = plain_text.to_lowercase();
+            let text_lower = fold_search_str(&plain_text);
             let text_matches = lower_terms.iter().any(|t| text_lower.contains(t));
             if !text_matches {
                 if seen_title_pages.insert(page_id.clone()) {
@@ -215,7 +216,7 @@ pub fn search_global(
                         block_id: None,
                         block_type: None,
                         matched_in: SearchMatchLocation::Title,
-                        snippet: make_snippet(&page_name, terms[0], 40),
+                        snippet: make_snippet_for_terms(&page_name, &terms, 40),
                         score,
                         ancestor_block_ids: Vec::new(),
                     });
@@ -250,7 +251,7 @@ pub fn search_global(
                 block_id: Some(block_id),
                 block_type,
                 matched_in: SearchMatchLocation::Content,
-                snippet: make_snippet(&plain_text, terms[0], 48),
+                snippet: make_snippet_for_terms(&plain_text, &terms, 48),
                 score,
                 ancestor_block_ids: ancestors,
             });
@@ -267,6 +268,13 @@ struct FoldedChars {
     owners: Vec<usize>,
 }
 
+fn fold_search_str(s: &str) -> String {
+    s.to_lowercase()
+        .chars()
+        .map(|c| if c == 'ς' { 'σ' } else { c })
+        .collect()
+}
+
 fn fold_chars(orig: &[char], case_sensitive: bool) -> FoldedChars {
     if case_sensitive {
         return FoldedChars {
@@ -278,7 +286,7 @@ fn fold_chars(orig: &[char], case_sensitive: bool) -> FoldedChars {
     let mut owners = Vec::new();
     for (owner, &ch) in orig.iter().enumerate() {
         for lower in ch.to_lowercase() {
-            chars.push(lower);
+            chars.push(if lower == 'ς' { 'σ' } else { lower });
             owners.push(owner);
         }
     }
@@ -335,7 +343,7 @@ pub fn search_in_page(
     let needle_chars: Vec<char> = if case_sensitive {
         trimmed_query.chars().collect()
     } else {
-        trimmed_query.to_lowercase().chars().collect()
+        fold_search_str(trimmed_query).chars().collect()
     };
     let needle_len = needle_chars.len();
     if needle_len == 0 {
@@ -434,16 +442,19 @@ pub fn search_in_page(
     })
 }
 
-fn make_snippet(text: &str, needle: &str, radius: usize) -> String {
+fn make_snippet_for_terms(text: &str, terms: &[&str], radius: usize) -> String {
     let orig: Vec<char> = text.chars().collect();
     if orig.len() <= radius * 2 + 12 {
         return text.to_string();
     }
     let folded = fold_chars(&orig, false);
-    let needle_chars: Vec<char> = needle.to_lowercase().chars().collect();
-    let nlen = needle_chars.len();
     let mut match_range: Option<(usize, usize)> = None;
-    if nlen > 0 {
+    for term in terms {
+        let needle_chars: Vec<char> = fold_search_str(term).chars().collect();
+        let nlen = needle_chars.len();
+        if nlen == 0 {
+            continue;
+        }
         let mut idx = 0_usize;
         while idx + nlen <= folded.chars.len() {
             if let Some(range) = aligned_casefold_match(&folded, idx, &needle_chars) {
@@ -451,6 +462,9 @@ fn make_snippet(text: &str, needle: &str, radius: usize) -> String {
                 break;
             }
             idx += 1;
+        }
+        if match_range.is_some() {
+            break;
         }
     }
     let (m_start, m_end) = match_range.unwrap_or((0, 0));

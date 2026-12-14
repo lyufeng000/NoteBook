@@ -2,12 +2,12 @@ import { useEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { Node, mergeAttributes } from '@tiptap/core'
 import { NodeViewWrapper, ReactNodeViewRenderer, type NodeViewProps } from '@tiptap/react'
-import { ArrowUpRight, Link2, Search } from 'lucide-react'
+import { ArrowUpRight, Link2, Search, Trash2 } from 'lucide-react'
 import { PageIcon } from '@/components/layout/PageIcon'
 import { useEditorContext } from '../EditorContext'
 import { AdaptiveGlassInput, FloatingGlassSurface } from '../FloatingGlassSurface'
 
-function SubpageLinkNodeView({ node, updateAttributes, editor, selected }: NodeViewProps) {
+function SubpageLinkNodeView({ node, updateAttributes, editor, getPos, selected, deleteNode }: NodeViewProps) {
   const ctx = useEditorContext()
   const glassEnabled = ctx.config.appearance.liquid_glass_enabled
   const targetPageId = String(node.attrs.targetPageId ?? '')
@@ -25,17 +25,40 @@ function SubpageLinkNodeView({ node, updateAttributes, editor, selected }: NodeV
   const displayIcon = livePage?.icon || null
 
   useEffect(() => {
+    if (!editor.isEditable || editor.isDestroyed) return
+    if (!livePage || livePage.name === storedName) return
+    const pos = typeof getPos === 'function' ? getPos() : null
+    if (typeof pos !== 'number') return
+    const curNode = editor.state.doc.nodeAt(pos)
+    if (!curNode || curNode.type.name !== 'subpageLink') return
+    const tr = editor.state.tr.setNodeMarkup(pos, undefined, {
+      ...curNode.attrs,
+      targetPageName: livePage.name,
+    })
+    tr.setMeta('addToHistory', false)
+    editor.view.dispatch(tr)
+  }, [editor, getPos, livePage, storedName])
+
+  useEffect(() => {
     if (!pickerOpen) {
       setCoords(null)
+      setSearch('')
       return
     }
-    const rect = wrapRef.current?.getBoundingClientRect()
-    if (rect) {
+    const updateCoords = () => {
+      const rect = wrapRef.current?.getBoundingClientRect()
+      if (!rect) return
       const w = 320
+      const h = popoverRef.current?.offsetHeight || 280
       const x = Math.max(12, Math.min(window.innerWidth - w - 12, rect.left))
-      const y = rect.bottom + 8 + 260 < window.innerHeight ? rect.bottom + 8 : Math.max(12, rect.top - 260)
+      const y =
+        rect.bottom + 8 + h < window.innerHeight
+          ? rect.bottom + 8
+          : Math.max(12, rect.top - h - 8)
       setCoords({ x, y })
     }
+    updateCoords()
+    const raf = requestAnimationFrame(updateCoords)
     const handleOutside = (e: MouseEvent) => {
       const target = e.target as globalThis.Node
       if (
@@ -47,7 +70,14 @@ function SubpageLinkNodeView({ node, updateAttributes, editor, selected }: NodeV
       }
     }
     document.addEventListener('mousedown', handleOutside)
-    return () => document.removeEventListener('mousedown', handleOutside)
+    window.addEventListener('scroll', updateCoords, true)
+    window.addEventListener('resize', updateCoords)
+    return () => {
+      cancelAnimationFrame(raf)
+      document.removeEventListener('mousedown', handleOutside)
+      window.removeEventListener('scroll', updateCoords, true)
+      window.removeEventListener('resize', updateCoords)
+    }
   }, [pickerOpen])
 
   const filteredPages = ctx.allPages.filter(
@@ -69,13 +99,25 @@ function SubpageLinkNodeView({ node, updateAttributes, editor, selected }: NodeV
       className={`nb-subpage-link group relative ${selected ? 'is-selected' : ''}`}
       contentEditable={false}
     >
-      <button
-        type="button"
-        onClick={() => {
+      <div
+        role="link"
+        tabIndex={0}
+        onClick={(e) => {
+          if (e.ctrlKey || e.metaKey || e.shiftKey) return
           if (targetPageId && livePage) {
             ctx.onNavigatePage(targetPageId)
-          } else {
+          } else if (editor.isEditable) {
             setPickerOpen(true)
+          }
+        }}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter' || e.key === ' ') {
+            e.preventDefault()
+            if (targetPageId && livePage) {
+              ctx.onNavigatePage(targetPageId)
+            } else if (editor.isEditable) {
+              setPickerOpen(true)
+            }
           }
         }}
         className="nb-subpage-link-card"
@@ -94,20 +136,34 @@ function SubpageLinkNodeView({ node, updateAttributes, editor, selected }: NodeV
         )}
         <span className="font-mono text-[11px] text-neutral-400">{targetPageId}</span>
         <ArrowUpRight className="h-4 w-4 shrink-0 text-neutral-400 transition-transform group-hover:translate-x-0.5 group-hover:-translate-y-0.5 group-hover:text-[var(--nb-accent)]" />
-      </button>
+      </div>
 
       {editor.isEditable && (
-        <button
-          type="button"
-          title="切换链接目标页面"
-          onClick={(e) => {
-            e.stopPropagation()
-            setPickerOpen((v) => !v)
-          }}
-          className="nb-subpage-switch-btn nb-glass-micro rounded-full"
-        >
-          <Link2 className="h-3.5 w-3.5" />
-        </button>
+        <div className="flex shrink-0 items-center gap-1">
+          <button
+            type="button"
+            title="切换链接目标页面"
+            onClick={(e) => {
+              e.stopPropagation()
+              setPickerOpen((v) => !v)
+            }}
+            className="nb-subpage-switch-btn nb-glass-micro rounded-full"
+          >
+            <Link2 className="h-3.5 w-3.5" />
+          </button>
+          <button
+            type="button"
+            title="删除子页面卡片"
+            aria-label="删除子页面卡片"
+            onClick={(e) => {
+              e.stopPropagation()
+              deleteNode()
+            }}
+            className="nb-subpage-switch-btn nb-glass-micro rounded-full hover:text-red-600 dark:hover:text-red-400"
+          >
+            <Trash2 className="h-3.5 w-3.5" />
+          </button>
+        </div>
       )}
 
       {pickerOpen &&
@@ -115,7 +171,7 @@ function SubpageLinkNodeView({ node, updateAttributes, editor, selected }: NodeV
         createPortal(
           <div
             ref={popoverRef}
-            style={{ position: 'fixed', left: `${coords.x}px`, top: `${coords.y}px`, zIndex: 70 }}
+            style={{ position: 'fixed', left: `${coords.x}px`, top: `${coords.y}px`, zIndex: 40 }}
             onMouseDown={(e) => e.stopPropagation()}
           >
             <FloatingGlassSurface

@@ -2,6 +2,7 @@ import { FieldError } from '@ui-sdk/react/field'
 import { Input, InputGroup, createInputController } from '@ui-sdk/react/input'
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ComponentProps, type MouseEvent, type ReactNode } from 'react'
 
+import { isGlassReducedMotion } from './engine'
 import { GlassLayer, type GlassMaterial, type GlassOptics } from './glass-layer'
 
 export type GlassInputSize = 'sm' | 'md' | 'lg'
@@ -109,7 +110,7 @@ function springCurve({ bounce, visualDuration }: { bounce: number; visualDuratio
   return { ms: Math.round(seconds * 1000), easing: `linear(${points.join(', ')})` }
 }
 
-const reduced = () => typeof matchMedia === 'function' && matchMedia('(prefers-reduced-motion: reduce)').matches
+const reduced = () => isGlassReducedMotion()
 
 /**
  * Starts an animation on the frame it was asked for, as motion does (its time counts from that

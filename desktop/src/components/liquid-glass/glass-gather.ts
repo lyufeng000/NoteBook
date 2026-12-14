@@ -1,5 +1,5 @@
 import { drawDom } from './dom-snapshot'
-import { clamp, getGlassEngine, surfaceColorOf } from './engine'
+import { clamp, getGlassEngine, isGlassReducedMotion, surfaceColorOf } from './engine'
 
 /**
  * The lean and the ripple. `span` is the length the field is measured by, in CSS px (glimm: the
@@ -477,8 +477,19 @@ function play(
 /** Whether the page can be gathered here and now: not under reduced motion, not on a hidden page, and with WebGL2. */
 export function canGather() {
   if (typeof window === 'undefined' || document.hidden) return false
-  if (matchMedia('(prefers-reduced-motion: reduce)').matches) return false
+  if (isGlassReducedMotion()) return false
   return !!getGlassEngine() && !!fieldOf()
+}
+
+export function disposeGlassGather() {
+  running?.end()
+  running = null
+  if (field) {
+    if (field.tex) field.gl.deleteTexture(field.tex)
+    field.canvas.remove()
+    field.gl.getExtension('WEBGL_lose_context')?.loseContext()
+    field = undefined
+  }
 }
 
 /**

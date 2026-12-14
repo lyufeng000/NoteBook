@@ -1,4 +1,5 @@
 import {
+  AlertCircle,
   CheckCircle2,
   Download,
   FileArchive,
@@ -68,6 +69,12 @@ export function TransferDialog({
     }
   }, [open, groups, targetGroupId, activePage?.group_id])
 
+  useEffect(() => {
+    if (!activePage && exportScope === 'subtree') {
+      setExportScope('all')
+    }
+  }, [activePage, exportScope])
+
   const groupSelectOptions = useMemo(
     () => groups.map((g) => ({ value: g.id, label: g.name })),
     [groups]
@@ -129,7 +136,7 @@ export function TransferDialog({
         }
         if (!outputPath) {
           setBusy(false)
-          return
+          return { __nbCancelled: true } as unknown as void
         }
       }
 
@@ -155,6 +162,10 @@ export function TransferDialog({
     setBusy(true)
     setLastResult(null)
     try {
+      if (beforeAction) {
+        const saved = await beforeAction().catch(() => false)
+        if (!saved) throw new Error('当前编辑尚未保存，已取消导入')
+      }
       let sourcePath = ''
       if (isTauriEnv()) {
         const picked =
@@ -172,7 +183,7 @@ export function TransferDialog({
               })
         if (!picked) {
           setBusy(false)
-          return
+          return { __nbCancelled: true } as unknown as void
         }
         sourcePath = picked
       } else {
@@ -210,6 +221,7 @@ export function TransferDialog({
       open={open}
       onOpenChange={onOpenChange}
       glassEnabled={glassEnabled}
+      dismissible={!busy}
       title="导入与导出"
       description="支持单文件 .nb 无损备份与子树分享（VACUUM INTO）、Markdown 目录 / 独立静态 HTML 导出，以及 Notion / Obsidian 迁移。"
       maxWidthClass="w-[min(42rem,calc(100vw-2rem))]"
@@ -219,6 +231,7 @@ export function TransferDialog({
           material="tinted"
           size="sm"
           pull={true}
+          disabled={busy}
           onClick={() => onOpenChange(false)}
           className="bg-white text-neutral-900 dark:bg-neutral-800 dark:text-neutral-100"
         >
@@ -251,7 +264,11 @@ export function TransferDialog({
               : 'border-red-500/30 bg-red-500/10 text-[var(--nb-danger)]'
           )}
         >
-          <CheckCircle2 className="mt-0.5 size-4 shrink-0" />
+          {lastResult.ok ? (
+            <CheckCircle2 className="mt-0.5 size-4 shrink-0" />
+          ) : (
+            <AlertCircle className="mt-0.5 size-4 shrink-0" />
+          )}
           <div className="min-w-0 flex-1 break-all">
             <div>{lastResult.message}</div>
             {lastResult.output_path && (

@@ -1,10 +1,11 @@
 import { Node, mergeAttributes } from '@tiptap/core'
 import { NodeViewWrapper, ReactNodeViewRenderer, type NodeViewProps } from '@tiptap/react'
 import { ChevronRight, ListTree } from 'lucide-react'
-import { useEditorContext } from '../EditorContext'
+import { useEditorContext, useEditorToc } from '../EditorContext'
 
 function TocBlockNodeView({ node, selected }: NodeViewProps) {
   const ctx = useEditorContext()
+  const tocItems = useEditorToc()
   const blockId = typeof node.attrs.blockId === 'string' ? node.attrs.blockId : undefined
 
   return (
@@ -19,16 +20,16 @@ function TocBlockNodeView({ node, selected }: NodeViewProps) {
       <div className="nb-toc-header">
         <ListTree className="h-3.5 w-3.5" />
         <span>页内目录</span>
-        <span className="ml-auto text-[11px] opacity-60">{ctx.tocItems.length} 项</span>
+        <span className="ml-auto text-[11px] opacity-60">{tocItems.length} 项</span>
       </div>
 
-      {ctx.tocItems.length === 0 ? (
+      {tocItems.length === 0 ? (
         <div className="px-2 py-2 text-xs text-neutral-400">
           当前页面暂无 H1–H4 标题，添加标题后会自动同步目录
         </div>
       ) : (
         <ul className="nb-toc-list">
-          {ctx.tocItems.map((item) => (
+          {tocItems.map((item) => (
             <li
               key={item.blockId}
               style={{ paddingLeft: `${(item.level - 1) * 14}px` }}

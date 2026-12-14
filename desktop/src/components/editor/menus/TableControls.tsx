@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import type { Editor } from '@tiptap/core'
 import {
   ArrowDownToLine,
@@ -28,6 +28,7 @@ export interface TableControlsProps {
  */
 export function TableControls({ editor }: TableControlsProps) {
   const ctx = useEditorContext()
+  const barRef = useRef<HTMLDivElement>(null)
   const [barPos, setBarPos] = useState<{ x: number; y: number; visible: boolean }>({
     x: 0,
     y: 0,
@@ -35,15 +36,20 @@ export function TableControls({ editor }: TableControlsProps) {
   })
 
   useEffect(() => {
+    let observedTable: HTMLElement | null = null
+    let tableRo: ResizeObserver | null = null
+
     const sync = () => {
       const active = document.activeElement
+      const focusedToolbar = Boolean(active && barRef.current?.contains(active))
       const focusedInnerControl =
         active &&
+        !focusedToolbar &&
         (active.tagName === 'INPUT' || active.tagName === 'TEXTAREA' || active.tagName === 'SELECT')
       const focusedInsideEditor =
-        Boolean(active) && !focusedInnerControl && editor.view.dom.contains(active)
+        focusedToolbar || (Boolean(active) && !focusedInnerControl && editor.view.dom.contains(active))
 
-      if (!editor.isEditable || !editor.isFocused || !focusedInsideEditor || !editor.isActive('table')) {
+      if (!editor.isEditable || (!editor.isFocused && !focusedToolbar) || !focusedInsideEditor || !editor.isActive('table')) {
         setBarPos((prev) => (prev.visible ? { ...prev, visible: false } : prev))
         return
       }
@@ -52,9 +58,20 @@ export function TableControls({ editor }: TableControlsProps) {
         if ($from.node(d).type.name === 'table') {
           const dom = editor.view.nodeDOM($from.before(d))
           if (dom instanceof HTMLElement) {
+            if (dom !== observedTable && typeof ResizeObserver !== 'undefined') {
+              tableRo?.disconnect()
+              observedTable = dom
+              tableRo = new ResizeObserver(sync)
+              tableRo.observe(dom)
+            }
             const rect = dom.getBoundingClientRect()
-            const x = Math.max(180, Math.min(window.innerWidth - 180, rect.left + rect.width / 2))
-            const y = Math.max(54, rect.top - 8)
+            if (rect.height === 0 || rect.bottom < 56 || rect.top > window.innerHeight - 16) {
+              setBarPos((prev) => (prev.visible ? { ...prev, visible: false } : prev))
+              return
+            }
+            const halfW = Math.max(200, (barRef.current?.offsetWidth ?? 390) / 2 + 12)
+            const x = Math.max(halfW, Math.min(window.innerWidth - halfW, rect.left + rect.width / 2))
+            const y = Math.max(58, rect.top - 8)
             setBarPos({ x, y, visible: true })
             return
           }
@@ -69,13 +86,16 @@ export function TableControls({ editor }: TableControlsProps) {
     editor.on('blur', sync)
     document.addEventListener('focusin', sync)
     window.addEventListener('scroll', sync, true)
+    window.addEventListener('resize', sync)
     return () => {
+      tableRo?.disconnect()
       editor.off('selectionUpdate', sync)
       editor.off('update', sync)
       editor.off('focus', sync)
       editor.off('blur', sync)
       document.removeEventListener('focusin', sync)
       window.removeEventListener('scroll', sync, true)
+      window.removeEventListener('resize', sync)
     }
   }, [editor])
 
@@ -83,12 +103,13 @@ export function TableControls({ editor }: TableControlsProps) {
 
   return (
     <div
+      ref={barRef}
       style={{
         position: 'fixed',
         left: `${barPos.x}px`,
         top: `${barPos.y}px`,
         transform: 'translate(-50%, -100%)',
-        zIndex: 50,
+        zIndex: 35,
       }}
       onMouseDown={(e) => e.preventDefault()}
     >

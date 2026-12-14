@@ -6,7 +6,7 @@ use notebook_core::{
 use serde_json::{json, Value};
 
 use crate::cli::{ConfigAction, ConfigCmd, TrashAction, TrashCmd, TrashKindArg, VacuumArgs};
-use crate::commands::{open_store, open_store_existing, resolve_cli_paths};
+use crate::commands::{open_store_existing, open_store_existing_writable, resolve_cli_paths};
 use crate::error::{CliError, CliResult};
 use crate::output::{format_timestamp_ms, print_json, print_pretty_json};
 
@@ -135,7 +135,7 @@ pub fn run_vacuum(
     json_out: bool,
 ) -> CliResult<()> {
     let keep_snapshot_refs = !args.drop_snapshot_assets;
-    let (mut store, resolved) = open_store(db_override, base_dir)?;
+    let (mut store, resolved) = open_store_existing_writable(db_override, base_dir)?;
     let res = store.gc_orphan_assets(GcOptions {
         keep_snapshot_refs,
         run_vacuum: true,
@@ -184,7 +184,7 @@ pub fn run_trash(
     let (mut store, _) = if matches!(&cmd.action, TrashAction::List) {
         open_store_existing(db_override, base_dir)?
     } else {
-        open_store(db_override, base_dir)?
+        open_store_existing_writable(db_override, base_dir)?
     };
 
     match &cmd.action {
@@ -248,7 +248,43 @@ pub fn run_trash(
             expired,
         } => {
             if *expired && target.is_none() {
-                let res = store.purge_expired_trash(None)?;
+                let res = if let Some(filter_kind) = kind {
+                    let target_kind = match filter_kind {
+                        TrashKindArg::Page => TrashItemKind::Page,
+                        TrashKindArg::Group => TrashItemKind::Group,
+                    };
+                    let now = notebook_core::id::now_ms();
+                    let items = store.list_trash()?;
+                    let mut purged_groups = 0_usize;
+                    let mut purged_pages = 0_usize;
+                    for item in items {
+                        if item.kind == target_kind && item.expires_at <= now {
+                            match item.kind {
+                                TrashItemKind::Page => {
+                                    purged_pages += store.permanently_delete_page(&item.id)?;
+                                }
+                                TrashItemKind::Group => {
+                                    purged_pages += store.permanently_delete_group(&item.id)?;
+                                    purged_groups += 1;
+                                }
+                            }
+                        }
+                    }
+                    let gc = if (purged_groups > 0 || purged_pages > 0)
+                        && store.config().advanced.auto_gc_on_empty_trash
+                    {
+                        Some(store.gc_orphan_assets(GcOptions::default())?)
+                    } else {
+                        None
+                    };
+                    notebook_core::EmptyTrashResult {
+                        purged_groups,
+                        purged_pages,
+                        gc,
+                    }
+                } else {
+                    store.purge_expired_trash(None)?
+                };
                 if json_out {
                     print_json(&res)?;
                 } else {

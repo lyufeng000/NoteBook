@@ -34,6 +34,24 @@ pub fn export_html(
             "HTML export destination path cannot be empty".into(),
         ));
     }
+    if dest_path.is_dir() {
+        return Err(CoreError::Validation(format!(
+            "HTML export destination must be a file path, not a directory: {}",
+            dest_path.display()
+        )));
+    }
+    if let Some(current_db) = store.db().path() {
+        if let Ok(c_db) = fs::canonicalize(current_db) {
+            if let Ok(c_dest) = fs::canonicalize(dest_path) {
+                if c_db == c_dest {
+                    return Err(CoreError::Validation(
+                        "Cannot overwrite the currently open notebook database with HTML export"
+                            .into(),
+                    ));
+                }
+            }
+        }
+    }
     if let Some(parent) = dest_path.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent)?;
@@ -233,8 +251,11 @@ pub fn export_html(
         styles = STATIC_EXPORT_CSS,
         block_colors_css = block_colors_css,
         multi_cls = if multi_page { " has-sidebar" } else { "" },
-        first_page_json = serde_json::to_string(&first_page_id)?,
         runtime_script = STATIC_EXPORT_JS,
+        first_page_json = serde_json::to_string(&first_page_id)?
+            .replace('<', "\\u003c")
+            .replace('>', "\\u003e")
+            .replace('&', "\\u0026"),
     );
 
     fs::write(dest_path, html.as_bytes())?;
@@ -497,7 +518,7 @@ fn render_block_html(
                 .get("asset_hash")
                 .or_else(|| props.get("assetHash"))
                 .and_then(Value::as_str)
-                .and_then(|h| asset_data_uris.get(h).cloned())
+                .and_then(|h| asset_data_uris.get(&h.trim().to_ascii_lowercase()).cloned())
                 .or_else(|| {
                     props
                         .get("src")
@@ -609,15 +630,18 @@ fn render_html_embed(blk_id_attr: &str, props: &Value, initial_theme: &str) -> S
         }
     };
 
-    let wrap_cls = if width_mode == "viewport_pct" {
-        "nb-embed-wrap is-viewport-width"
+    let (wrap_cls, wrap_style) = if width_mode == "viewport_pct" {
+        (
+            "nb-embed-wrap is-viewport-width",
+            format!("--nb-embed-vw:{width_pct}vw"),
+        )
     } else {
-        "nb-embed-wrap"
+        ("nb-embed-wrap", format!("width:{width_pct}%"))
     };
 
     let srcdoc = inject_export_iframe_bridge(raw_html, initial_theme, allow_external_cdn);
     format!(
-        "<section id=\"blk-{blk_id_attr}\" class=\"{wrap_cls}\" style=\"width:{width_pct}%\" data-height-mode=\"{}\"><div class=\"nb-embed-bar\"><span>{}</span><span class=\"nb-embed-meta\">{}% · {}</span></div><div class=\"nb-embed-stage\" style=\"{stage_style}\"><iframe class=\"nb-embed-iframe\" sandbox=\"allow-scripts allow-forms allow-popups\" srcdoc=\"{}\" title=\"{}\"></iframe></div></section>",
+        "<section id=\"blk-{blk_id_attr}\" class=\"{wrap_cls}\" style=\"{wrap_style}\" data-height-mode=\"{}\"><div class=\"nb-embed-bar\"><span>{}</span><span class=\"nb-embed-meta\">{}% · {}</span></div><div class=\"nb-embed-stage\" style=\"{stage_style}\"><iframe class=\"nb-embed-iframe\" sandbox=\"allow-scripts allow-forms allow-popups\" srcdoc=\"{}\" title=\"{}\"></iframe></div></section>",
         escape_html_attr(height_mode),
         escape_html(title),
         width_pct,
@@ -627,7 +651,7 @@ fn render_html_embed(blk_id_attr: &str, props: &Value, initial_theme: &str) -> S
     )
 }
 
-const EMBED_OFFLINE_CSP: &str = "default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval' blob:; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; media-src data: blob:; connect-src 'none';";
+const EMBED_OFFLINE_CSP: &str = "default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval' blob:; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; media-src data: blob:; connect-src 'none'; form-action 'none'; base-uri 'none';";
 
 const EMBED_RESIZE_BRIDGE_SCRIPT: &str = r##"<script id="nb-host-resize-bridge">(function(){if(window.__nbExportResizeBridge)return;window.__nbExportResizeBridge=true;var lastH=-1;var raf=0;function report(){raf=0;try{var root=document.getElementById("nb-root")||document.body||document.documentElement;var body=document.body;var de=document.documentElement;var h=Math.ceil(Math.max(root.scrollHeight,body?body.scrollHeight:0,de?de.scrollHeight:0));if(h>0&&h!==lastH){lastH=h;window.parent.postMessage({type:"nb-html-embed-resize",height:h},"*");}}catch(_){}}function schedule(){if(!raf)raf=window.requestAnimationFrame?window.requestAnimationFrame(report):window.setTimeout(report,16);}if(typeof ResizeObserver!=="undefined"){var ro=new ResizeObserver(schedule);ro.observe(document.documentElement);if(document.body)ro.observe(document.body);}window.addEventListener("load",schedule);window.addEventListener("resize",schedule);document.addEventListener("DOMContentLoaded",schedule);schedule();})();</script>"##;
 
@@ -684,6 +708,7 @@ fn scan_html_tokens(html: &str) -> Vec<HtmlScanToken> {
     let len = bytes.len();
     let mut tokens = Vec::new();
     let mut i = 0_usize;
+    let mut template_depth = 0_usize;
     while i < len {
         let Some(rel) = html[i..].find('<') else {
             break;
@@ -726,16 +751,27 @@ fn scan_html_tokens(html: &str) -> Vec<HtmlScanToken> {
         let Some(end) = find_html_tag_end(html, p) else {
             break;
         };
-        if closing {
-            tokens.push(HtmlScanToken::End {
-                name: name.clone(),
-                start: i,
-            });
-        } else {
-            tokens.push(HtmlScanToken::Start {
-                name: name.clone(),
-                end,
-            });
+        if name == "template" {
+            if closing {
+                template_depth = template_depth.saturating_sub(1);
+            } else {
+                template_depth += 1;
+            }
+            i = end;
+            continue;
+        }
+        if template_depth == 0 {
+            if closing {
+                tokens.push(HtmlScanToken::End {
+                    name: name.clone(),
+                    start: i,
+                });
+            } else {
+                tokens.push(HtmlScanToken::Start {
+                    name: name.clone(),
+                    end,
+                });
+            }
         }
         i = end;
         if !closing
@@ -1753,6 +1789,7 @@ blockquote.nb-quote.nb-bg-custom::before { background: color-mix(in srgb, var(--
 .nb-mark { background: var(--nb-default-mark-bg, rgba(250, 204, 21, 0.35)); color: inherit; padding: 0 0.15em; border-radius: 0.2rem; }
 
 .nb-embed-wrap { margin: 1rem auto; border: 1px solid var(--nb-border); border-radius: 0.75rem; overflow: hidden; background: var(--nb-surface); }
+.nb-embed-wrap.is-viewport-width { width: var(--nb-embed-vw, 100vw); max-width: calc(100vw - 2rem); margin-left: 50%; transform: translateX(-50%); }
 .nb-embed-bar { display: flex; justify-content: space-between; padding: 0.4rem 0.75rem; font-size: 0.78rem; color: var(--nb-muted); border-bottom: 1px solid var(--nb-border); }
 .nb-embed-stage { position: relative; width: 100%; }
 .nb-embed-iframe { position: absolute; inset: 0; width: 100%; height: 100%; border: none; display: block; background: var(--nb-bg); }
@@ -1910,6 +1947,8 @@ const STATIC_EXPORT_JS: &str = r#"
     if (d.type === 'nb-html-embed-resize' && typeof d.height === 'number' && Number.isFinite(d.height)) {
       document.querySelectorAll('iframe.nb-embed-iframe').forEach(function (iframe) {
         if (iframe.contentWindow === ev.source) {
+          const wrap = iframe.closest('.nb-embed-wrap');
+          if (!wrap || wrap.getAttribute('data-height-mode') !== 'auto_height') return;
           const stage = iframe.closest('.nb-embed-stage');
           if (stage) stage.style.height = Math.max(140, Math.min(2600, Math.ceil(d.height))) + 'px';
         }

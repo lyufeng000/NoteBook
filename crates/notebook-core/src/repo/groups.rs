@@ -1,4 +1,4 @@
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 
 use crate::error::{CoreError, CoreResult};
 use crate::id::{new_group_id, now_ms};
@@ -42,16 +42,22 @@ pub fn get_group(conn: &Connection, id: &str) -> CoreResult<Group> {
     .ok_or_else(|| CoreError::GroupNotFound { id: id.to_string() })
 }
 
-pub fn create_group(conn: &Connection, input: CreateGroupInput) -> CoreResult<Group> {
+pub fn create_group(conn: &mut Connection, input: CreateGroupInput) -> CoreResult<Group> {
     let name = input.name.trim();
     if name.is_empty() {
         return Err(CoreError::Validation("Group name cannot be empty".into()));
     }
+    if let Some(v) = input.sort_order {
+        if !v.is_finite() {
+            return Err(CoreError::Validation("Group sort_order must be finite".into()));
+        }
+    }
 
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let sort_order = match input.sort_order {
         Some(v) => v,
         None => {
-            let max_order: Option<f64> = conn.query_row(
+            let max_order: Option<f64> = tx.query_row(
                 "SELECT MAX(sort_order) FROM groups WHERE deleted_at IS NULL",
                 [],
                 |row| row.get(0),
@@ -62,17 +68,25 @@ pub fn create_group(conn: &Connection, input: CreateGroupInput) -> CoreResult<Gr
 
     let now = now_ms();
     let id = new_group_id();
-    conn.execute(
+    tx.execute(
         "INSERT INTO groups (id, name, sort_order, collapsed, deleted_at, created_at, updated_at)
          VALUES (?1, ?2, ?3, 0, NULL, ?4, ?4)",
         params![id, name, sort_order, now],
     )?;
 
-    get_group(conn, &id)
+    let created = get_group(&tx, &id)?;
+    tx.commit()?;
+    Ok(created)
 }
 
-pub fn update_group(conn: &Connection, id: &str, input: UpdateGroupInput) -> CoreResult<Group> {
-    let existing = get_group(conn, id)?;
+pub fn update_group(conn: &mut Connection, id: &str, input: UpdateGroupInput) -> CoreResult<Group> {
+    if let Some(v) = input.sort_order {
+        if !v.is_finite() {
+            return Err(CoreError::Validation("Group sort_order must be finite".into()));
+        }
+    }
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let existing = get_group(&tx, id)?;
     if existing.deleted_at.is_some() {
         return Err(CoreError::Validation(
             "Cannot update a group in trash; restore it first".into(),
@@ -93,7 +107,7 @@ pub fn update_group(conn: &Connection, id: &str, input: UpdateGroupInput) -> Cor
     let next_collapsed = input.collapsed.unwrap_or(existing.collapsed);
     let now = now_ms();
 
-    conn.execute(
+    tx.execute(
         "UPDATE groups SET name = ?1, sort_order = ?2, collapsed = ?3, updated_at = ?4 WHERE id = ?5",
         params![
             next_name,
@@ -104,5 +118,7 @@ pub fn update_group(conn: &Connection, id: &str, input: UpdateGroupInput) -> Cor
         ],
     )?;
 
-    get_group(conn, id)
+    let updated = get_group(&tx, id)?;
+    tx.commit()?;
+    Ok(updated)
 }

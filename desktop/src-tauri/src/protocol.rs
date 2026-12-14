@@ -204,9 +204,48 @@ pub fn resolve_asset_mime(raw: &str) -> ResolvedAssetMime {
     }
 }
 
+const ALLOWED_CORS_ORIGINS: &[&str] = &[
+    "tauri://localhost",
+    "http://tauri.localhost",
+    "https://tauri.localhost",
+    "http://localhost:1420",
+    "http://127.0.0.1:1420",
+    "nb-asset://localhost",
+    "http://nb-asset.localhost",
+];
+
+fn allowed_cors_origin(request: &Request<Vec<u8>>) -> Option<HeaderValue> {
+    let raw = request.headers().get(header::ORIGIN)?.to_str().ok()?.trim();
+    if ALLOWED_CORS_ORIGINS.iter().any(|o| raw.eq_ignore_ascii_case(o)) {
+        HeaderValue::from_str(raw).ok()
+    } else {
+        None
+    }
+}
+
+fn if_none_match_hits(request: &Request<Vec<u8>>, etag_hash: &str) -> bool {
+    let Some(raw) = request
+        .headers()
+        .get(header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok())
+    else {
+        return false;
+    };
+    raw.split(',').any(|token| {
+        let trimmed = token.trim();
+        let trimmed = trimmed.strip_prefix("W/").unwrap_or(trimmed).trim();
+        let unquoted = trimmed.trim_matches('"');
+        unquoted == "*" || unquoted.eq_ignore_ascii_case(etag_hash)
+    })
+}
+
 /// Build a plain-text error response without fallible builder chains (never returns an accidental
 /// empty 200).
-fn plain_response(status: StatusCode, body: &[u8]) -> Response<Vec<u8>> {
+fn plain_response(
+    status: StatusCode,
+    body: &[u8],
+    origin: Option<&HeaderValue>,
+) -> Response<Vec<u8>> {
     let mut resp = Response::new(body.to_vec());
     *resp.status_mut() = status;
     let headers = resp.headers_mut();
@@ -214,10 +253,10 @@ fn plain_response(status: StatusCode, body: &[u8]) -> Response<Vec<u8>> {
         header::CONTENT_TYPE,
         HeaderValue::from_static("text/plain; charset=utf-8"),
     );
-    headers.insert(
-        header::ACCESS_CONTROL_ALLOW_ORIGIN,
-        HeaderValue::from_static("*"),
-    );
+    if let Some(orig) = origin {
+        headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, orig.clone());
+        headers.insert(header::VARY, HeaderValue::from_static("Origin"));
+    }
     headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     headers.insert(
         HeaderName::from_static("x-content-type-options"),
@@ -231,6 +270,7 @@ fn asset_response(
     inline: bool,
     content_len: usize,
     etag: Option<&str>,
+    origin: Option<&HeaderValue>,
     body: Vec<u8>,
 ) -> Response<Vec<u8>> {
     let mut resp = Response::new(body);
@@ -250,10 +290,10 @@ fn asset_response(
             headers.insert(header::ETAG, value);
         }
     }
-    headers.insert(
-        header::ACCESS_CONTROL_ALLOW_ORIGIN,
-        HeaderValue::from_static("*"),
-    );
+    if let Some(orig) = origin {
+        headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, orig.clone());
+        headers.insert(header::VARY, HeaderValue::from_static("Origin"));
+    }
     headers.insert(
         header::CONTENT_DISPOSITION,
         HeaderValue::from_static(if inline { "inline" } else { "attachment" }),
@@ -271,22 +311,23 @@ pub fn handle_asset_request(
     request: Request<Vec<u8>>,
 ) -> Response<Vec<u8>> {
     let method = request.method().clone();
+    let origin = allowed_cors_origin(&request);
 
     if method == Method::OPTIONS {
         let mut resp = Response::new(Vec::new());
         *resp.status_mut() = StatusCode::NO_CONTENT;
         let headers = resp.headers_mut();
-        headers.insert(
-            header::ACCESS_CONTROL_ALLOW_ORIGIN,
-            HeaderValue::from_static("*"),
-        );
+        if let Some(ref orig) = origin {
+            headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, orig.clone());
+            headers.insert(header::VARY, HeaderValue::from_static("Origin"));
+        }
         headers.insert(
             header::ACCESS_CONTROL_ALLOW_METHODS,
             HeaderValue::from_static("GET, HEAD, OPTIONS"),
         );
         headers.insert(
             header::ACCESS_CONTROL_ALLOW_HEADERS,
-            HeaderValue::from_static("*"),
+            HeaderValue::from_static("If-None-Match, Content-Type"),
         );
         headers.insert(
             header::ACCESS_CONTROL_MAX_AGE,
@@ -296,45 +337,111 @@ pub fn handle_asset_request(
     }
 
     if method != Method::GET && method != Method::HEAD {
-        return plain_response(StatusCode::METHOD_NOT_ALLOWED, b"Method Not Allowed");
+        return plain_response(
+            StatusCode::METHOD_NOT_ALLOWED,
+            b"Method Not Allowed",
+            origin.as_ref(),
+        );
     }
 
     let Some(hash) = extract_asset_hash(request.uri()) else {
-        return plain_response(StatusCode::BAD_REQUEST, b"Invalid asset hash");
+        return plain_response(StatusCode::BAD_REQUEST, b"Invalid asset hash", origin.as_ref());
     };
 
-    let blob_res = {
+    enum FetchOutcome {
+        NotModified { etag: String },
+        Head { mime: String, size_bytes: usize, etag: String },
+        Blob { mime: String, etag: String, data: Vec<u8> },
+    }
+
+    let outcome = {
         let Ok(guard) = store.lock() else {
-            return plain_response(StatusCode::INTERNAL_SERVER_ERROR, b"Store lock poisoned");
+            return plain_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                b"Store lock poisoned",
+                origin.as_ref(),
+            );
         };
         let Some(ref store) = *guard else {
-            return plain_response(StatusCode::SERVICE_UNAVAILABLE, b"Store closed");
+            return plain_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                b"Store closed",
+                origin.as_ref(),
+            );
         };
-        store.get_asset(&hash)
+        store.get_asset_meta(&hash).and_then(|meta| {
+            if if_none_match_hits(&request, &meta.hash) {
+                return Ok(FetchOutcome::NotModified { etag: meta.hash });
+            }
+            if method == Method::HEAD {
+                return Ok(FetchOutcome::Head {
+                    mime: meta.mime,
+                    size_bytes: meta.size_bytes.max(0) as usize,
+                    etag: meta.hash,
+                });
+            }
+            let blob = store.get_asset(&hash)?;
+            Ok(FetchOutcome::Blob {
+                mime: blob.meta.mime,
+                etag: blob.meta.hash,
+                data: blob.data,
+            })
+        })
     };
 
-    match blob_res {
-        Ok(blob) => {
-            let resolved = resolve_asset_mime(&blob.meta.mime);
-            let content_len = blob.data.len();
-            let etag = blob.meta.hash;
-            let body = if method == Method::HEAD {
-                Vec::new()
-            } else {
-                blob.data
-            };
+    match outcome {
+        Ok(FetchOutcome::NotModified { etag }) => {
+            let mut resp = Response::new(Vec::new());
+            *resp.status_mut() = StatusCode::NOT_MODIFIED;
+            let headers = resp.headers_mut();
+            if let Ok(value) = HeaderValue::from_str(&format!("\"{etag}\"")) {
+                headers.insert(header::ETAG, value);
+            }
+            headers.insert(
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("public, max-age=31536000, immutable"),
+            );
+            if let Some(ref orig) = origin {
+                headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, orig.clone());
+                headers.insert(header::VARY, HeaderValue::from_static("Origin"));
+            }
+            resp
+        }
+        Ok(FetchOutcome::Head {
+            mime,
+            size_bytes,
+            etag,
+        }) => {
+            let resolved = resolve_asset_mime(&mime);
+            asset_response(
+                resolved.content_type,
+                resolved.inline,
+                size_bytes,
+                Some(etag.as_str()),
+                origin.as_ref(),
+                Vec::new(),
+            )
+        }
+        Ok(FetchOutcome::Blob { mime, etag, data }) => {
+            let resolved = resolve_asset_mime(&mime);
+            let content_len = data.len();
             asset_response(
                 resolved.content_type,
                 resolved.inline,
                 content_len,
                 Some(etag.as_str()),
-                body,
+                origin.as_ref(),
+                data,
             )
         }
         Err(CoreError::AssetNotFound { .. }) => {
-            plain_response(StatusCode::NOT_FOUND, b"Asset not found")
+            plain_response(StatusCode::NOT_FOUND, b"Asset not found", origin.as_ref())
         }
-        Err(err) => plain_response(StatusCode::INTERNAL_SERVER_ERROR, err.to_string().as_bytes()),
+        Err(err) => plain_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            err.to_string().as_bytes(),
+            origin.as_ref(),
+        ),
     }
 }
 
@@ -343,12 +450,21 @@ mod tests {
     use super::*;
 
     fn serve_with_mime(payload: &[u8], mime: &str, method: Method) -> Response<Vec<u8>> {
-        let mut store = NotebookStore::open_in_memory().unwrap();
-        let meta = store.put_asset(payload, mime, Some("asset.bin")).unwrap();
+        let store = NotebookStore::open_in_memory().unwrap();
+        let hash = notebook_core::sha256_hex(payload);
+        store
+            .db()
+            .conn()
+            .execute(
+                "INSERT INTO asset_blobs (hash, mime, filename, size_bytes, data, created_at)
+                 VALUES (?1, ?2, 'asset.bin', ?3, ?4, 0)",
+                (&hash, mime, payload.len() as i64, payload),
+            )
+            .unwrap();
         let shared = Arc::new(Mutex::new(Some(store)));
         let req = Request::builder()
             .method(method)
-            .uri(format!("nb-asset://localhost/{}", meta.hash))
+            .uri(format!("nb-asset://localhost/{hash}"))
             .body(Vec::new())
             .unwrap();
         handle_asset_request(&shared, req)
@@ -573,5 +689,44 @@ mod tests {
             payload.len().to_string().as_str()
         );
         assert!(resp.body().is_empty());
+    }
+
+    #[test]
+    fn etag_if_none_match_returns_304_and_cors_only_allows_known_origins() {
+        let mut store = NotebookStore::open_in_memory().unwrap();
+        let payload = b"png-data-cache-check";
+        let meta = store.put_asset(payload, "image/png", Some("c.png")).unwrap();
+        let shared = Arc::new(Mutex::new(Some(store)));
+
+        let req_allowed = Request::builder()
+            .method(Method::GET)
+            .uri(format!("nb-asset://localhost/{}", meta.hash))
+            .header(header::ORIGIN, "http://tauri.localhost")
+            .header(header::IF_NONE_MATCH, format!("\"{}\"", meta.hash))
+            .body(Vec::new())
+            .unwrap();
+        let resp_allowed = handle_asset_request(&shared, req_allowed);
+        assert_eq!(resp_allowed.status(), StatusCode::NOT_MODIFIED);
+        assert!(resp_allowed.body().is_empty());
+        assert_eq!(
+            resp_allowed.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN).unwrap(),
+            "http://tauri.localhost"
+        );
+
+        let req_evil = Request::builder()
+            .method(Method::GET)
+            .uri(format!("nb-asset://localhost/{}", meta.hash))
+            .header(header::ORIGIN, "https://evil.example")
+            .body(Vec::new())
+            .unwrap();
+        let resp_evil = handle_asset_request(&shared, req_evil);
+        assert_eq!(resp_evil.status(), StatusCode::OK);
+        assert!(
+            resp_evil
+                .headers()
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .is_none(),
+            "disallowed Origin must not receive ACAO"
+        );
     }
 }

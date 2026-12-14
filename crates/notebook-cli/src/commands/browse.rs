@@ -164,7 +164,15 @@ pub fn run_ls(
     }
 
     let output = if let Some(ref parent_query) = args.parent {
-        match store.resolve_page(parent_query) {
+        let resolved_parent = match store.resolve_page(parent_query) {
+            Ok(p) => Ok(p),
+            Err(CoreError::AmbiguousPage { .. }) if requested_group.is_some() => {
+                let req_g = requested_group.as_ref().unwrap();
+                store.resolve_page(&format!("{}/{}", req_g.name, parent_query))
+            }
+            Err(other) => Err(other),
+        };
+        match resolved_parent {
             Ok(parent_page) => {
                 if let Some(requested_group) = requested_group.as_ref() {
                     if requested_group.id != parent_page.group_id {
@@ -228,12 +236,13 @@ pub fn run_ls(
                             items,
                         }
                     }
-                    Err(_) => {
+                    Err(CliError::Core(CoreError::GroupNotFound { .. })) => {
                         return Err(CoreError::PageNotFound {
                             query: parent_query.clone(),
                         }
                         .into());
                     }
+                    Err(other) => return Err(other),
                 }
             }
             Err(err) => return Err(err.into()),

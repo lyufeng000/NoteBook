@@ -50,7 +50,27 @@ export function isFunctionKey(key: string): boolean {
   return FUNCTION_KEY_RE.test(key)
 }
 
+const RESERVED_SHORTCUTS = new Set([
+  'Mod+C',
+  'Mod+V',
+  'Mod+X',
+  'Mod+Z',
+  'Mod+Shift+Z',
+  'Mod+Y',
+  'Mod+A',
+  'Mod+W',
+  'Mod+Q',
+  'Alt+F4',
+])
+
+export function isReservedSystemShortcut(shortcut: string): boolean {
+  const norm = normalizeShortcut(shortcut)
+  return Boolean(norm && RESERVED_SHORTCUTS.has(norm))
+}
+
 export function eventToShortcutString(e: KeyboardEvent): string | null {
+  if (e.isComposing || e.keyCode === 229) return null
+  if (e.key === 'Process' || e.key === 'Dead' || e.key === 'Unidentified') return null
   if (isModifierKey(e.key)) return null
   const hasPrimaryModifier = e.ctrlKey || e.metaKey || e.altKey
   if (!hasPrimaryModifier && !isFunctionKey(e.key)) return null
@@ -138,17 +158,21 @@ export function findShortcutConflict<Action extends string>(
 }
 
 export function matchesShortcut(e: KeyboardEvent, shortcut: string): boolean {
-  if (!shortcut) return false
-  const tokens = shortcut
-    .split('+')
-    .map((s) => s.trim())
-    .filter(Boolean)
+  if (!shortcut || e.isComposing || e.keyCode === 229) return false
+  const tokens = splitShortcutTokens(shortcut)
   if (tokens.length === 0) return false
 
-  const needMod = tokens.includes('Mod') || tokens.includes('Ctrl') || tokens.includes('Cmd')
-  const needAlt = tokens.includes('Alt')
-  const needShift = tokens.includes('Shift')
+  let needMod = false
+  let needAlt = false
+  let needShift = false
+  for (const token of tokens.slice(0, -1)) {
+    const lower = token.toLowerCase()
+    if (PRIMARY_MODIFIER_TOKENS.has(lower)) needMod = true
+    else if (ALT_MODIFIER_TOKENS.has(lower)) needAlt = true
+    else if (SHIFT_MODIFIER_TOKENS.has(lower)) needShift = true
+  }
   const keyToken = tokens[tokens.length - 1]
+  if (!keyToken || normalizeShortcutKeyToken(keyToken) === null) return false
 
   const hasMod = e.ctrlKey || e.metaKey
   if (hasMod !== needMod) return false

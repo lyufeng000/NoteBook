@@ -46,12 +46,31 @@ pub fn export_markdown(
         }
         _ => {
             let workspace = store.get_workspace_tree()?;
-            let multi_group = workspace.groups.len() > 1;
+            let active_groups: Vec<_> = workspace
+                .groups
+                .into_iter()
+                .filter(|gt| !gt.pages.is_empty())
+                .collect();
+            let multi_group = active_groups.len() > 1;
             let mut out = Vec::new();
             let mut used = HashSet::new();
-            for gt in workspace.groups {
+            let mut used_group_dirs: HashSet<String> = HashSet::new();
+            used_group_dirs.insert("assets".to_string());
+            for gt in active_groups {
                 let prefix = if multi_group {
-                    sanitize_filename(&gt.group.name)
+                    let base = sanitize_filename(&gt.group.name);
+                    let mut suffix = 1_usize;
+                    loop {
+                        let cand = if suffix == 1 {
+                            base.clone()
+                        } else {
+                            format!("{base} ({suffix})")
+                        };
+                        if used_group_dirs.insert(cand.to_ascii_lowercase()) {
+                            break cand;
+                        }
+                        suffix += 1;
+                    }
                 } else {
                     String::new()
                 };
@@ -238,7 +257,10 @@ fn plan_tree_paths(
             } else {
                 format!("{dir_prefix}/{candidate_stem}.md")
             };
-            if used_lower_paths.insert(rel_md.to_ascii_lowercase()) {
+            let collides_with_root_assets = !node.children.is_empty()
+                && dir_prefix.is_empty()
+                && candidate_stem.eq_ignore_ascii_case("assets");
+            if !collides_with_root_assets && used_lower_paths.insert(rel_md.to_ascii_lowercase()) {
                 out.push((node.page.clone(), rel_md));
                 break candidate_stem;
             }

@@ -273,11 +273,20 @@ pub fn compute_insert_location(
             after_block.parent_block_id.clone()
         }
     } else if let Some(explicit_parent) = parent_block {
-        if !blocks.iter().any(|b| b.id == explicit_parent) {
-            return Err(CoreError::BlockNotFound {
+        let parent_blk = blocks
+            .iter()
+            .find(|b| b.id == explicit_parent)
+            .ok_or_else(|| CoreError::BlockNotFound {
                 id: explicit_parent.to_string(),
-            }
-            .into());
+            })?;
+        if !matches!(
+            parent_blk.block_type.as_str(),
+            "toggle" | "toggle_heading" | "callout" | "quote"
+        ) {
+            return Err(CliError::Validation(format!(
+                "--parent-block '{}' has type '{}', which cannot contain child blocks (allowed: toggle, toggle_heading, callout, quote)",
+                parent_blk.id, parent_blk.block_type
+            )));
         }
         Some(explicit_parent.to_string())
     } else {

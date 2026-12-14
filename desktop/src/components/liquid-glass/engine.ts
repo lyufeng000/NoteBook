@@ -295,6 +295,15 @@ export type GlassEngine = {
   lit: (view: GlassView) => boolean
   /** Any CSS colour (oklch, var(), color-mix…) → 0..1 RGBA. */
   resolveColor: (css: string) => Rgba
+  dispose: () => void
+}
+
+export function isGlassReducedMotion(): boolean {
+  if (typeof window === 'undefined') return false
+  return (
+    window.matchMedia('(prefers-reduced-motion: reduce)').matches ||
+    document.documentElement.classList.contains('nb-reduced-motion')
+  )
 }
 
 /** Damped spring. `omega` = speed (rad/s), `zeta` = damping ratio (< 1 bounces). Returns true while moving. */
@@ -3091,7 +3100,7 @@ function createEngine(): GlassEngine | null {
     if (dead) return
     const dt = last ? Math.min((now - last) / 1000, 1 / 30) : 1 / 60
     last = now
-    const still = reduced.matches
+    const still = isGlassReducedMotion()
     const target = pointer.active && !still ? 1 : 0
     const before = pointer.mix
     pointer.mix += (target - pointer.mix) * Math.min(1, dt * 6)
@@ -3201,7 +3210,9 @@ function createEngine(): GlassEngine | null {
     if (turning.size || waiting) wake()
   }
   const wake = () => {
-    if (!raf && !dead) raf = requestAnimationFrame(frame)
+    if (!raf && !dead && (views.size > 0 || drivers.size > 0)) {
+      raf = requestAnimationFrame(frame)
+    }
   }
   const invalidateAll = () => {
     for (const v of views) v.dirty = true
@@ -3236,91 +3247,83 @@ function createEngine(): GlassEngine | null {
     scrolling.beside.clear()
     if (any) wake()
   }
-  window.addEventListener(
-    'scroll',
-    (e) => {
-      const box = e.target instanceof Element ? e.target : null
-      if (!box || !mirrored.size) return
-      if (!scrolling.boxes.has(box)) {
-        scrolling.boxes.add(box)
-        let b: DOMRect | undefined
-        for (const [v, a] of mirrored) {
-          if (!v.visible || !a.w || scrolling.beside.has(v) || box.contains(v.canvas)) continue
-          b ??= box.getBoundingClientRect()
-          const c = v.canvas.getBoundingClientRect()
-          if (!(b.right > c.left - a.reach && b.left < c.right + a.reach && b.bottom > c.top - a.reach && b.top < c.bottom + a.reach)) continue
-          scrolling.beside.add(v)
-          v.around = 'moving'
-        }
+  const onScroll = (e: Event) => {
+    if (views.size === 0 && drivers.size === 0) return
+    const box = e.target instanceof Element ? e.target : null
+    if (!box || !mirrored.size) return
+    if (!scrolling.boxes.has(box)) {
+      scrolling.boxes.add(box)
+      let b: DOMRect | undefined
+      for (const [v, a] of mirrored) {
+        if (!v.visible || !a.w || scrolling.beside.has(v) || box.contains(v.canvas)) continue
+        b ??= box.getBoundingClientRect()
+        const c = v.canvas.getBoundingClientRect()
+        if (!(b.right > c.left - a.reach && b.left < c.right + a.reach && b.bottom > c.top - a.reach && b.top < c.bottom + a.reach)) continue
+        scrolling.beside.add(v)
+        v.around = 'moving'
       }
-      // (The event's own time; the wait runs for the boxes too, so that each is measured again on its next run.)
-      scrolling.at = e.timeStamp
-      if (!scrolling.timer) scrolling.timer = window.setTimeout(rested, AROUND_REST)
-    },
-    { passive: true, capture: true },
-  )
+    }
+    scrolling.at = e.timeStamp
+    if (!scrolling.timer) scrolling.timer = window.setTimeout(rested, AROUND_REST)
+  }
+  window.addEventListener('scroll', onScroll, { passive: true, capture: true })
 
-  window.addEventListener(
-    'pointermove',
-    (e) => {
-      if (e.pointerType !== 'mouse') return
-      pointer.x = e.clientX
-      pointer.y = e.clientY
-      pointer.active = true
-      pointer.moved = true
-      wake()
-    },
-    { passive: true },
-  )
-  document.documentElement.addEventListener('pointerleave', () => {
+  const onPointerMoveAim = (e: PointerEvent) => {
+    if (views.size === 0 && drivers.size === 0) return
+    if (e.pointerType !== 'mouse') return
+    pointer.x = e.clientX
+    pointer.y = e.clientY
+    pointer.active = true
+    pointer.moved = true
+    wake()
+  }
+  window.addEventListener('pointermove', onPointerMoveAim, { passive: true })
+
+  const onPointerLeaveDoc = () => {
+    if (views.size === 0 && drivers.size === 0) return
     pointer.active = false
     pointer.moved = true
     wake()
-  })
-  // Pull (PULL): a press holds the innermost glass under it that asks to be pulled, and it is
-  // followed over the whole window until it lets go.
-  window.addEventListener(
-    'pointerdown',
-    (e) => {
-      if (!PULL.on || e.button !== 0 || reduced.matches || !(e.target instanceof Node) || HANDED_ON.has(e)) return
-      let held: GlassView | null = null
-      let heldHost: HTMLElement | null = null
-      for (const v of views) {
-        const host = hostOf(v)
-        if (v.pull !== true || !host || !host.contains(e.target) || host.matches(':disabled, [data-disabled], [aria-disabled="true"]')) continue
-        if (pulls.get(v)?.by) return
-        if (!heldHost || heldHost.contains(host)) {
-          held = v
-          heldHost = host
-        }
+  }
+  document.documentElement.addEventListener('pointerleave', onPointerLeaveDoc)
+
+  const onPullDown = (e: PointerEvent) => {
+    if (views.size === 0 || !PULL.on || e.button !== 0 || isGlassReducedMotion() || !(e.target instanceof Node) || HANDED_ON.has(e)) return
+    let held: GlassView | null = null
+    let heldHost: HTMLElement | null = null
+    for (const v of views) {
+      const host = hostOf(v)
+      if (v.pull !== true || !host || !host.contains(e.target) || host.matches(':disabled, [data-disabled], [aria-disabled="true"]')) continue
+      if (pulls.get(v)?.by) return
+      if (!heldHost || heldHost.contains(host)) {
+        held = v
+        heldHost = host
       }
-      if (!held || !heldHost) return
-      const p = pulledOf(held)
-      // The host's own translate is read while the pull's is off it.
-      if (!p.moved) {
-        const own = getComputedStyle(heldHost).translate
-        p.own = !own || own === 'none' ? null : own.split(' ')
-      }
-      const at = restOf(heldHost, p)
-      p.by = { id: e.pointerId, x: e.clientX, y: e.clientY, nowX: e.clientX, nowY: e.clientY, cx: at.x, cy: at.y, lastX: at.x, lastY: at.y, size: Math.max(heldHost.offsetWidth, heldHost.offsetHeight) }
-      p.driftX = p.driftY = 0
-      held.held = true
+    }
+    if (!held || !heldHost) return
+    const p = pulledOf(held)
+    if (!p.moved) {
+      const own = getComputedStyle(heldHost).translate
+      p.own = !own || own === 'none' ? null : own.split(' ')
+    }
+    const at = restOf(heldHost, p)
+    p.by = { id: e.pointerId, x: e.clientX, y: e.clientY, nowX: e.clientX, nowY: e.clientY, cx: at.x, cy: at.y, lastX: at.x, lastY: at.y, size: Math.max(heldHost.offsetWidth, heldHost.offsetHeight) }
+    p.driftX = p.driftY = 0
+    held.held = true
+    wake()
+  }
+  window.addEventListener('pointerdown', onPullDown, { passive: true, capture: true })
+
+  const onPullMove = (e: PointerEvent) => {
+    if (pulls.size === 0) return
+    for (const p of pulls.values()) {
+      if (p.by?.id !== e.pointerId) continue
+      p.by.nowX = e.clientX
+      p.by.nowY = e.clientY
       wake()
-    },
-    { passive: true, capture: true },
-  )
-  window.addEventListener(
-    'pointermove',
-    (e) => {
-      for (const p of pulls.values()) {
-        if (p.by?.id !== e.pointerId) continue
-        p.by.nowX = e.clientX
-        p.by.nowY = e.clientY
-        wake()
-      }
-    },
-    { passive: true, capture: true },
-  )
+    }
+  }
+  window.addEventListener('pointermove', onPullMove, { passive: true, capture: true })
   const unhold = (e: PointerEvent) => {
     for (const [v, p] of pulls) {
       if (p.by?.id !== e.pointerId) continue
@@ -3336,30 +3339,25 @@ function createEngine(): GlassEngine | null {
     pointer.moved = true
     wake()
   }
-  window.addEventListener(
-    'pointermove',
-    (e) => {
-      // Only the held pointer counts (a lens may come under it): one that moves over the page without pressing asks for nothing.
-      if (!LIGHT.on || e.pointerId !== beam.id) return
-      beam.x = e.clientX
-      beam.y = e.clientY
-      beam.over = e.target
-      lightMoved()
-    },
-    { passive: true, capture: true },
-  )
-  window.addEventListener(
-    'pointerdown',
-    (e) => {
-      if (!LIGHT.on || e.button !== 0 || HANDED_ON.has(e)) return
-      beam.x = e.clientX
-      beam.y = e.clientY
-      beam.over = e.target
-      beam.id = e.pointerId
-      lightMoved()
-    },
-    { passive: true, capture: true },
-  )
+  const onLightMove = (e: PointerEvent) => {
+    if (views.size === 0 || !LIGHT.on || e.pointerId !== beam.id) return
+    beam.x = e.clientX
+    beam.y = e.clientY
+    beam.over = e.target
+    lightMoved()
+  }
+  window.addEventListener('pointermove', onLightMove, { passive: true, capture: true })
+
+  const onLightDown = (e: PointerEvent) => {
+    if (views.size === 0 || !LIGHT.on || e.button !== 0 || HANDED_ON.has(e)) return
+    beam.x = e.clientX
+    beam.y = e.clientY
+    beam.over = e.target
+    beam.id = e.pointerId
+    lightMoved()
+  }
+  window.addEventListener('pointerdown', onLightDown, { passive: true, capture: true })
+
   const lift = (e: PointerEvent) => {
     if (e.pointerId !== beam.id) return
     beam.id = -1
@@ -3368,32 +3366,29 @@ function createEngine(): GlassEngine | null {
   }
   window.addEventListener('pointerup', lift, { passive: true, capture: true })
   window.addEventListener('pointercancel', lift, { passive: true, capture: true })
-  // A button's flash (GLOW): a press lights the innermost button under it where it lands, and
-  // holds it until that pointer lets go; Space or Enter lights the focused button's centre.
-  window.addEventListener(
-    'pointerdown',
-    (e) => {
-      if (e.button !== 0 || HANDED_ON.has(e) || !(e.target instanceof Node)) return
-      // A choice pressed inside a surface lights that surface around it.
-      const choice = e.target instanceof Element ? e.target.closest<HTMLElement>(CHOICES) : null
-      const chosen = choice && !choice.matches('[data-disabled], [aria-disabled="true"]') ? choice : null
-      let hit: GlassView | null = null
-      let hitHost: HTMLElement | null = null
-      for (const v of views) {
-        const host = hostOf(v)
-        if (!host || host.matches(':disabled, [data-disabled], [aria-disabled="true"]')) continue
-        if (v.button === true ? !(v.pressArea ?? host).contains(e.target) : !chosen || v.choices === false || !v.visible || !host.contains(chosen)) continue
-        if (!hitHost || hitHost.contains(host)) {
-          hit = v
-          hitHost = host
-        }
+
+  const onFlashDown = (e: PointerEvent) => {
+    if (views.size === 0 || e.button !== 0 || HANDED_ON.has(e) || !(e.target instanceof Node)) return
+    const choice = e.target instanceof Element ? e.target.closest<HTMLElement>(CHOICES) : null
+    const chosen = choice && !choice.matches('[data-disabled], [aria-disabled="true"]') ? choice : null
+    let hit: GlassView | null = null
+    let hitHost: HTMLElement | null = null
+    for (const v of views) {
+      const host = hostOf(v)
+      if (!host || host.matches(':disabled, [data-disabled], [aria-disabled="true"]')) continue
+      if (v.button === true ? !(v.pressArea ?? host).contains(e.target) : !chosen || v.choices === false || !v.visible || !host.contains(chosen)) continue
+      if (!hitHost || hitHost.contains(host)) {
+        hit = v
+        hitHost = host
       }
-      const f = hit && flash(hit, e.clientX, e.clientY, hit.button === true ? undefined : (chosen ?? undefined))
-      if (f) f.by = e.pointerId
-    },
-    { passive: true, capture: true },
-  )
+    }
+    const f = hit && flash(hit, e.clientX, e.clientY, hit.button === true ? undefined : (chosen ?? undefined))
+    if (f) f.by = e.pointerId
+  }
+  window.addEventListener('pointerdown', onFlashDown, { passive: true, capture: true })
+
   const unflash = (e: PointerEvent) => {
+    if (flashes.size === 0) return
     for (const f of flashes.values()) {
       if (f.by !== e.pointerId) continue
       f.by = -1
@@ -3403,7 +3398,7 @@ function createEngine(): GlassEngine | null {
   window.addEventListener('pointerup', unflash, { passive: true, capture: true })
   window.addEventListener('pointercancel', unflash, { passive: true, capture: true })
   const flashKey = (e: KeyboardEvent) => {
-    if (e.key !== ' ' && e.key !== 'Enter') return
+    if (views.size === 0 || (e.key !== ' ' && e.key !== 'Enter')) return
     const down = e.type === 'keydown'
     if (down && e.repeat) return
     if (!down) {
@@ -3412,7 +3407,6 @@ function createEngine(): GlassEngine | null {
     }
     const focused = document.activeElement
     if (!focused) return
-    // On a surface, the key chooses the focused choice: the light starts at its middle.
     const choice = focused.closest<HTMLElement>(CHOICES)
     const chosen = choice && !choice.matches('[data-disabled], [aria-disabled="true"]') ? choice : null
     let surface: GlassView | null = null
@@ -3438,17 +3432,15 @@ function createEngine(): GlassEngine | null {
   }
   window.addEventListener('keydown', flashKey, true)
   window.addEventListener('keyup', flashKey, true)
-  window.addEventListener(
-    'focusout',
-    () => {
-      for (const f of flashes.values()) f.key = false
-      wake()
-    },
-    true,
-  )
-  // Space or Enter on the focused control lights the middle of its glass while the key is down.
+  const onFlashFocusOut = () => {
+    if (flashes.size === 0) return
+    for (const f of flashes.values()) f.key = false
+    wake()
+  }
+  window.addEventListener('focusout', onFlashFocusOut, true)
+
   const key = (e: KeyboardEvent) => {
-    if (e.key !== ' ' && e.key !== 'Enter') return
+    if (views.size === 0 || (e.key !== ' ' && e.key !== 'Enter')) return
     const down = e.type === 'keydown'
     if (down && (!LIGHT.on || e.repeat)) return
     const focused = document.activeElement
@@ -3464,22 +3456,22 @@ function createEngine(): GlassEngine | null {
   }
   window.addEventListener('keydown', key, true)
   window.addEventListener('keyup', key, true)
-  window.addEventListener(
-    'focusout',
-    () => {
-      for (const s of lights.values()) s.key = false
-      wake()
-    },
-    true,
-  )
-  // Theme switches (class="dark", data-theme, color-scheme) re-read every colour.
-  new MutationObserver(invalidateAll).observe(document.documentElement, {
+  const onLightFocusOut = () => {
+    if (lights.size === 0) return
+    for (const s of lights.values()) s.key = false
+    wake()
+  }
+  window.addEventListener('focusout', onLightFocusOut, true)
+
+  const moHtml = new MutationObserver(invalidateAll)
+  moHtml.observe(document.documentElement, {
     attributes: true,
     attributeFilter: ['class', 'data-theme', 'style'],
   })
-  new MutationObserver(invalidateAll).observe(document.body, { attributes: true, attributeFilter: ['data-theme'], subtree: true })
-  window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', invalidateAll)
-  // A radial bend scales with the viewport.
+  const moBody = new MutationObserver(invalidateAll)
+  moBody.observe(document.body, { attributes: true, attributeFilter: ['data-theme'], subtree: true })
+  const darkSchemeMq = window.matchMedia('(prefers-color-scheme: dark)')
+  darkSchemeMq.addEventListener('change', invalidateAll)
   window.addEventListener('resize', invalidateAll, { passive: true })
   glCanvas.addEventListener('webglcontextlost', () => {
     dead = true
@@ -3487,7 +3479,6 @@ function createEngine(): GlassEngine | null {
       v.lost()
       v.ctx.clearRect(0, 0, v.canvas.width, v.canvas.height)
     }
-    // No frame comes after this: the hosts get back what the engine wrote on them.
     for (const [v, p] of pulls) {
       const host = hostOf(v)
       v.held = false
@@ -3499,6 +3490,71 @@ function createEngine(): GlassEngine | null {
     engine = undefined
   })
 
+  const dispose = () => {
+    dead = true
+    if (raf) {
+      cancelAnimationFrame(raf)
+      raf = 0
+    }
+    if (scrolling.timer) {
+      window.clearTimeout(scrolling.timer)
+      scrolling.timer = 0
+    }
+    scrolling.boxes.clear()
+    scrolling.beside.clear()
+    window.removeEventListener('scroll', onScroll, true)
+    window.removeEventListener('pointermove', onPointerMoveAim)
+    document.documentElement.removeEventListener('pointerleave', onPointerLeaveDoc)
+    window.removeEventListener('pointerdown', onPullDown, true)
+    window.removeEventListener('pointermove', onPullMove, true)
+    window.removeEventListener('pointerup', unhold, true)
+    window.removeEventListener('pointercancel', unhold, true)
+    window.removeEventListener('pointermove', onLightMove, true)
+    window.removeEventListener('pointerdown', onLightDown, true)
+    window.removeEventListener('pointerup', lift, true)
+    window.removeEventListener('pointercancel', lift, true)
+    window.removeEventListener('pointerdown', onFlashDown, true)
+    window.removeEventListener('pointerup', unflash, true)
+    window.removeEventListener('pointercancel', unflash, true)
+    window.removeEventListener('keydown', flashKey, true)
+    window.removeEventListener('keyup', flashKey, true)
+    window.removeEventListener('focusout', onFlashFocusOut, true)
+    window.removeEventListener('keydown', key, true)
+    window.removeEventListener('keyup', key, true)
+    window.removeEventListener('focusout', onLightFocusOut, true)
+    window.removeEventListener('resize', invalidateAll)
+    darkSchemeMq.removeEventListener('change', invalidateAll)
+    moHtml.disconnect()
+    moBody.disconnect()
+
+    for (const [v, p] of pulls) {
+      const host = hostOf(v)
+      v.held = false
+      if (host && p.moved) host.style.translate = ''
+      if (host && p.scaled) host.style.scale = ''
+    }
+    pulls.clear()
+    for (const a of mirrored.values()) {
+      clearTimeout(a.timer)
+      gl.deleteTexture(a.pic.tex)
+      gl.deleteTexture(a.was.tex)
+      gl.deleteTexture(a.next.tex)
+    }
+    mirrored.clear()
+    for (const p of painted.values()) {
+      gl.deleteTexture(p.back.tex)
+      gl.deleteTexture(p.front.tex)
+    }
+    painted.clear()
+    views.clear()
+    lights.clear()
+    flashes.clear()
+    nears.clear()
+    shownButtons.clear()
+    drivers.clear()
+    gl.getExtension('WEBGL_lose_context')?.loseContext()
+  }
+
   return {
     add: (v) => {
       views.add(v)
@@ -3509,7 +3565,6 @@ function createEngine(): GlassEngine | null {
       views.delete(v)
       lights.delete(v)
       flashes.delete(v)
-      // The glass that melted into it lets go.
       if (v.button === true) {
         meltsChanged = true
         wake()
@@ -3542,7 +3597,6 @@ function createEngine(): GlassEngine | null {
     },
     wake,
     light: (v, how) => {
-      // (Not asked whether it takes presses: a button that has just finished its action takes none, and is the one this is for.)
       if (v.button === true || how?.press) flash(v, undefined, undefined, undefined, how?.on, how?.press === true && v.button !== true, how?.brief)
       else flash(v, undefined, undefined, how?.on ?? hostOf(v) ?? undefined, undefined, false, how?.brief)
     },
@@ -3554,6 +3608,7 @@ function createEngine(): GlassEngine | null {
       return () => void drivers.delete(step)
     },
     resolveColor,
+    dispose,
   }
 }
 
@@ -3564,4 +3619,11 @@ export function getGlassEngine(): GlassEngine | null {
   if (typeof window === 'undefined') return null
   if (engine === undefined) engine = createEngine()
   return engine
+}
+
+export function disposeGlassEngine(): void {
+  if (engine) {
+    engine.dispose()
+  }
+  engine = undefined
 }

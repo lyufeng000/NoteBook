@@ -37,6 +37,9 @@ export interface PageHeaderProps {
   canGoBack: boolean
   canGoForward: boolean
   savingState: 'idle' | 'saving' | 'saved' | 'error'
+  conflictVersion?: number | null
+  onReloadFromDisk?: () => void
+  onForceOverwrite?: () => void
   onToggleSidebar: () => void
   onToggleToc: () => void
   onGoBack: () => void
@@ -61,6 +64,9 @@ export function PageHeader({
   canGoBack,
   canGoForward,
   savingState,
+  conflictVersion = null,
+  onReloadFromDisk,
+  onForceOverwrite,
   onToggleSidebar,
   onToggleToc,
   onGoBack,
@@ -122,32 +128,39 @@ export function PageHeader({
         </AdaptiveGlassButtonGroup>
 
         {/* Breadcrumbs */}
-        <nav aria-label="页面路径" className="flex min-w-0 items-center gap-1 text-[13px]">
+        <nav aria-label="页面路径" className="flex min-w-0 items-center gap-1 overflow-hidden text-[13px]">
           {group && (
             <>
-              <span className="max-w-[120px] shrink-0 truncate text-[var(--nb-muted)]">
+              <span className="hidden max-w-[100px] shrink truncate text-[var(--nb-muted)] md:inline-block">
                 {group.name}
               </span>
               {breadcrumbs.length > 0 && (
-                <ChevronRight className="size-3.5 shrink-0 text-[var(--nb-muted)]/60" />
+                <ChevronRight className="hidden size-3.5 shrink-0 text-[var(--nb-muted)]/60 md:inline-block" />
               )}
             </>
           )}
           {breadcrumbs.map((crumb, idx) => {
             const isLast = idx === breadcrumbs.length - 1
             return (
-              <span key={crumb.id} className="flex min-w-0 items-center gap-1">
+              <span
+                key={crumb.id}
+                className={cn(
+                  'flex items-center gap-1',
+                  isLast ? 'min-w-[80px] max-w-[220px] shrink-0 sm:max-w-[280px]' : 'min-w-0 shrink'
+                )}
+              >
                 {idx > 0 && (
                   <ChevronRight className="size-3.5 shrink-0 text-[var(--nb-muted)]/60" />
                 )}
                 <button
                   type="button"
+                  title={crumb.name}
                   onClick={() => !isLast && onNavigatePage(crumb.id)}
                   className={cn(
-                    'flex max-w-[200px] items-center gap-1 truncate rounded-full px-2 py-0.5 text-left transition-colors',
+                    'flex items-center gap-1 truncate rounded-full px-2 py-0.5 text-left transition-colors',
                     isLast
-                      ? 'cursor-default font-medium text-[var(--nb-text)]'
-                      : 'nb-glass-micro cursor-pointer text-[var(--nb-muted)] hover:text-[var(--nb-text)]'
+                      ? 'max-w-full cursor-default font-medium text-[var(--nb-text)]'
+                      : 'nb-glass-micro max-w-[120px] cursor-pointer text-[var(--nb-muted)] hover:text-[var(--nb-text)]'
                   )}
                 >
                   {crumb.icon && <PageIcon icon={crumb.icon} size={14} />}
@@ -161,13 +174,42 @@ export function PageHeader({
 
       {/* Right: page action GlassButtonGroups + single merged TOC expand button ONLY when collapsed */}
       <div className="flex shrink-0 items-center gap-2">
-        {page && savingState === 'error' && (
-          <span
+        {page && conflictVersion != null ? (
+          <div
             role="alert"
-            className="nb-glass-chip rounded-full px-2.5 py-0.5 text-[11.5px] font-medium text-[var(--nb-danger)]"
+            className="flex shrink-0 items-center gap-1.5 rounded-full border border-red-500/30 bg-red-500/12 px-2.5 py-0.5 text-[11.5px] font-medium text-[var(--nb-danger)]"
           >
-            保存失败
-          </span>
+            <span className="hidden sm:inline">外部版本冲突</span>
+            <span className="sm:hidden">冲突</span>
+            {onReloadFromDisk && (
+              <button
+                type="button"
+                onClick={onReloadFromDisk}
+                className="cursor-pointer rounded-full bg-white/90 px-2 py-0.5 text-[11px] font-semibold text-neutral-900 shadow-2xs hover:bg-white dark:bg-neutral-800 dark:text-neutral-100"
+              >
+                重载磁盘版本
+              </button>
+            )}
+            {onForceOverwrite && (
+              <button
+                type="button"
+                onClick={onForceOverwrite}
+                className="cursor-pointer rounded-full bg-red-600 px-2 py-0.5 text-[11px] font-semibold text-white hover:brightness-110"
+              >
+                覆盖保存
+              </button>
+            )}
+          </div>
+        ) : (
+          page &&
+          savingState === 'error' && (
+            <span
+              role="alert"
+              className="nb-glass-chip rounded-full px-2.5 py-0.5 text-[11.5px] font-medium text-[var(--nb-danger)]"
+            >
+              保存失败
+            </span>
+          )
         )}
 
         {page && (
@@ -223,7 +265,7 @@ export function PageHeader({
                 ) : (
                   <Maximize2 className="size-3.5" />
                 )}
-                {page.full_width ? '宽幅' : '标准宽'}
+                <span className="hidden lg:inline">{page.full_width ? '宽幅' : '标准宽'}</span>
               </AdaptiveGlassButtonGroupItem>
               <AdaptiveGlassButtonGroupSeparator />
               <AdaptiveGlassButtonGroupItem
@@ -329,17 +371,19 @@ const IconPresetGrid = memo(function IconPresetGrid({
 export function PageTitleBanner({
   page,
   glassEnabled = true,
-  titleFocusSignal = 0,
+  titleFocusSignal = null,
   onRename,
   onChangeIcon,
   onFocusEditor,
+  onRegisterFlushTitle,
 }: {
   page: Page
   glassEnabled?: boolean
-  titleFocusSignal?: number
+  titleFocusSignal?: { pageId: string; seq: number } | null
   onRename: (name: string) => Promise<void>
   onChangeIcon: (icon: string | null) => Promise<void>
   onFocusEditor: () => void
+  onRegisterFlushTitle?: (fn: (() => Promise<void>) | null) => void
 }) {
   const [titleDraft, setTitleDraft] = useState(page.name)
   const [pickerOpen, setPickerOpen] = useState(false)
@@ -349,8 +393,14 @@ export function PageTitleBanner({
   const titleInputRef = useRef<HTMLInputElement>(null)
   const triggerRef = useRef<HTMLDivElement>(null)
   const popoverRef = useRef<HTMLDivElement>(null)
+  const titleDraftRef = useRef(page.name)
+  const lastFocusedSeqRef = useRef(0)
+  const skipNextBlurCommitRef = useRef(false)
+  const onRenameRef = useRef(onRename)
+  onRenameRef.current = onRename
 
   useEffect(() => {
+    titleDraftRef.current = page.name
     setTitleDraft(page.name)
   }, [page.id, page.name])
 
@@ -361,6 +411,10 @@ export function PageTitleBanner({
     const updatePos = () => {
       const rect = triggerRef.current?.getBoundingClientRect()
       if (!rect) return
+      if (rect.bottom < 0 || rect.top > window.innerHeight) {
+        setPickerOpen(false)
+        return
+      }
       const width = 356
       const left = Math.max(12, Math.min(rect.left, window.innerWidth - width - 12))
       const top = Math.min(rect.bottom + 8, window.innerHeight - 380)
@@ -374,6 +428,7 @@ export function PageTitleBanner({
       setPickerOpen(false)
     }
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229) return
       if (e.key === 'Escape') {
         e.preventDefault()
         setPickerOpen(false)
@@ -382,15 +437,19 @@ export function PageTitleBanner({
     window.addEventListener('mousedown', onPointerDown, true)
     window.addEventListener('keydown', onKeyDown)
     window.addEventListener('resize', updatePos)
+    window.addEventListener('scroll', updatePos, true)
     return () => {
       window.removeEventListener('mousedown', onPointerDown, true)
       window.removeEventListener('keydown', onKeyDown)
       window.removeEventListener('resize', updatePos)
+      window.removeEventListener('scroll', updatePos, true)
     }
   }, [pickerOpen, page.icon])
 
   useEffect(() => {
-    if (titleFocusSignal <= 0) return
+    if (!titleFocusSignal || titleFocusSignal.pageId !== page.id) return
+    if (titleFocusSignal.seq <= lastFocusedSeqRef.current) return
+    lastFocusedSeqRef.current = titleFocusSignal.seq
     const timer = window.setTimeout(() => {
       const el = titleInputRef.current
       if (!el) return
@@ -400,14 +459,21 @@ export function PageTitleBanner({
     return () => window.clearTimeout(timer)
   }, [titleFocusSignal, page.id])
 
-  const commitTitle = () => {
-    const trimmed = titleDraft.trim() || '未命名页面'
+  const commitTitle = useCallback(async () => {
+    const trimmed = titleDraftRef.current.trim() || '未命名页面'
     if (trimmed !== page.name) {
-      void onRename(trimmed)
+      await onRenameRef.current(trimmed)
     } else {
+      titleDraftRef.current = page.name
       setTitleDraft(page.name)
     }
-  }
+  }, [page.name])
+
+  useEffect(() => {
+    if (!onRegisterFlushTitle) return
+    onRegisterFlushTitle(commitTitle)
+    return () => onRegisterFlushTitle(null)
+  }, [onRegisterFlushTitle, commitTitle])
 
   const applyCustomIcon = () => {
     const check = validatePageIconInput(customIconDraft)
@@ -452,6 +518,7 @@ export function PageTitleBanner({
                 if (iconError) setIconError(null)
               }}
               onKeyDown={(e) => {
+                if (e.nativeEvent.isComposing || e.keyCode === 229) return
                 if (e.key === 'Enter') {
                   e.preventDefault()
                   applyCustomIcon()
@@ -514,7 +581,7 @@ export function PageTitleBanner({
   )
 
   return (
-    <div data-page-title-banner="true" className="mb-5 pt-7 pl-[68px]">
+    <div data-page-title-banner="true" className="mb-5 pt-7 pl-[40px] min-[1121px]:pl-[68px]">
       <div className="relative flex items-center gap-3">
         <div ref={triggerRef} className="shrink-0">
           <AdaptiveGlassButton
@@ -541,7 +608,7 @@ export function PageTitleBanner({
               ref={popoverRef}
               data-icon-picker-popover="true"
               style={{ top: `${pickerPos.top}px`, left: `${pickerPos.left}px` }}
-              className="fixed z-50 w-[356px] max-w-[calc(100vw-1.5rem)]"
+              className="fixed z-[55] w-[356px] max-w-[calc(100vw-1.5rem)]"
             >
               <FloatingGlassPanel
                 glassEnabled={glassEnabled}
@@ -559,12 +626,23 @@ export function PageTitleBanner({
           ref={titleInputRef}
           type="text"
           value={titleDraft}
-          onChange={(e) => setTitleDraft(e.target.value)}
-          onBlur={commitTitle}
+          onChange={(e) => {
+            titleDraftRef.current = e.target.value
+            setTitleDraft(e.target.value)
+          }}
+          onBlur={() => {
+            if (skipNextBlurCommitRef.current) {
+              skipNextBlurCommitRef.current = false
+              return
+            }
+            void commitTitle()
+          }}
           onKeyDown={(e) => {
+            if (e.nativeEvent.isComposing || e.keyCode === 229) return
             if (e.key === 'Enter') {
               e.preventDefault()
-              commitTitle()
+              skipNextBlurCommitRef.current = true
+              void commitTitle()
               onFocusEditor()
             }
           }}

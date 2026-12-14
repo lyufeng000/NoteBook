@@ -9,8 +9,8 @@ description: 使用原生 `nb` CLI 读写、检索、整理本地 NoteBook（`.n
 
 ## 1. 调用约定与退出码
 
-- **定位目标库**：默认自动读取 `nb.exe` 同级 `data/notebook.nb`（或环境变量 `NOTEBOOK_BASE_DIR` 下的 `data/notebook.nb`）；操作指定 `.nb` 文件时在子命令前传 `nb --file <db.nb> ...`（或在任意位置传 `--db <db.nb>`）。
-- **面向 Agent 一律加 `--json`**：输出紧凑单行 JSON，错误同样以结构化 JSON（`{"code","message","details"}`）写入 `stderr`。
+- **定位目标库**：默认自动读取 `nb.exe` 同级 `data/notebook.nb`（或环境变量 `NOTEBOOK_BASE_DIR` 下的 `data/notebook.nb`）；操作指定 `.nb` 文件时在子命令前传 `nb --file <db.nb> ...`（或在任意位置传 `--db <db.nb>`，`--file` 与 `--db` 不可同时使用）。
+- **面向 Agent 一律加 `--json`**：输出紧凑单行 JSON，参数校验与执行错误均以结构化 JSON（`{"code","message","details"}`）写入 `stderr`。
 - **退出码**：`0` 成功 · `1` 通用/IO/DB 错误 · `2` 参数校验错误 · `3` 目标不存在 · `4` 页面重名歧义（`AMBIGUOUS_PAGE`）· `5` 乐观锁版本冲突（`VERSION_CONFLICT`）· `6` 配置错误。
 
 ## 2. 轻量探路（先省 Token，再精读）
@@ -45,7 +45,7 @@ description: 使用原生 `nb` CLI 读写、检索、整理本地 NoteBook（`.n
 
 ### 页面 CRUD
 ```bash
-nb page create --name "<标题>" [--parent <target>] [--group "<分组>"] [--icon "📐"] [--markdown-file body.md | --markdown "..."] --json
+nb page create --name "<标题>" [--parent <target>] [--group "<分组>"] [--icon "📐"] [--full-width | --standard-width] [--markdown-file body.md | --markdown "..."] --json
 nb page update <target> [--name "..."] [--icon "..."] [--full-width | --standard-width] [--expected-version N] --json
 nb page move <target> [--parent <target> | --root] [--group "<分组>"] --json
 nb page delete <target> --json   # 软删入 30 天回收站，绝不直接硬删
@@ -104,7 +104,7 @@ nb block delete <block_id> --expected-version <N> --json
   ```bash
   nb trash list --json
   nb trash restore <id_or_name> --json
-  nb trash purge <id_or_name> --json     # 永久删除单个目标；--expired 仅用于批量清理过期项，二者不可同时传
+  nb trash purge <id_or_name> [--kind page|group] --json   # 永久删除单个目标；--expired [--kind page|group] 清理过期项，不可与 target 同时传
   nb trash empty --json
   ```
 - **隐藏高级配置与空间回收**（默认保留 `data/config.json` 原子写入）：
@@ -115,7 +115,7 @@ nb block delete <block_id> --expected-version <N> --json
   nb vacuum --json                               # 默认保留历史快照仍引用的附件，保证快照可回滚
   nb vacuum --drop-snapshot-assets --json        # 显式放弃快照独有附件并回收空间
   ```
-- **只读查询不会创建数据库**：`tree`、`ls`、`search`、`page get`、`block list` 等只读命令遇到不存在的路径会返回退出码 3，不会生成空库。
+- **不擅自建空库**：`tree`、`ls`、`search`、`page get/update/move/delete/snapshots/rollback`、`block *`、`trash *`、`vacuum`、`html attach`、`export *` 等操作已有库/页面的命令遇到不存在的库路径会返回退出码 3，不会生成空 `.nb` 文件；仅 `group create`、`page create` 与 `import` 可按需初始化新库。
 - **导出与导入**：
   ```bash
   nb export nb <dest.nb> [--root <target>] --json

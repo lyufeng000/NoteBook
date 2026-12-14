@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -24,14 +24,11 @@ pub struct DbChangedPayload {
 /// pages were modified by an external CLI write.
 type PageVersionMap = HashMap<String, (i64, i64)>;
 
-fn snapshot_page_versions(store: &NotebookStore) -> PageVersionMap {
-    match store.list_pages(false) {
-        Ok(pages) => pages
-            .into_iter()
-            .map(|p| (p.id, (p.version, p.updated_at)))
-            .collect(),
-        Err(_) => HashMap::new(),
-    }
+fn snapshot_page_versions(store: &NotebookStore) -> Result<PageVersionMap, String> {
+    store
+        .list_pages(false)
+        .map(|pages| pages.into_iter().map(|p| (p.id, (p.version, p.updated_at))).collect())
+        .map_err(|e| e.to_string())
 }
 
 fn diff_page_versions(prev: &PageVersionMap, next: &PageVersionMap) -> Vec<String> {
@@ -88,7 +85,10 @@ impl DbWatcher {
         let (initial_version, initial_pages) = {
             if let Ok(guard) = store.lock() {
                 if let Some(ref s) = *guard {
-                    (s.data_version().unwrap_or(0), snapshot_page_versions(s))
+                    (
+                        s.data_version().unwrap_or(0),
+                        snapshot_page_versions(s).unwrap_or_default(),
+                    )
                 } else {
                     (0, HashMap::new())
                 }
@@ -109,59 +109,70 @@ impl DbWatcher {
             .spawn(move || {
                 let mut last_data_version = initial_version;
                 let mut last_poll = Instant::now();
-                let mut last_emit = Instant::now() - MIN_EMIT_INTERVAL;
+                let mut last_emit: Option<Instant> = None;
+                let mut pending_emit = false;
+                let mut pending_ids: BTreeSet<String> = BTreeSet::new();
 
                 while !stop_bg.load(Ordering::Acquire) {
                     thread::sleep(SLEEP_SLICE);
                     if stop_bg.load(Ordering::Acquire) {
                         break;
                     }
-                    if last_poll.elapsed() < POLL_INTERVAL {
+                    if last_poll.elapsed() < POLL_INTERVAL && !pending_emit {
                         continue;
                     }
-                    last_poll = Instant::now();
+                    if last_poll.elapsed() >= POLL_INTERVAL {
+                        last_poll = Instant::now();
 
-                    if !enabled_bg.load(Ordering::Relaxed) {
-                        continue;
+                        if !enabled_bg.load(Ordering::Relaxed) {
+                            continue;
+                        }
+
+                        let poll_result = {
+                            let Ok(guard) = store_bg.lock() else {
+                                break;
+                            };
+                            let Some(ref s) = *guard else {
+                                break;
+                            };
+                            match s.data_version() {
+                                Ok(ver) if ver != last_data_version => {
+                                    // Diff against `pages_bg` while holding `store_bg` so no desktop write
+                                    // can race between data_version read and baseline snapshot.
+                                    match snapshot_page_versions(s) {
+                                        Ok(next_pages) => {
+                                            let diff = if let Ok(mut prev_guard) = pages_bg.lock() {
+                                                let d = diff_page_versions(&prev_guard, &next_pages);
+                                                *prev_guard = next_pages;
+                                                d
+                                            } else {
+                                                Vec::new()
+                                            };
+                                            Some((ver, diff))
+                                        }
+                                        Err(_) => None,
+                                    }
+                                }
+                                _ => None,
+                            }
+                        };
+
+                        if let Some((new_ver, changed_ids)) = poll_result {
+                            last_data_version = new_ver;
+                            pending_ids.extend(changed_ids);
+                            pending_emit = true;
+                        }
                     }
 
-                    let poll_result = {
-                        let Ok(guard) = store_bg.lock() else {
-                            break;
-                        };
-                        let Some(ref s) = *guard else {
-                            break;
-                        };
-                        match s.data_version() {
-                            Ok(ver) if ver != last_data_version => {
-                                let next_pages = snapshot_page_versions(s);
-                                Some((ver, next_pages))
-                            }
-                            _ => None,
-                        }
-                    };
-
-                    if let Some((new_ver, next_pages)) = poll_result {
-                        last_data_version = new_ver;
-                        let changed_ids = {
-                            if let Ok(mut prev_guard) = pages_bg.lock() {
-                                let diff = diff_page_versions(&prev_guard, &next_pages);
-                                *prev_guard = next_pages;
-                                diff
-                            } else {
-                                Vec::new()
-                            }
-                        };
-
-                        if last_emit.elapsed() >= MIN_EMIT_INTERVAL {
-                            last_emit = Instant::now();
-                            emit(
-                                DB_CHANGED_EVENT,
-                                DbChangedPayload {
-                                    page_ids: changed_ids,
-                                },
-                            );
-                        }
+                    if pending_emit
+                        && last_emit
+                            .map(|t| t.elapsed() >= MIN_EMIT_INTERVAL)
+                            .unwrap_or(true)
+                    {
+                        let page_ids: Vec<String> = std::mem::take(&mut pending_ids).into_iter().collect();
+                        pending_emit = false;
+                        last_emit = Some(Instant::now());
+                        emit(DB_CHANGED_EVENT, DbChangedPayload { page_ids });
                     }
                 }
             })
@@ -196,9 +207,10 @@ impl DbWatcher {
 
     /// Synchronize the entire page baseline after bulk mutations (e.g. trash restore / delete group).
     pub fn sync_baseline(&self, store: &NotebookStore) {
-        let next = snapshot_page_versions(store);
-        if let Ok(mut map) = self.page_versions.lock() {
-            *map = next;
+        if let Ok(next) = snapshot_page_versions(store) {
+            if let Ok(mut map) = self.page_versions.lock() {
+                *map = next;
+            }
         }
     }
 

@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { Node, mergeAttributes } from '@tiptap/core'
 import { NodeViewWrapper, ReactNodeViewRenderer, type NodeViewProps } from '@tiptap/react'
 import { Image as ImageIcon, Trash2, Upload } from 'lucide-react'
@@ -12,27 +12,48 @@ import {
 
 const WIDTH_PRESETS = [50, 75, 100]
 
+function sanitizeWidthPct(val: unknown): number {
+  const num = typeof val === 'number' ? val : Number.parseFloat(String(val ?? '100'))
+  if (!Number.isFinite(num)) return 100
+  return Math.min(100, Math.max(20, Math.round(num)))
+}
+
 function ImageBlockNodeView({ node, updateAttributes, editor, selected, deleteNode }: NodeViewProps) {
   const ctx = useEditorContext()
   const assetHash = String(node.attrs.assetHash ?? '')
   const fallbackSrc = String(node.attrs.src ?? '')
-  const widthPct = Math.min(100, Math.max(20, Number(node.attrs.widthPct ?? 100)))
+  const widthPct = sanitizeWidthPct(node.attrs.widthPct)
   const caption = String(node.attrs.caption ?? '')
   const blockId = typeof node.attrs.blockId === 'string' ? node.attrs.blockId : undefined
 
   const resolvedUrl = resolveAssetUrl(assetHash, fallbackSrc)
   const figureRef = useRef<HTMLElement>(null)
   const fileInputRef = useRef<HTMLInputElement>(null)
+  const dragCleanupRef = useRef<(() => void) | null>(null)
   const [draggingPct, setDraggingPct] = useState<number | null>(null)
   const [uploading, setUploading] = useState(false)
+  const [imgError, setImgError] = useState(false)
+  const [captionDraft, setCaptionDraft] = useState(caption)
   const [hovered, setHovered] = useState(false)
   const glassEnabled = ctx.config.appearance.liquid_glass_enabled
+
+  useEffect(() => {
+    setImgError(false)
+  }, [resolvedUrl])
+
+  useEffect(() => {
+    setCaptionDraft(caption)
+  }, [caption])
+
+  useEffect(() => () => dragCleanupRef.current?.(), [])
 
   const displayPct = draggingPct ?? widthPct
 
   const handleResizeStart = (side: 'left' | 'right', e: React.PointerEvent) => {
+    if (!editor.isEditable || e.button !== 0) return
     e.preventDefault()
     e.stopPropagation()
+    dragCleanupRef.current?.()
     const parentEl = figureRef.current?.parentElement
     if (!parentEl) return
     const containerWidth = parentEl.getBoundingClientRect().width
@@ -40,35 +61,52 @@ function ImageBlockNodeView({ node, updateAttributes, editor, selected, deleteNo
     const startX = e.clientX
     const startWidthPx = (widthPct / 100) * containerWidth
 
-    const onMove = (ev: PointerEvent) => {
-      const delta = (ev.clientX - startX) * (side === 'right' ? 2 : -2)
+    const calcPct = (clientX: number) => {
+      const delta = (clientX - startX) * (side === 'right' ? 2 : -2)
       const nextPx = Math.max(containerWidth * 0.2, Math.min(containerWidth, startWidthPx + delta))
-      const pct = Math.round((nextPx / containerWidth) * 100)
-      setDraggingPct(pct)
+      return Math.round((nextPx / containerWidth) * 100)
+    }
+
+    const onMove = (ev: PointerEvent) => {
+      setDraggingPct(calcPct(ev.clientX))
+    }
+
+    const cleanup = () => {
+      window.removeEventListener('pointermove', onMove)
+      window.removeEventListener('pointerup', onUp)
+      window.removeEventListener('pointercancel', onCancel)
+      dragCleanupRef.current = null
     }
 
     const onUp = (ev: PointerEvent) => {
-      window.removeEventListener('pointermove', onMove)
-      window.removeEventListener('pointerup', onUp)
-      const delta = (ev.clientX - startX) * (side === 'right' ? 2 : -2)
-      const nextPx = Math.max(containerWidth * 0.2, Math.min(containerWidth, startWidthPx + delta))
-      const pct = Math.round((nextPx / containerWidth) * 100)
+      cleanup()
+      const pct = calcPct(ev.clientX)
       setDraggingPct(null)
       updateAttributes({ widthPct: pct })
     }
 
+    const onCancel = () => {
+      cleanup()
+      setDraggingPct(null)
+    }
+
+    dragCleanupRef.current = cleanup
     window.addEventListener('pointermove', onMove)
     window.addEventListener('pointerup', onUp)
+    window.addEventListener('pointercancel', onCancel)
   }
 
   const handleReplaceFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0]
     e.target.value = ''
-    if (!file) return
+    if (!file || !editor.isEditable) return
     setUploading(true)
     try {
       const res = await ctx.onUploadAsset(file)
-      updateAttributes({ assetHash: res.hash, src: res.url })
+      if (!editor.isDestroyed) {
+        setImgError(false)
+        updateAttributes({ assetHash: res.hash, src: res.url })
+      }
       ctx.onNotify?.(`图片已入库（${res.filename}）`, 'success')
     } catch (err) {
       ctx.onNotify?.(`上传图片失败：${err instanceof Error ? err.message : String(err)}`, 'error')
@@ -94,14 +132,22 @@ function ImageBlockNodeView({ node, updateAttributes, editor, selected, deleteNo
       >
         {resolvedUrl ? (
           <div className="relative overflow-hidden rounded-lg border border-neutral-200/80 bg-neutral-100/60 dark:border-neutral-800 dark:bg-neutral-900/60">
-            <img
-              src={resolvedUrl}
-              alt={caption || '嵌入图片'}
-              draggable={false}
-              className="block h-auto w-full select-none object-contain"
-            />
+            {imgError ? (
+              <div className="flex min-h-[120px] flex-col items-center justify-center gap-1.5 px-4 py-6 text-xs text-neutral-500 dark:text-neutral-400">
+                <ImageIcon className="h-5 w-5 opacity-60" />
+                <span>图片加载失败</span>
+              </div>
+            ) : (
+              <img
+                src={resolvedUrl}
+                alt={caption || '嵌入图片'}
+                draggable={false}
+                onError={() => setImgError(true)}
+                className="block h-auto w-full select-none object-contain"
+              />
+            )}
 
-            {editor.isEditable && (
+            {editor.isEditable && !imgError && (
               <>
                 <div
                   role="separator"
@@ -124,7 +170,7 @@ function ImageBlockNodeView({ node, updateAttributes, editor, selected, deleteNo
               </div>
             )}
 
-            {editor.isEditable && (hovered || selected) && (
+            {editor.isEditable && (hovered || selected || imgError) && (
               <div className="nb-image-hover-bar" style={{ opacity: 1 }}>
                 <AdaptiveGlassButtonGroup
                   glassEnabled={glassEnabled}
@@ -164,24 +210,59 @@ function ImageBlockNodeView({ node, updateAttributes, editor, selected, deleteNo
             )}
           </div>
         ) : (
-          <button
-            type="button"
-            disabled={uploading}
-            onClick={() => fileInputRef.current?.click()}
-            className="flex w-full items-center justify-center gap-2 rounded-xl border border-dashed border-neutral-300 bg-neutral-50/80 py-8 text-sm text-neutral-500 transition-colors hover:border-[var(--nb-accent)] hover:text-[var(--nb-accent)] dark:border-neutral-700 dark:bg-neutral-900/50 dark:text-neutral-400"
-          >
-            <ImageIcon className="h-5 w-5" />
-            <span>{uploading ? '正在去重入库…' : '点击选择图片，或直接粘贴截屏 / 拖拽图片到编辑器'}</span>
-          </button>
+          <div className="flex w-full items-center gap-2 rounded-xl border border-dashed border-neutral-300 bg-neutral-50/80 px-3 py-6 text-sm text-neutral-500 dark:border-neutral-700 dark:bg-neutral-900/50 dark:text-neutral-400">
+            <button
+              type="button"
+              disabled={uploading || !editor.isEditable}
+              onClick={() => {
+                if (!editor.isEditable) return
+                fileInputRef.current?.click()
+              }}
+              className="flex flex-1 cursor-pointer items-center justify-center gap-2 py-2 transition-colors hover:text-[var(--nb-accent)] disabled:cursor-not-allowed disabled:opacity-60"
+            >
+              <ImageIcon className="h-5 w-5" />
+              <span>{uploading ? '正在去重入库…' : '点击选择图片，或直接粘贴截屏 / 拖拽图片到编辑器'}</span>
+            </button>
+            {editor.isEditable && (
+              <button
+                type="button"
+                title="删除空图片块"
+                aria-label="删除空图片块"
+                onClick={() => deleteNode()}
+                className="nb-glass-micro flex aspect-square h-8 w-8 shrink-0 cursor-pointer items-center justify-center rounded-full text-red-600 dark:text-red-400"
+              >
+                <Trash2 className="h-4 w-4" />
+              </button>
+            )}
+          </div>
         )}
 
         <figcaption className="mt-1.5 text-center">
           <input
             type="text"
-            value={caption}
+            value={captionDraft}
             disabled={!editor.isEditable}
-            onChange={(e) => updateAttributes({ caption: e.target.value })}
-            onKeyDown={(e) => e.stopPropagation()}
+            onChange={(e) => setCaptionDraft(e.target.value)}
+            onBlur={() => {
+              if (editor.isEditable && captionDraft !== caption) {
+                updateAttributes({ caption: captionDraft })
+              }
+            }}
+            onKeyDown={(e) => {
+              e.stopPropagation()
+              if (e.nativeEvent.isComposing || e.keyCode === 229) return
+              if (e.key === 'Enter') {
+                e.preventDefault()
+                if (editor.isEditable && captionDraft !== caption) {
+                  updateAttributes({ caption: captionDraft })
+                }
+                editor.commands.focus()
+              } else if (e.key === 'Escape') {
+                e.preventDefault()
+                setCaptionDraft(caption)
+                editor.commands.focus()
+              }
+            }}
             placeholder="添加图片说明…"
             className="w-full bg-transparent text-center text-xs text-neutral-500 outline-none placeholder:text-neutral-400/70 focus:text-neutral-800 dark:text-neutral-400 dark:focus:text-neutral-200"
           />
@@ -220,7 +301,7 @@ export const ImageBlock = Node.create({
       },
       widthPct: {
         default: 100,
-        parseHTML: (el) => Number(el.getAttribute('data-width-pct') || 100),
+        parseHTML: (el) => sanitizeWidthPct(el.getAttribute('data-width-pct')),
         renderHTML: (attrs) => ({ 'data-width-pct': attrs.widthPct ?? 100 }),
       },
       caption: {

@@ -20,6 +20,7 @@ pub struct NotebookDb {
     conn: Connection,
     path: Option<PathBuf>,
     read_only: bool,
+    checkpointed: bool,
     _temp_dir: Option<TempImportDir>,
 }
 
@@ -52,6 +53,7 @@ impl NotebookDb {
             conn,
             path: Some(path),
             read_only: false,
+            checkpointed: false,
             _temp_dir: None,
         })
     }
@@ -74,8 +76,8 @@ impl NotebookDb {
                 path.display()
             )));
         }
-        let has_live_sidecar = ["-wal", "-shm", "-journal"].iter().any(|suffix| {
-            let side = PathBuf::from(format!("{}{suffix}", path.to_string_lossy()));
+        let has_live_sidecar = ["-wal", "-journal"].iter().any(|suffix| {
+            let side = sidecar_path(&path, suffix);
             fs::metadata(&side).map(|m| m.len() > 0).unwrap_or(false)
         });
         if has_live_sidecar {
@@ -90,9 +92,9 @@ impl NotebookDb {
             let copy_main = temp_dir.join("snapshot.nb");
             fs::copy(&path, &copy_main)?;
             for suffix in ["-wal", "-shm", "-journal"] {
-                let side = PathBuf::from(format!("{}{suffix}", path.to_string_lossy()));
+                let side = sidecar_path(&path, suffix);
                 if side.exists() {
-                    let dest = PathBuf::from(format!("{}{suffix}", copy_main.to_string_lossy()));
+                    let dest = sidecar_path(&copy_main, suffix);
                     fs::copy(&side, dest)?;
                 }
             }
@@ -107,8 +109,10 @@ impl NotebookDb {
             if let Err(err) = (|| -> CoreResult<()> {
                 schema::configure_connection(&conn, true)?;
                 schema::validate_existing_schema(&conn)?;
+                conn.execute_batch("PRAGMA query_only = ON;")?;
                 Ok(())
             })() {
+                drop(conn);
                 let _ = fs::remove_dir_all(&temp_dir);
                 return Err(err);
             }
@@ -117,6 +121,7 @@ impl NotebookDb {
                 conn,
                 path: Some(path),
                 read_only: true,
+                checkpointed: true,
                 _temp_dir: Some(TempImportDir { path: temp_dir }),
             });
         }
@@ -138,6 +143,7 @@ impl NotebookDb {
             conn,
             path: Some(path),
             read_only: true,
+            checkpointed: true,
             _temp_dir: None,
         })
     }
@@ -151,6 +157,7 @@ impl NotebookDb {
             conn,
             path: None,
             read_only: false,
+            checkpointed: false,
             _temp_dir: None,
         })
     }
@@ -221,8 +228,9 @@ impl NotebookDb {
     }
 
     /// Explicitly checkpoint and close the database connection.
-    pub fn close(self) -> CoreResult<()> {
-        if self.path.is_some() && !self.read_only {
+    pub fn close(mut self) -> CoreResult<()> {
+        if self.path.is_some() && !self.read_only && !self.checkpointed {
+            self.checkpointed = true;
             let _ = self.checkpoint_truncate();
         }
         Ok(())
@@ -231,26 +239,48 @@ impl NotebookDb {
 
 impl Drop for NotebookDb {
     fn drop(&mut self) {
-        if self.path.is_some() && !self.read_only {
+        if self.path.is_some() && !self.read_only && !self.checkpointed {
+            self.checkpointed = true;
             let _ = self.checkpoint_truncate();
         }
     }
 }
 
+fn sidecar_path(path: &Path, suffix: &str) -> PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(suffix);
+    PathBuf::from(os)
+}
+
 fn sqlite_immutable_uri(path: &Path) -> String {
     let abs = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let raw = abs.to_string_lossy().replace('\\', "/");
-    let raw = raw.strip_prefix("//?/").unwrap_or(&raw);
-    let mut encoded = String::with_capacity(raw.len() + 8);
-    for b in raw.as_bytes() {
+    let (is_unc, body) = if let Some(rest) = raw.strip_prefix("//?/UNC/") {
+        (true, rest)
+    } else if let Some(rest) = raw.strip_prefix("//?/") {
+        (false, rest)
+    } else if let Some(rest) = raw.strip_prefix("//") {
+        (true, rest)
+    } else {
+        (false, raw.as_str())
+    };
+    let mut encoded = String::with_capacity(body.len() + 8);
+    for b in body.as_bytes() {
         if b.is_ascii_alphanumeric() || matches!(*b, b'/' | b':' | b'-' | b'_' | b'.' | b'~') {
             encoded.push(*b as char);
         } else {
             encoded.push_str(&format!("%{b:02X}"));
         }
     }
-    format!(
-        "file:///{}?mode=ro&immutable=1",
-        encoded.trim_start_matches('/')
-    )
+    if is_unc {
+        format!(
+            "file://{}?mode=ro&immutable=1",
+            encoded.trim_start_matches('/')
+        )
+    } else {
+        format!(
+            "file:///{}?mode=ro&immutable=1",
+            encoded.trim_start_matches('/')
+        )
+    }
 }

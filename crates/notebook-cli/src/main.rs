@@ -12,7 +12,30 @@ use crate::cli::{Cli, Command};
 use crate::error::{CliError, CliResult, EXIT_OK};
 
 fn main() -> ExitCode {
-    let cli = Cli::parse();
+    let raw_args: Vec<String> = std::env::args().collect();
+    let wants_json = raw_args.iter().any(|a| a == "--json");
+    let cli = match Cli::try_parse() {
+        Ok(c) => c,
+        Err(err) => {
+            use clap::error::ErrorKind;
+            if matches!(
+                err.kind(),
+                ErrorKind::DisplayHelp | ErrorKind::DisplayVersion
+            ) {
+                err.exit();
+            }
+            if wants_json {
+                let cli_err = CliError::Validation(err.to_string().trim().to_string());
+                let payload = cli_err.to_payload();
+                match serde_json::to_string(&payload) {
+                    Ok(s) => eprintln!("{s}"),
+                    Err(_) => eprintln!("{{\"code\":\"VALIDATION_ERROR\",\"message\":\"Invalid CLI arguments\"}}"),
+                }
+                return ExitCode::from(cli_err.exit_code() as u8);
+            }
+            err.exit();
+        }
+    };
     let json = cli.json;
 
     match dispatch(&cli) {

@@ -92,6 +92,8 @@ export function SelectionBubbleMenu({ editor }: SelectionBubbleMenuProps) {
   })
   const [subPanel, setSubPanel] = useState<'none' | 'turnInto' | 'color' | 'link'>('none')
   const [turnMenuOpen, setTurnMenuOpen] = useState(false)
+  const turnMenuOpenRef = useRef(turnMenuOpen)
+  turnMenuOpenRef.current = turnMenuOpen
   const [linkDraft, setLinkDraft] = useState('')
   const barRef = useRef<HTMLDivElement>(null)
   const subPanelRef = useRef(subPanel)
@@ -105,10 +107,11 @@ export function SelectionBubbleMenu({ editor }: SelectionBubbleMenuProps) {
     }
     const activeEl = document.activeElement
     const editingInsideBar = Boolean(activeEl && barRef.current?.contains(activeEl))
+    const holdingMenu = turnMenuOpenRef.current || (editingInsideBar && (subPanelRef.current === 'color' || subPanelRef.current === 'link'))
     const { selection } = editor.state
     if (!selection.empty && !(selection instanceof NodeSelection) && !editor.isActive('codeBlock')) {
       savedSelectionRef.current = { from: selection.from, to: selection.to }
-    } else if (editingInsideBar && (subPanelRef.current === 'color' || subPanelRef.current === 'link')) {
+    } else if (holdingMenu) {
       return
     }
 
@@ -117,7 +120,7 @@ export function SelectionBubbleMenu({ editor }: SelectionBubbleMenuProps) {
       selection instanceof NodeSelection ||
       editor.isActive('codeBlock')
     ) {
-      if (editingInsideBar && (subPanelRef.current === 'color' || subPanelRef.current === 'link')) {
+      if (holdingMenu) {
         return
       }
       setPos((p) => (p.visible ? { ...p, visible: false } : p))
@@ -126,9 +129,21 @@ export function SelectionBubbleMenu({ editor }: SelectionBubbleMenuProps) {
       return
     }
 
+    if (!editor.isFocused && !holdingMenu) {
+      setPos((p) => (p.visible ? { ...p, visible: false } : p))
+      setSubPanel('none')
+      setTurnMenuOpen(false)
+      return
+    }
+
     const domSel = window.getSelection()
-    if (!domSel || domSel.rangeCount === 0 || domSel.isCollapsed) {
-      if (editingInsideBar && (subPanelRef.current === 'color' || subPanelRef.current === 'link')) {
+    if (
+      !domSel ||
+      domSel.rangeCount === 0 ||
+      domSel.isCollapsed ||
+      (domSel.anchorNode && !editor.view.dom.contains(domSel.anchorNode))
+    ) {
+      if (holdingMenu) {
         return
       }
       setPos((p) => (p.visible ? { ...p, visible: false } : p))
@@ -137,17 +152,28 @@ export function SelectionBubbleMenu({ editor }: SelectionBubbleMenuProps) {
 
     const rect = domSel.getRangeAt(0).getBoundingClientRect()
     if (rect.width === 0 && rect.height === 0) {
-      if (editingInsideBar && (subPanelRef.current === 'color' || subPanelRef.current === 'link')) {
+      if (holdingMenu) {
         return
       }
       setPos((p) => (p.visible ? { ...p, visible: false } : p))
       return
     }
 
-    const barWidth = 420
+    const barWidth = Math.max(380, barRef.current?.offsetWidth || 420)
     const centerX = rect.left + rect.width / 2
     const x = Math.max(barWidth / 2 + 12, Math.min(window.innerWidth - barWidth / 2 - 12, centerX))
-    const y = rect.top > 76 ? rect.top - 10 : rect.bottom + 48
+    // Avoid overlapping TableControls above table or clipping off viewport bottom on multi-line selections
+    const inTable = editor.isActive('table')
+    let y: number
+    if (inTable && rect.bottom + 54 <= window.innerHeight - 16) {
+      y = rect.bottom + 52
+    } else if (rect.top > 76 && rect.top <= window.innerHeight - 16) {
+      y = rect.top - 10
+    } else if (rect.bottom + 54 <= window.innerHeight - 16) {
+      y = rect.bottom + 52
+    } else {
+      y = Math.max(68, Math.min(window.innerHeight - 24, window.innerHeight * 0.28))
+    }
     setPos({ x, y, visible: true })
   }, [editor])
 
@@ -157,9 +183,13 @@ export function SelectionBubbleMenu({ editor }: SelectionBubbleMenuProps) {
     }
     editor.on('selectionUpdate', onSelectionUpdate)
     editor.on('transaction', onSelectionUpdate)
+    window.addEventListener('scroll', onSelectionUpdate, true)
+    window.addEventListener('resize', onSelectionUpdate)
     return () => {
       editor.off('selectionUpdate', onSelectionUpdate)
       editor.off('transaction', onSelectionUpdate)
+      window.removeEventListener('scroll', onSelectionUpdate, true)
+      window.removeEventListener('resize', onSelectionUpdate)
     }
   }, [editor, syncPosition])
 
@@ -216,8 +246,12 @@ export function SelectionBubbleMenu({ editor }: SelectionBubbleMenuProps) {
   const currentHighlightColor = String(editor.getAttributes('highlight').color ?? '')
   const currentHighlightHex = extractHexFromCssColor(currentHighlightColor) ?? ''
 
+  const canConvertInlineMath = editor.state.selection.$from.sameParent(editor.state.selection.$to)
+
   const convertToInlineMath = () => {
-    const { from, to } = editor.state.selection
+    const { selection } = editor.state
+    if (!selection.$from.sameParent(selection.$to)) return
+    const { from, to } = selection
     const selectedText = editor.state.doc.textBetween(from, to, ' ').trim()
     editor
       .chain()
@@ -323,6 +357,7 @@ export function SelectionBubbleMenu({ editor }: SelectionBubbleMenuProps) {
       <AdaptiveGlassButtonGroupItem
         reveal="公式"
         title="转为行内公式"
+        disabled={!canConvertInlineMath}
         onClick={convertToInlineMath}
       >
         <Sigma className="h-3.5 w-3.5" />
@@ -358,7 +393,7 @@ export function SelectionBubbleMenu({ editor }: SelectionBubbleMenuProps) {
         left: `${pos.x}px`,
         top: `${pos.y}px`,
         transform: 'translate(-50%, -100%)',
-        zIndex: 55,
+        zIndex: 38,
       }}
       onMouseDown={(e) => {
         // Keep editor selection intact unless focusing an input or custom color picker control
@@ -377,7 +412,7 @@ export function SelectionBubbleMenu({ editor }: SelectionBubbleMenuProps) {
           {toolbarContent}
           <GlassDropdownMenuContent
             align="start"
-            className="nb-glass-dropdown-scroll z-[70] text-[13px]"
+            className="nb-glass-dropdown-scroll z-[42] text-[13px]"
           >
             {safeTurnIntoOptions.length > 0 ? (
               safeTurnIntoOptions.map((opt) => (
@@ -403,7 +438,9 @@ export function SelectionBubbleMenu({ editor }: SelectionBubbleMenuProps) {
       {/* Sub-panel wrapper uses absolute positioning so opening a tall sub-panel
           never pushes the toolbar pill off the top edge of the viewport */}
       {(() => {
-        const openSubPanelUpward = pos.y > window.innerHeight - 360
+        const spaceAbove = pos.y - 54
+        const spaceBelow = window.innerHeight - pos.y - 16
+        const openSubPanelUpward = spaceAbove > spaceBelow && spaceAbove > 220
         const subPanelPositionCls = openSubPanelUpward
           ? 'absolute bottom-full left-1/2 mb-2 -translate-x-1/2'
           : 'absolute top-full left-1/2 mt-2 -translate-x-1/2'
@@ -449,6 +486,7 @@ export function SelectionBubbleMenu({ editor }: SelectionBubbleMenuProps) {
               onValueChange={(v) => setLinkDraft(v)}
               onKeyDown={(e) => {
                 e.stopPropagation()
+                if (e.nativeEvent.isComposing || e.keyCode === 229) return
                 if (e.key === 'Enter') {
                   e.preventDefault()
                   applyLink()
@@ -476,7 +514,9 @@ export function SelectionBubbleMenu({ editor }: SelectionBubbleMenuProps) {
                 size="sm"
                 title="移除链接"
                 onClick={() => {
-                  editor.chain().focus().unsetLink().run()
+                  applyWithSavedSelection(() => {
+                    editor.chain().focus().extendMarkRange('link').unsetLink().run()
+                  })
                   setSubPanel('none')
                 }}
                 className="aspect-square !h-8 !w-8 !min-w-8 shrink-0 !px-0 text-red-600 dark:text-red-400"
@@ -493,7 +533,7 @@ export function SelectionBubbleMenu({ editor }: SelectionBubbleMenuProps) {
               <div className={subPanelPositionCls}>
                 <FloatingGlassSurface
                   enabled={glassEnabled}
-                  className="w-72 space-y-3 p-3"
+                  className="nb-scroll max-h-[calc(100vh-120px)] w-72 space-y-3 overflow-y-auto p-3"
                 >
             <div className="space-y-2">
               <div className="flex items-center gap-1 text-[11px] font-medium text-[var(--nb-muted)]">

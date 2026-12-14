@@ -38,12 +38,14 @@ pub fn now_ms() -> i64 {
     Utc::now().timestamp_millis()
 }
 
-/// Compute a fractional sort order between two optional neighbors.
+/// Compute a fractional sort order between two optional neighbors without overflow.
 pub fn midpoint_sort_order(prev: Option<f64>, next: Option<f64>) -> f64 {
+    let prev = prev.filter(|v| v.is_finite());
+    let next = next.filter(|v| v.is_finite());
     match (prev, next) {
         (None, None) => 1000.0,
         (Some(p), None) => p + 1000.0,
         (None, Some(n)) => n - 1000.0,
-        (Some(p), Some(n)) => (p + n) / 2.0,
+        (Some(p), Some(n)) => p + (n - p) * 0.5,
     }
 }

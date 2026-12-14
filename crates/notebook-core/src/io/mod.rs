@@ -86,14 +86,17 @@ impl ImportRollback {
     pub fn cleanup(self, store: &mut crate::NotebookStore) {
         let conn = store.db().conn();
         for gid in &self.group_ids {
-            let _ = conn.execute(
-                "DELETE FROM search_fts WHERE page_id IN (SELECT id FROM pages WHERE group_id = ?1)",
-                [gid],
-            );
+            if let Ok(mut stmt) = conn.prepare("SELECT id FROM pages WHERE group_id = ?1") {
+                if let Ok(rows) = stmt.query_map([gid], |row| row.get::<_, String>(0)) {
+                    for pid in rows.flatten() {
+                        let _ = crate::repo::delete_page_fts(conn, &pid);
+                    }
+                }
+            }
             let _ = conn.execute("DELETE FROM groups WHERE id = ?1", [gid]);
         }
         for pid in &self.page_ids {
-            let _ = conn.execute("DELETE FROM search_fts WHERE page_id = ?1", [pid]);
+            let _ = crate::repo::delete_page_fts(conn, pid);
             let _ = conn.execute("DELETE FROM pages WHERE id = ?1", [pid]);
         }
         for hash in &self.asset_hashes {
@@ -250,14 +253,22 @@ pub fn sanitize_filename(name: &str) -> String {
             out.push(ch);
         }
     }
-    let cleaned = out.trim().trim_matches('.').to_string();
+    let mut cleaned: String = out
+        .trim()
+        .trim_end_matches(['.', ' '])
+        .trim_start_matches('.')
+        .chars()
+        .take(120)
+        .collect();
+    cleaned = cleaned.trim().trim_end_matches(['.', ' ']).to_string();
     if cleaned.is_empty() {
-        "untitled".to_string()
-    } else {
-        // Guard Windows reserved device names.
-        let upper = cleaned.to_ascii_uppercase();
-        if matches!(
-            upper.as_str(),
+        return "untitled".to_string();
+    }
+
+    // Guard Windows reserved device names even with extensions or trailing spaces before dots (`CON.notes`, `CON .`).
+    let is_reserved = |s: &str| {
+        matches!(
+            s.to_ascii_uppercase().as_str(),
             "CON"
                 | "PRN"
                 | "AUX"
@@ -280,12 +291,17 @@ pub fn sanitize_filename(name: &str) -> String {
                 | "LPT7"
                 | "LPT8"
                 | "LPT9"
-        ) {
-            format!("{cleaned}_")
-        } else {
-            cleaned
+        )
+    };
+    if let Some((stem, rest)) = cleaned.split_once('.') {
+        let stem_clean = stem.trim_end_matches(['.', ' ']);
+        if is_reserved(stem_clean) {
+            return format!("{stem_clean}_.{rest}");
         }
+    } else if is_reserved(&cleaned) {
+        return format!("{cleaned}_");
     }
+    cleaned
 }
 
 /// URL-decode a Markdown path segment (e.g. `My%20Note%20123.md` -> `My Note 123.md`).

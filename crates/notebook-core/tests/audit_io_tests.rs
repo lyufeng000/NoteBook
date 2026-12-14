@@ -1217,3 +1217,75 @@ fn import_nb_rejects_wrong_format_id_via_readonly_validation() {
     assert_eq!(fs::read(&src_path).unwrap(), before);
     assert!(dest.list_groups(false).unwrap().is_empty());
 }
+
+#[test]
+fn markdown_parser_bom_currency_table_atx_hash_and_combined_marks() {
+    use notebook_core::io::markdown::parse_markdown_to_blocks;
+    use notebook_core::io::sanitize_filename;
+
+    let md = "\u{feff}# C#\n\n| Item | Price |\n| --- | --- |\n| Widget | $5 | $10 |\n\n**[`code`](https://example.com)**\n\n$$x$$ inline tail\n\n<details><summary>a < b</summary>\n\ninner\n\n</details>\n";
+    let parsed = parse_markdown_to_blocks(md, &mut |_| None);
+    assert_eq!(parsed.blocks[0].plain_text.as_deref(), Some("C#"));
+
+    // Currency table row `| Widget | $5 | $10 |` must split into 3 columns (`Widget`, `$5`, `$10`) instead of merging `$5 | $10`.
+    let table = parsed.blocks.iter().find(|b| b.block_type == "table").unwrap();
+    let table_rows: serde_json::Value = serde_json::from_str(&table.content_json).unwrap();
+    let body_row_cells = table_rows[1]["content"].as_array().unwrap().len();
+    assert_eq!(body_row_cells, 3);
+
+    // Combined marks on inline code inside bold+link.
+    let link_para = parsed
+        .blocks
+        .iter()
+        .find(|b| b.plain_text.as_deref().is_some_and(|t| t.contains("code")))
+        .unwrap();
+    let content_val: serde_json::Value = serde_json::from_str(&link_para.content_json).unwrap();
+    let marks = content_val[0]["marks"].as_array().unwrap();
+    let mark_types: Vec<&str> = marks
+        .iter()
+        .filter_map(|m| m.get("type").and_then(|t| t.as_str()))
+        .collect();
+    assert!(mark_types.contains(&"code"));
+    assert!(mark_types.contains(&"link"));
+    assert!(mark_types.contains(&"bold"));
+
+    // Single-line `$$x$$ inline tail` stays paragraph/inline instead of eating rest of file.
+    let tail_para = parsed
+        .blocks
+        .iter()
+        .find(|b| b.plain_text.as_deref().is_some_and(|t| t.contains("inline tail")))
+        .unwrap();
+    assert_eq!(tail_para.block_type, "paragraph");
+
+    // `a < b` inside <summary> is preserved cleanly.
+    let toggle = parsed.blocks.iter().find(|b| b.block_type == "toggle").unwrap();
+    assert!(toggle.plain_text.as_deref().unwrap_or("").contains("a < b"));
+
+    // Windows reserved filenames with extensions / dots.
+    assert_eq!(sanitize_filename("CON.notes"), "CON_.notes");
+    assert_eq!(sanitize_filename("CON ."), "CON_");
+}
+
+#[test]
+fn obsidian_roundtrip_merges_sibling_folder_notes_and_preserves_icon() {
+    let dir = tempdir().unwrap();
+    let vault = dir.path().join("vault");
+    fs::create_dir_all(vault.join("Math")).unwrap();
+    fs::write(
+        vault.join("Math.md"),
+        "---\nicon: 📐\n---\nParent content\n",
+    )
+    .unwrap();
+    fs::write(vault.join("Math/Calculus.md"), "Child content\n").unwrap();
+
+    let mut store = NotebookStore::open_in_memory().unwrap();
+    let res = store
+        .import_obsidian(&vault, &ImportOptions::default())
+        .unwrap();
+    assert_eq!(res.imported_pages, 2, "must not create duplicate synthetic Math folder");
+    let pages = store.list_pages(false).unwrap();
+    let math_page = pages.iter().find(|p| p.name == "Math").unwrap();
+    assert_eq!(math_page.icon.as_deref(), Some("📐"));
+    let calc_page = pages.iter().find(|p| p.name == "Calculus").unwrap();
+    assert_eq!(calc_page.parent_id.as_deref(), Some(math_page.id.as_str()));
+}

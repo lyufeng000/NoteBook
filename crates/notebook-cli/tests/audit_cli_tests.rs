@@ -949,3 +949,92 @@ fn export_nb_existing_database_succeeds_while_missing_path_is_not_created() {
     assert!(!missing_dest.exists());
     assert!(!missing_base.exists());
 }
+
+#[test]
+fn mutating_missing_db_does_not_create_ghost_and_clap_json_errors() {
+    let tmp = TempDir::new().unwrap();
+    let ghost = tmp.path().join("ghost.nb");
+    let ghost_s = ghost.to_string_lossy().to_string();
+
+    // Mutating existing-target commands fail with NOT_FOUND without creating ghost.nb.
+    let res = run_nb(
+        &["--json", "--file", &ghost_s, "page", "delete", "Anything"],
+        None,
+    );
+    assert_error(&res, 3, "NOT_FOUND");
+    assert!(!ghost.exists());
+
+    // Clap parse failure with --json returns VALIDATION_ERROR JSON on stderr and exit 2.
+    let bad = run_nb(&["--json", "block", "insert", "PageA", "--type", "paragraph", "--unknown-flag"], None);
+    assert_error(&bad, 2, "VALIDATION_ERROR");
+
+    // Seed real DB for block validation + highlight md rendering.
+    let created = parse_stdout_json(&run_nb(
+        &[
+            "--json",
+            "--file",
+            &ghost_s,
+            "page",
+            "create",
+            "--name",
+            "Doc",
+            "--markdown",
+            "==hi==\n\n```rust\nlet x = \"```\";\n```\n",
+        ],
+        None,
+    ));
+    let pid = created["page"]["id"].as_str().unwrap().to_string();
+
+    // Invalid block --type fails validation cleanly.
+    let bad_type = run_nb(
+        &[
+            "--json",
+            "--file",
+            &ghost_s,
+            "block",
+            "insert",
+            &pid,
+            "--type",
+            "not_a_block",
+            "--text",
+            "hi",
+        ],
+        None,
+    );
+    assert_error(&bad_type, 2, "VALIDATION_ERROR");
+
+    // Non-container --parent-block fails validation cleanly.
+    let blocks = parse_stdout_json(&run_nb(
+        &["--json", "--file", &ghost_s, "block", "list", &pid],
+        None,
+    ));
+    let code_id = blocks["blocks"][1]["id"].as_str().unwrap();
+    let bad_parent = run_nb(
+        &[
+            "--json",
+            "--file",
+            &ghost_s,
+            "block",
+            "insert",
+            &pid,
+            "--type",
+            "paragraph",
+            "--parent-block",
+            code_id,
+            "--text",
+            "child",
+        ],
+        None,
+    );
+    assert_error(&bad_parent, 2, "VALIDATION_ERROR");
+
+    // `page get --format md` preserves `==hi==` and uses longer fence around triple backticks.
+    let md_out = run_nb(
+        &["--file", &ghost_s, "page", "get", &pid, "--format", "md"],
+        None,
+    );
+    assert!(md_out.status.success());
+    let stdout = String::from_utf8_lossy(&md_out.stdout);
+    assert!(stdout.contains("==hi=="), "got: {stdout}");
+    assert!(stdout.contains("````rust"), "got: {stdout}");
+}

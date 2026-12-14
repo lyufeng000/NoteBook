@@ -5,6 +5,8 @@ import {
   isValidElement,
   useContext,
   useEffect,
+  useId,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -368,20 +370,47 @@ export function AdaptiveGlassActionButton({
   ...rest
 }: { glassEnabled: boolean } & GlassActionButtonProps) {
   const [fallbackState, setFallbackState] = useState<'idle' | 'pending' | 'success' | 'error'>('idle')
+  const fallbackTimerRef = useRef<number | null>(null)
+
+  useEffect(() => {
+    return () => {
+      if (fallbackTimerRef.current !== null) {
+        window.clearTimeout(fallbackTimerRef.current)
+      }
+    }
+  }, [])
 
   if (!glassEnabled) {
+    const scheduleReset = () => {
+      if (!rest.resetAfter) return
+      if (fallbackTimerRef.current !== null) {
+        window.clearTimeout(fallbackTimerRef.current)
+      }
+      fallbackTimerRef.current = window.setTimeout(() => {
+        fallbackTimerRef.current = null
+        setFallbackState('idle')
+      }, rest.resetAfter)
+    }
+
     const run = async () => {
       if (fallbackState === 'pending') return
+      if (fallbackTimerRef.current !== null) {
+        window.clearTimeout(fallbackTimerRef.current)
+        fallbackTimerRef.current = null
+      }
       setFallbackState('pending')
       try {
-        await onAction()
-        setFallbackState('success')
-        if (rest.resetAfter) {
-          window.setTimeout(() => setFallbackState('idle'), rest.resetAfter)
+        const res = await (onAction() as unknown as Promise<unknown>)
+        if (res && typeof res === 'object' && '__nbCancelled' in res) {
+          setFallbackState('idle')
+          return
         }
+        setFallbackState('success')
+        scheduleReset()
       } catch (err) {
         setFallbackState('error')
         onActionError?.(err)
+        scheduleReset()
       }
     }
     const label =
@@ -395,6 +424,8 @@ export function AdaptiveGlassActionButton({
     return (
       <button
         type="button"
+        title={rest.title}
+        aria-label={rest['aria-label']}
         disabled={rest.disabled || fallbackState === 'pending'}
         onClick={() => void run()}
         className={cn(
@@ -402,7 +433,8 @@ export function AdaptiveGlassActionButton({
           className
         )}
       >
-        {label}
+        {rest.icon && <span className="inline-flex shrink-0 items-center">{rest.icon}</span>}
+        <span>{label}</span>
       </button>
     )
   }
@@ -502,6 +534,13 @@ export function AdaptiveGlassInput({
         <input
           value={value ?? ''}
           placeholder={placeholder}
+          disabled={rest.disabled}
+          readOnly={rest.readOnly}
+          autoFocus={rest.autoFocus}
+          name={rest.name}
+          id={rest.id}
+          maxLength={rest.maxLength}
+          aria-label={rest['aria-label']}
           onChange={(e) =>
             onValueChange?.(e.target.value, {
               reason: 'input-change',
@@ -513,7 +552,7 @@ export function AdaptiveGlassInput({
           }
           onKeyDown={onKeyDown}
           className={cn(
-            'min-w-0 flex-1 bg-transparent text-[13px] text-[var(--nb-text)] outline-none placeholder:text-[var(--nb-muted)]',
+            'min-w-0 flex-1 bg-transparent text-[13px] text-[var(--nb-text)] outline-none placeholder:text-[var(--nb-muted)] disabled:cursor-not-allowed disabled:opacity-60',
             inputClassName
           )}
         />
@@ -782,6 +821,7 @@ export function AdaptiveGlassDialog({
   open,
   onOpenChange,
   glassEnabled,
+  dismissible = true,
   title,
   description,
   maxWidthClass = 'w-[min(42rem,calc(100vw-2rem))]',
@@ -791,6 +831,7 @@ export function AdaptiveGlassDialog({
   open: boolean
   onOpenChange: (open: boolean) => void
   glassEnabled: boolean
+  dismissible?: boolean
   title: ReactNode
   description?: ReactNode
   maxWidthClass?: string
@@ -800,10 +841,28 @@ export function AdaptiveGlassDialog({
   const [openedByPointer, setOpenedByPointer] = useState(false)
   const triggerElRef = useRef<HTMLElement | null>(null)
   const wasOpenRef = useRef(false)
+  const panelRef = useRef<HTMLDivElement | null>(null)
+  const bodyScrollRef = useRef<HTMLDivElement | null>(null)
+  const scrollTopRef = useRef(0)
+  const titleId = useId()
 
   useEffect(() => {
     ensureModalityTracker()
   }, [])
+
+  useEffect(() => {
+    if (!open) {
+      scrollTopRef.current = 0
+    }
+  }, [open])
+
+  useLayoutEffect(() => {
+    if (!open) return
+    const el = bodyScrollRef.current
+    if (el && scrollTopRef.current > 0) {
+      el.scrollTop = scrollTopRef.current
+    }
+  }, [open, glassEnabled])
 
   useEffect(() => {
     if (open && !wasOpenRef.current) {
@@ -834,37 +893,90 @@ export function AdaptiveGlassDialog({
   }, [open, openedByPointer])
 
   useEffect(() => {
-    if (glassEnabled || !open) return
+    if (!open) return
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || e.isComposing || e.keyCode === 229) return
       if (e.key === 'Escape') {
+        if (!dismissible) {
+          e.preventDefault()
+          return
+        }
         e.preventDefault()
         onOpenChange(false)
+        return
+      }
+      if (!glassEnabled && e.key === 'Tab') {
+        const container = panelRef.current
+        if (!container) return
+        const focusable = Array.from(
+          container.querySelectorAll<HTMLElement>(
+            'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
+          )
+        ).filter((el) => el.offsetParent !== null || el.getClientRects().length > 0)
+        if (focusable.length === 0) {
+          e.preventDefault()
+          container.focus()
+          return
+        }
+        const first = focusable[0]
+        const last = focusable[focusable.length - 1]
+        const active = document.activeElement as HTMLElement | null
+        if (e.shiftKey) {
+          if (!active || active === first || !container.contains(active)) {
+            e.preventDefault()
+            last.focus()
+          }
+        } else if (!active || active === last || !container.contains(active)) {
+          e.preventDefault()
+          first.focus()
+        }
       }
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [glassEnabled, open, onOpenChange])
+  }, [glassEnabled, open, dismissible, onOpenChange])
+
+  useEffect(() => {
+    if (glassEnabled || !open) return
+    const container = panelRef.current
+    if (!container) return
+    const active = document.activeElement
+    if (active instanceof Node && container.contains(active)) return
+    const focusTarget =
+      container.querySelector<HTMLElement>(
+        '[autofocus], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled])'
+      ) ?? container
+    focusTarget.focus({ preventScroll: true })
+  }, [glassEnabled, open])
+
+  const handleGuardedOpenChange = (next: boolean) => {
+    if (!next && !dismissible) return
+    onOpenChange(next)
+  }
 
   if (!glassEnabled) {
     if (!open) return null
     return (
       <div
-        className="fixed inset-0 z-50 flex items-center justify-center bg-black/35 p-4 backdrop-blur-[2px]"
+        className="fixed inset-0 z-[80] flex items-center justify-center bg-black/35 p-4 backdrop-blur-[2px]"
         role="dialog"
         aria-modal="true"
+        aria-labelledby={titleId}
         onMouseDown={(e) => {
-          if (e.target === e.currentTarget) onOpenChange(false)
+          if (dismissible && e.target === e.currentTarget) onOpenChange(false)
         }}
       >
         <div
+          ref={panelRef}
+          tabIndex={-1}
           className={cn(
-            'flex max-h-[calc(100dvh-2.5rem)] flex-col overflow-hidden rounded-2xl border border-[var(--nb-border)] bg-[var(--nb-bg)] text-[var(--nb-text)] shadow-2xl',
+            'flex max-h-[calc(100dvh-2.5rem)] flex-col overflow-hidden rounded-2xl border border-[var(--nb-border)] bg-[var(--nb-bg)] text-[var(--nb-text)] shadow-2xl outline-none',
             maxWidthClass
           )}
         >
           <div className="flex items-start justify-between gap-4 border-b border-[var(--nb-border)] px-6 py-4">
             <div className="min-w-0">
-              <h2 className="text-[16px] font-semibold leading-snug text-[var(--nb-text)]">
+              <h2 id={titleId} className="text-[16px] font-semibold leading-snug text-[var(--nb-text)]">
                 {title}
               </h2>
               {description && (
@@ -873,15 +985,22 @@ export function AdaptiveGlassDialog({
             </div>
             <button
               type="button"
-              onClick={() => onOpenChange(false)}
-              className="flex aspect-square h-9 w-9 min-w-9 shrink-0 cursor-pointer items-center justify-center rounded-full p-0 text-[var(--nb-muted)] transition-colors hover:bg-[var(--nb-surface-hover)] hover:text-[var(--nb-text)]"
+              disabled={!dismissible}
+              onClick={() => handleGuardedOpenChange(false)}
+              className="flex aspect-square h-9 w-9 min-w-9 shrink-0 cursor-pointer items-center justify-center rounded-full p-0 text-[var(--nb-muted)] transition-colors hover:bg-[var(--nb-surface-hover)] hover:text-[var(--nb-text)] disabled:cursor-not-allowed disabled:opacity-40"
               aria-label="关闭"
-              title="关闭 (Esc)"
+              title={dismissible ? '关闭 (Esc)' : '当前操作进行中'}
             >
               <X className="size-4" />
             </button>
           </div>
-          <div className="nb-scroll min-h-0 flex-1 overflow-x-hidden overflow-y-auto">
+          <div
+            ref={bodyScrollRef}
+            onScroll={(e) => {
+              scrollTopRef.current = e.currentTarget.scrollTop
+            }}
+            className="nb-scroll min-h-0 flex-1 overflow-x-hidden overflow-y-auto"
+          >
             <div className="min-w-0 overflow-x-clip px-6 py-4">{children}</div>
           </div>
           {footer && (
@@ -895,12 +1014,15 @@ export function AdaptiveGlassDialog({
   }
 
   return (
-    <GlassDialog open={open} onOpenChange={onOpenChange}>
+    <GlassDialog open={open} dismissible={dismissible} onOpenChange={handleGuardedOpenChange}>
       <GlassDialogContent
         finalFocus={openedByPointer ? 'none' : 'trigger'}
         dim={0.34}
         tint={0.88}
         blur={18}
+        onBackdropClick={() => {
+          if (dismissible) handleGuardedOpenChange(false)
+        }}
         className={cn(
           'z-50 max-h-[calc(100dvh-2.5rem)] rounded-[32px] p-0',
           maxWidthClass
@@ -923,15 +1045,22 @@ export function AdaptiveGlassDialog({
               material="tinted"
               size="sm"
               pull={true}
-              onClick={() => onOpenChange(false)}
+              disabled={!dismissible}
+              onClick={() => handleGuardedOpenChange(false)}
               aria-label="关闭"
-              title="关闭 (Esc)"
+              title={dismissible ? '关闭 (Esc)' : '当前操作进行中'}
               className="aspect-square! h-9! w-9! min-w-9! shrink-0! rounded-full! p-0! bg-white text-neutral-700 dark:bg-neutral-800 dark:text-neutral-200"
             >
               <X className="size-4" />
             </AdaptiveGlassButton>
           </div>
-          <div className="nb-scroll min-h-0 flex-1 overflow-x-hidden overflow-y-auto">
+          <div
+            ref={bodyScrollRef}
+            onScroll={(e) => {
+              scrollTopRef.current = e.currentTarget.scrollTop
+            }}
+            className="nb-scroll min-h-0 flex-1 overflow-x-hidden overflow-y-auto"
+          >
             <div className="min-w-0 overflow-x-clip px-6 py-4">{children}</div>
           </div>
           {footer && (

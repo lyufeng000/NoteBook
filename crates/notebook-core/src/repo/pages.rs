@@ -252,11 +252,20 @@ pub fn resolve_page(
                 full_segs.push(s.as_str());
             }
 
+            let joined_page_path = page_segs.join("/");
+            let joined_full_path = full_segs.join("/");
             let page_segs_ref: Vec<&str> = page_segs.iter().map(String::as_str).collect();
-            if page_segs_ref == query_segs || full_segs == query_segs {
+            if page_segs_ref == query_segs
+                || full_segs == query_segs
+                || joined_page_path == trimmed
+                || joined_full_path == trimmed
+            {
                 exact_matches.push(p);
-            } else if full_segs.len() >= query_segs.len()
-                && full_segs[full_segs.len() - query_segs.len()..] == query_segs[..]
+            } else if (full_segs.len() >= query_segs.len()
+                && full_segs[full_segs.len() - query_segs.len()..] == query_segs[..])
+                || joined_full_path
+                    .strip_suffix(trimmed)
+                    .is_some_and(|prefix| prefix.ends_with('/'))
             {
                 suffix_matches.push(p);
             }
@@ -268,16 +277,15 @@ pub fn resolve_page(
             suffix_matches
         };
 
-        return match matched.len() {
-            0 => Err(CoreError::PageNotFound {
-                query: identifier.to_string(),
-            }),
-            1 => Ok(matched[0].clone()),
-            _ => Err(CoreError::AmbiguousPage {
-                query: identifier.to_string(),
-                candidates: matched.into_iter().map(to_candidate).collect(),
-            }),
-        };
+        if !matched.is_empty() {
+            return match matched.len() {
+                1 => Ok(matched[0].clone()),
+                _ => Err(CoreError::AmbiguousPage {
+                    query: identifier.to_string(),
+                    candidates: matched.into_iter().map(to_candidate).collect(),
+                }),
+            };
+        }
     }
 
     // 3. Plain exact name match (never guess on duplicates).
@@ -298,6 +306,11 @@ pub fn create_page(conn: &mut Connection, input: CreatePageInput) -> CoreResult<
     let name = input.name.trim();
     if name.is_empty() {
         return Err(CoreError::Validation("Page name cannot be empty".into()));
+    }
+    if let Some(v) = input.sort_order {
+        if !v.is_finite() {
+            return Err(CoreError::Validation("Page sort_order must be finite".into()));
+        }
     }
 
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;

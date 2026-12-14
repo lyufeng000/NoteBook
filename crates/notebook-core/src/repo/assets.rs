@@ -15,6 +15,8 @@ pub fn sha256_hex(data: &[u8]) -> String {
     hex::encode(hasher.finalize())
 }
 
+pub const MAX_ASSET_BYTES: usize = 64 * 1024 * 1024;
+
 /// Store a binary asset in `asset_blobs` with content-addressed SHA-256 deduplication.
 pub fn put_asset(
     conn: &mut Connection,
@@ -22,10 +24,26 @@ pub fn put_asset(
     mime: &str,
     filename: Option<&str>,
 ) -> CoreResult<AssetMeta> {
+    if data.len() > MAX_ASSET_BYTES {
+        return Err(CoreError::Validation(format!(
+            "Asset size {} bytes exceeds maximum allowed {} bytes",
+            data.len(),
+            MAX_ASSET_BYTES
+        )));
+    }
     let mime_trimmed = mime.trim();
-    if mime_trimmed.is_empty() {
+    let base_mime = mime_trimmed.split(';').next().unwrap_or("").trim();
+    let slash_count = base_mime.bytes().filter(|b| *b == b'/').count();
+    let (m_type, m_sub) = base_mime.split_once('/').unwrap_or(("", ""));
+    if mime_trimmed.is_empty()
+        || mime_trimmed.chars().any(char::is_control)
+        || slash_count != 1
+        || m_type.is_empty()
+        || m_sub.is_empty()
+        || base_mime.chars().any(char::is_whitespace)
+    {
         return Err(CoreError::Validation(
-            "Asset MIME type cannot be empty".into(),
+            "Invalid asset MIME type".into(),
         ));
     }
     let hash = sha256_hex(data);
@@ -170,16 +188,29 @@ pub fn gc_orphan_assets(conn: &mut Connection, options: GcOptions) -> CoreResult
                 }
             }
 
-            // 2. Optionally preserve assets referenced inside zstd-compressed page snapshots.
+            // 2. Scan custom icons stored on pages (`pages.icon`) for asset hash refs.
+            {
+                let mut stmt = tx.prepare("SELECT icon FROM pages WHERE icon IS NOT NULL")?;
+                let mut rows = stmt.query([])?;
+                while let Some(row) = rows.next()? {
+                    let icon: String = row.get(0)?;
+                    extract_sha256_hashes(&icon, &mut referenced);
+                }
+            }
+
+            // 3. Optionally preserve assets referenced inside zstd-compressed page snapshots.
             if options.keep_snapshot_refs {
                 let mut stmt = tx.prepare("SELECT blocks_zstd FROM page_snapshots")?;
                 let mut rows = stmt.query([])?;
                 while let Some(row) = rows.next()? {
                     let blob: Vec<u8> = row.get(0)?;
-                    if let Ok(decoded) = zstd::decode_all(blob.as_slice()) {
-                        let text = String::from_utf8_lossy(&decoded);
-                        extract_sha256_hashes(&text, &mut referenced);
-                    }
+                    let decoded = zstd::decode_all(blob.as_slice()).map_err(|e| {
+                        CoreError::Compression(format!(
+                            "Failed to decode snapshot payload during asset GC: {e}"
+                        ))
+                    })?;
+                    let text = String::from_utf8_lossy(&decoded);
+                    extract_sha256_hashes(&text, &mut referenced);
                 }
             }
 

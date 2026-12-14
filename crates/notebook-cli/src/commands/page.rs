@@ -1,8 +1,11 @@
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
-use notebook_core::io::{infer_mime_from_path, percent_decode_path};
 use notebook_core::io::markdown::parse_markdown_to_blocks;
+use notebook_core::io::{
+    infer_mime_from_path, is_image_or_media_extension, percent_decode_path,
+    MAX_LOCAL_IMPORT_FILE_BYTES,
+};
 use notebook_core::{
     CreateGroupInput, CreatePageInput, MovePageInput, PageBreadcrumbItem, SavePageBlocksInput,
     SnapshotSource, UpdateGroupInput, UpdatePageInput,
@@ -11,7 +14,8 @@ use serde::Serialize;
 
 use crate::cli::{GroupAction, GroupCmd, PageAction, PageCmd, PageGetFormat};
 use crate::commands::{
-    compute_page_paths, open_store, open_store_existing, resolve_group, resolve_or_create_group,
+    compute_page_paths, open_store, open_store_existing, open_store_existing_writable,
+    resolve_group, resolve_or_create_group,
 };
 use crate::error::{CliError, CliResult};
 use crate::markdown::render_page_markdown;
@@ -27,10 +31,12 @@ pub fn run_group(
     base_dir: Option<PathBuf>,
     json: bool,
 ) -> CliResult<()> {
-    let (mut store, _) = if matches!(&cmd.action, GroupAction::List) {
-        open_store_existing(db_override, base_dir)?
-    } else {
-        open_store(db_override, base_dir)?
+    let (mut store, _) = match &cmd.action {
+        GroupAction::List => open_store_existing(db_override, base_dir)?,
+        GroupAction::Create { .. } => open_store(db_override, base_dir)?,
+        GroupAction::Update { .. } | GroupAction::Delete { .. } => {
+            open_store_existing_writable(db_override, base_dir)?
+        }
     };
 
     match &cmd.action {
@@ -130,7 +136,124 @@ fn resolve_local_attachment(canonical_base: &Path, relative_ref: &str) -> Option
     if !canonical_candidate.starts_with(canonical_base) || !canonical_candidate.is_file() {
         return None;
     }
+    let ext = canonical_candidate.extension().and_then(|s| s.to_str())?;
+    if !is_image_or_media_extension(ext) {
+        return None;
+    }
+    let len = fs::metadata(&canonical_candidate).ok()?.len();
+    if len > MAX_LOCAL_IMPORT_FILE_BYTES {
+        return None;
+    }
     Some(canonical_candidate)
+}
+
+fn clean_created_page_links(
+    store: &notebook_core::NotebookStore,
+    blocks: &mut [notebook_core::BlockUpsertInput],
+) {
+    use serde_json::{json, Value};
+
+    let resolve_target = |raw: &str| -> Option<(String, String)> {
+        let cleaned = raw.split('#').next().unwrap_or(raw).trim();
+        if cleaned.is_empty() {
+            return None;
+        }
+        let decoded = percent_decode_path(cleaned);
+        let cand = decoded
+            .strip_suffix(".md")
+            .or_else(|| decoded.strip_suffix(".MD"))
+            .unwrap_or(&decoded);
+        store
+            .resolve_page(cand)
+            .or_else(|_| store.resolve_page(cleaned))
+            .ok()
+            .map(|p| (p.id, p.name))
+    };
+
+    fn scrub_inline_value(val: &mut Value, resolve: &dyn Fn(&str) -> Option<(String, String)>) {
+        match val {
+            Value::Array(arr) => {
+                for item in arr {
+                    scrub_inline_value(item, resolve);
+                }
+            }
+            Value::Object(map) => {
+                if let Some(Value::Array(marks)) = map.get_mut("marks") {
+                    marks.retain_mut(|m| {
+                        let is_link = m.get("type").and_then(Value::as_str) == Some("link");
+                        if !is_link {
+                            return true;
+                        }
+                        if let Some(href) = m
+                            .get("attrs")
+                            .and_then(|a| a.get("href"))
+                            .and_then(Value::as_str)
+                            .map(String::from)
+                        {
+                            if let Some(raw) = href
+                                .strip_prefix("nb-wikilink://")
+                                .or_else(|| href.strip_prefix("nb-mdlink://"))
+                            {
+                                if let Some((pid, _)) = resolve(raw) {
+                                    if let Some(attrs) =
+                                        m.get_mut("attrs").and_then(Value::as_object_mut)
+                                    {
+                                        attrs.insert(
+                                            "href".to_string(),
+                                            Value::String(format!("nb-page://{pid}")),
+                                        );
+                                    }
+                                    return true;
+                                }
+                                return false;
+                            }
+                        }
+                        true
+                    });
+                }
+                for v in map.values_mut() {
+                    scrub_inline_value(v, resolve);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    for block in blocks.iter_mut() {
+        if block.block_type == "subpage_link" {
+            if let Ok(mut props) = serde_json::from_str::<Value>(&block.props_json) {
+                if let Some(obj) = props.as_object_mut() {
+                    let pending = obj
+                        .remove("pending_mdlink")
+                        .or_else(|| obj.remove("pending_wikilink"))
+                        .and_then(|v| v.as_str().map(String::from));
+                    if let Some(raw) = pending {
+                        if let Some((pid, pname)) = resolve_target(&raw) {
+                            obj.insert("target_page_id".to_string(), Value::String(pid));
+                            obj.entry("target_page_name".to_string())
+                                .or_insert_with(|| Value::String(pname));
+                            block.props_json = props.to_string();
+                        } else {
+                            block.block_type = "paragraph".to_string();
+                            block.props_json = "{}".to_string();
+                            block.content_json =
+                                json!([{ "type": "text", "text": raw }]).to_string();
+                            block.plain_text = Some(raw);
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+        if block.content_json.contains("nb-wikilink://")
+            || block.content_json.contains("nb-mdlink://")
+        {
+            if let Ok(mut val) = serde_json::from_str::<Value>(&block.content_json) {
+                scrub_inline_value(&mut val, &resolve_target);
+                block.content_json = val.to_string();
+            }
+        }
+    }
 }
 
 // ============================================================================
@@ -157,14 +280,15 @@ pub fn run_page(
     base_dir: Option<PathBuf>,
     json: bool,
 ) -> CliResult<()> {
-    let read_only = matches!(
-        &cmd.action,
-        PageAction::Get { .. } | PageAction::Snapshots { .. }
-    );
-    let (mut store, _) = if read_only {
-        open_store_existing(db_override, base_dir)?
-    } else {
-        open_store(db_override, base_dir)?
+    let (mut store, _) = match &cmd.action {
+        PageAction::Get { .. } | PageAction::Snapshots { .. } => {
+            open_store_existing(db_override, base_dir)?
+        }
+        PageAction::Create { .. } => open_store(db_override, base_dir)?,
+        PageAction::Update { .. }
+        | PageAction::Move { .. }
+        | PageAction::Delete { .. }
+        | PageAction::Rollback { .. } => open_store_existing_writable(db_override, base_dir)?,
     };
 
     match &cmd.action {
@@ -197,6 +321,7 @@ pub fn run_page(
             group,
             icon,
             full_width,
+            standard_width,
             markdown_file,
             markdown,
         } => {
@@ -232,13 +357,20 @@ pub fn run_page(
                     _ => (None, None),
                 };
 
+            let eff_full_width = if *full_width {
+                true
+            } else if *standard_width {
+                false
+            } else {
+                store.config().appearance.default_full_width
+            };
             let mut page = store.create_page(CreatePageInput {
                 name: name.clone(),
                 group_id,
                 parent_id,
                 sort_order: None,
                 icon: icon.clone(),
-                full_width: Some(*full_width),
+                full_width: Some(eff_full_width),
             })?;
 
             let mut blocks_inserted = 0_usize;
@@ -269,7 +401,18 @@ pub fn run_page(
                     let candidate = [decoded.as_str(), clean_ref]
                         .into_iter()
                         .find_map(|rel| resolve_local_attachment(base, rel))?;
-                    let bytes = fs::read(&candidate).ok()?;
+                    let bytes = {
+                        use std::io::Read;
+                        let f = fs::File::open(&candidate).ok()?;
+                        let mut buf = Vec::new();
+                        f.take(MAX_LOCAL_IMPORT_FILE_BYTES + 1)
+                            .read_to_end(&mut buf)
+                            .ok()?;
+                        if buf.len() as u64 > MAX_LOCAL_IMPORT_FILE_BYTES {
+                            return None;
+                        }
+                        buf
+                    };
                     let mime = infer_mime_from_path(&candidate);
                     let fname = candidate.file_name().and_then(|s| s.to_str());
                     store
@@ -277,7 +420,8 @@ pub fn run_page(
                         .ok()
                         .map(|meta| meta.hash)
                 };
-                let parsed = parse_markdown_to_blocks(&md, &mut resolver);
+                let mut parsed = parse_markdown_to_blocks(&md, &mut resolver);
+                clean_created_page_links(&store, &mut parsed.blocks);
                 if !parsed.blocks.is_empty() {
                     let saved = store.save_page_blocks(SavePageBlocksInput {
                         page_id: page.id.clone(),

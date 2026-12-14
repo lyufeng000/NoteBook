@@ -1,7 +1,7 @@
 import { Command, CommandEmpty, CommandInput, CommandItem, CommandList, createCommandController } from '@ui-sdk/react/command'
 import { useEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent, type PointerEvent, type ReactNode } from 'react'
 
-import { getGlassEngine, stepSpring, type GlassTempo, type Spring } from './engine'
+import { getGlassEngine, isGlassReducedMotion, stepSpring, type GlassTempo, type Spring } from './engine'
 import { GlassLayer, useGlassTempo, type GlassMaterial, type GlassOptics } from './glass-layer'
 
 export type GlassSearchItem = {
@@ -254,7 +254,7 @@ export function GlassSearch({
         .then(() => l.search!(query, abort.signal))
         .then(
           (items) => live && setRemote((before) => ({ ...before, [l.value]: items })),
-          () => {},
+          () => live && setRemote((before) => ({ ...before, [l.value]: [] })),
         )
         .finally(() => live && setWaiting((n) => n - 1))
     }
@@ -377,7 +377,7 @@ export function GlassSearch({
       el.dispatchEvent(new Event('glass-measure'))
       if (!open) setLeaving(false)
     }
-    if (matchMedia('(prefers-reduced-motion: reduce)').matches) return land()
+    if (isGlassReducedMotion()) return land()
     // Already open and at rest, or open and the results are gone: the new height at once.
     const growing = Math.abs(spring.v) > 0.5
     if (open && !growing && spring.x > HEIGHT + 0.5) return land()
@@ -433,6 +433,7 @@ export function GlassSearch({
   }, [])
 
   const onKeyDown = (e: KeyboardEvent<HTMLInputElement>) => {
+    if (e.nativeEvent.isComposing || e.keyCode === 229) return
     const input = e.currentTarget
     const atEnd = input.selectionStart === query.length && input.selectionEnd === query.length
     if (completion && top && ((e.key === 'Tab' && !e.shiftKey) || (e.key === 'ArrowRight' && atEnd))) {
@@ -443,6 +444,7 @@ export function GlassSearch({
       pick(null)
     } else if (e.key === 'Escape' && (query || chosen)) {
       e.preventDefault()
+      e.stopPropagation()
       if (query) type('')
       else pick(null)
     }

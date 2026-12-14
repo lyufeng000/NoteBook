@@ -1,5 +1,5 @@
 import { Camera, Clock, RotateCcw, Terminal, User } from 'lucide-react'
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { notebookApi } from '@/lib/ipc'
 import type { Page, PageDetail, PageSnapshot } from '@/lib/types'
 import { formatDateTime, formatRelativeTime } from '@/lib/utils'
@@ -13,6 +13,7 @@ export interface SnapshotsDialogProps {
   open: boolean
   glassEnabled: boolean
   page: Page | null
+  maxSnapshots?: number
   onOpenChange: (open: boolean) => void
   onRestored: (detail: PageDetail) => void
   onNotify: (msg: string, variant?: 'info' | 'success' | 'warning' | 'error') => void
@@ -24,6 +25,7 @@ export function SnapshotsDialog({
   open,
   glassEnabled,
   page,
+  maxSnapshots = 20,
   onOpenChange,
   onRestored,
   onNotify,
@@ -31,28 +33,52 @@ export function SnapshotsDialog({
 }: SnapshotsDialogProps) {
   const [snapshots, setSnapshots] = useState<PageSnapshot[]>([])
   const [loading, setLoading] = useState(false)
+  const [restoringId, setRestoringId] = useState<string | null>(null)
+  const [confirmRestoreId, setConfirmRestoreId] = useState<string | null>(null)
+  const reqSeqRef = useRef(0)
+  const confirmTimerRef = useRef<number | null>(null)
 
-  const refresh = async () => {
-    if (!page) return
-    setLoading(true)
-    try {
-      const list = await notebookApi.listSnapshots(page.id)
-      setSnapshots(list)
-    } catch (err) {
-      onNotify(`读取历史快照失败：${String(err)}`, 'error')
-    } finally {
-      setLoading(false)
+  const clearConfirmTimer = () => {
+    if (confirmTimerRef.current !== null) {
+      window.clearTimeout(confirmTimerRef.current)
+      confirmTimerRef.current = null
     }
   }
 
   useEffect(() => {
+    return () => clearConfirmTimer()
+  }, [])
+
+  const refresh = async () => {
+    if (!page) return
+    const seq = ++reqSeqRef.current
+    setLoading(true)
+    try {
+      const list = await notebookApi.listSnapshots(page.id)
+      if (seq !== reqSeqRef.current) return
+      setSnapshots(list)
+    } catch (err) {
+      if (seq !== reqSeqRef.current) return
+      onNotify(`读取历史快照失败：${String(err)}`, 'error')
+    } finally {
+      if (seq === reqSeqRef.current) setLoading(false)
+    }
+  }
+
+  useEffect(() => {
+    setConfirmRestoreId(null)
+    clearConfirmTimer()
+    setSnapshots([])
     if (open && page) {
       void refresh()
+    } else {
+      reqSeqRef.current += 1
+      setLoading(false)
     }
   }, [open, page?.id])
 
   const handleCreateManual = async () => {
-    if (!page) return
+    if (!page || restoringId) return
     if (beforeAction) {
       const saved = await beforeAction().catch(() => false)
       if (!saved) {
@@ -72,10 +98,23 @@ export function SnapshotsDialog({
   }
 
   const handleRestore = async (snapshotId: string) => {
-    if (!page) return
+    if (!page || restoringId) return
+    if (confirmRestoreId !== snapshotId) {
+      setConfirmRestoreId(snapshotId)
+      clearConfirmTimer()
+      confirmTimerRef.current = window.setTimeout(() => {
+        confirmTimerRef.current = null
+        setConfirmRestoreId(null)
+      }, 4000)
+      return { __nbCancelled: true } as unknown as void
+    }
+    setConfirmRestoreId(null)
+    clearConfirmTimer()
+    setRestoringId(snapshotId)
     if (beforeAction) {
       const saved = await beforeAction().catch(() => false)
       if (!saved) {
+        setRestoringId(null)
         const message = '当前页面存在未保存的修改，已取消回滚历史快照'
         onNotify(message, 'error')
         throw new Error(message)
@@ -89,6 +128,8 @@ export function SnapshotsDialog({
     } catch (err) {
       onNotify(`回滚快照失败：${String(err)}`, 'error')
       throw err
+    } finally {
+      setRestoringId(null)
     }
   }
 
@@ -97,10 +138,11 @@ export function SnapshotsDialog({
       open={open}
       onOpenChange={onOpenChange}
       glassEnabled={glassEnabled}
+      dismissible={!restoringId}
       title="页面历史快照"
       description={
         page
-          ? `「${page.name}」每页独立滚动保留最新 20 条 zstd 压缩快照（CLI 写入前自动强制留档）`
+          ? `「${page.name}」每页独立滚动保留最新 ${maxSnapshots} 条 zstd 压缩快照（CLI 写入前自动强制留档）`
           : undefined
       }
       maxWidthClass="w-[min(40rem,calc(100vw-2rem))]"
@@ -115,7 +157,7 @@ export function SnapshotsDialog({
             successLabel="已保存快照"
             errorLabel="保存失败"
             resetAfter={2000}
-            disabled={!page}
+            disabled={!page || Boolean(restoringId)}
             onAction={handleCreateManual}
             className="bg-[var(--nb-accent)] text-[var(--nb-accent-contrast)]"
           >
@@ -126,6 +168,7 @@ export function SnapshotsDialog({
             material="tinted"
             size="sm"
             pull={true}
+            disabled={Boolean(restoringId)}
             onClick={() => onOpenChange(false)}
             className="bg-white text-neutral-900 dark:bg-neutral-800 dark:text-neutral-100"
           >
@@ -196,10 +239,15 @@ export function SnapshotsDialog({
                     icon={<RotateCcw className="size-3.5" />}
                     pendingLabel="回滚中…"
                     successLabel="已回滚"
+                    disabled={Boolean(restoringId)}
                     onAction={() => handleRestore(snap.id)}
-                    className="bg-white text-neutral-900 dark:bg-neutral-800 dark:text-neutral-100"
+                    className={
+                      confirmRestoreId === snap.id
+                        ? 'bg-[var(--nb-accent)] text-[var(--nb-accent-contrast)]'
+                        : 'bg-white text-neutral-900 dark:bg-neutral-800 dark:text-neutral-100'
+                    }
                   >
-                    回滚
+                    {confirmRestoreId === snap.id ? '确认回滚' : '回滚'}
                   </AdaptiveGlassActionButton>
                 </div>
               </li>

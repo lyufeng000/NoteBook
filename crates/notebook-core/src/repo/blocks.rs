@@ -158,6 +158,9 @@ pub fn get_block_children(
 
     let mut loaded = Vec::new();
     let mut queue = VecDeque::new();
+    let mut visited_parents = HashSet::new();
+    let mut seen_blocks = HashSet::new();
+    visited_parents.insert(parent_block_id.to_string());
     queue.push_back(parent_block_id.to_string());
 
     while let Some(pid) = queue.pop_front() {
@@ -166,7 +169,14 @@ pub fn get_block_children(
             .collect::<Result<Vec<_>, _>>()?;
         attach_child_counts(&mut children, &counts);
         for child in children {
-            if recursive_expanded && child.has_children && !is_block_collapsed(&child.props_json) {
+            if !seen_blocks.insert(child.id.clone()) {
+                continue;
+            }
+            if recursive_expanded
+                && child.has_children
+                && !is_block_collapsed(&child.props_json)
+                && visited_parents.insert(child.id.clone())
+            {
                 queue.push_back(child.id.clone());
             }
             loaded.push(child);
@@ -190,16 +200,25 @@ pub fn get_block_children(
     }
 
     let mut ordered = Vec::new();
-    fn dfs_sub(pid: &str, map: &HashMap<String, Vec<Block>>, out: &mut Vec<Block>) {
+    let mut dfs_visited = HashSet::new();
+    fn dfs_sub(
+        pid: &str,
+        map: &HashMap<String, Vec<Block>>,
+        visited: &mut HashSet<String>,
+        out: &mut Vec<Block>,
+    ) {
         if let Some(children) = map.get(pid) {
             for c in children {
+                if !visited.insert(c.id.clone()) {
+                    continue;
+                }
                 let cid = c.id.clone();
                 out.push(c.clone());
-                dfs_sub(&cid, map, out);
+                dfs_sub(&cid, map, visited, out);
             }
         }
     }
-    dfs_sub(parent_block_id, &by_parent, &mut ordered);
+    dfs_sub(parent_block_id, &by_parent, &mut dfs_visited, &mut ordered);
     Ok(ordered)
 }
 
@@ -351,6 +370,9 @@ fn normalize_and_topo_sort(
         if btype.is_empty() {
             return Err(CoreError::Validation("Block type cannot be empty".into()));
         }
+        if !inp.sort_order.is_finite() {
+            return Err(CoreError::Validation("Block sort_order must be finite".into()));
+        }
         validate_json_str("props_json", &inp.props_json)?;
         validate_json_str("content_json", &inp.content_json)?;
 
@@ -483,20 +505,21 @@ fn preserve_unloaded_collapsed_subtrees(existing_blocks: &[Block], topo_blocks: 
             .get("children_count")
             .and_then(Value::as_i64)
             .unwrap_or(0);
-        let props_preserve = props
-            .get("preserve_unloaded_children")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
+        let props_preserve = props.get("preserve_unloaded_children").and_then(Value::as_bool);
+
+        // If caller explicitly asserts empty/loaded children (`preserve_unloaded_children: false`
+        // or `has_children: false`), never resurrect deleted disk children.
+        if props_preserve == Some(false) || props_has_children == Some(false) {
+            continue;
+        }
 
         // Preserve disk subtree when:
         // 1. Explicitly flagged in `props_json` via `preserve_unloaded_children: true`, OR
         // 2. Block is collapsed and signals unloaded children (`has_children: true` or `children_count > 0`), OR
-        // 3. Block was already collapsed on disk, remains collapsed in payload, and did NOT explicitly set `has_children: false`.
-        let should_preserve = props_preserve
+        // 3. Block was already collapsed on disk and remains collapsed in payload.
+        let should_preserve = props_preserve == Some(true)
             || (props_collapsed && (props_has_children == Some(true) || props_children_count > 0))
-            || (props_collapsed
-                && is_block_collapsed(&disk_block.props_json)
-                && props_has_children != Some(false));
+            || (props_collapsed && is_block_collapsed(&disk_block.props_json));
 
         if should_preserve {
             roots_to_preserve.push(b.id.clone());
@@ -639,6 +662,9 @@ pub fn insert_block(
     if btype.is_empty() {
         return Err(CoreError::Validation("Block type cannot be empty".into()));
     }
+    if !input.block.sort_order.is_finite() {
+        return Err(CoreError::Validation("Block sort_order must be finite".into()));
+    }
     validate_json_str("props_json", &input.block.props_json)?;
     validate_json_str("content_json", &input.block.content_json)?;
 
@@ -760,6 +786,11 @@ pub fn update_block(
             id: input.block_id.clone(),
         })?;
 
+    let only_sort_changed = input.block_type.is_none()
+        && input.props_json.is_none()
+        && input.content_json.is_none()
+        && input.plain_text.is_none();
+
     let next_type = match input.block_type {
         Some(ref t) => {
             let trimmed = t.trim();
@@ -771,6 +802,9 @@ pub fn update_block(
         None => existing.block_type.clone(),
     };
     let next_sort = input.sort_order.unwrap_or(existing.sort_order);
+    if !next_sort.is_finite() {
+        return Err(CoreError::Validation("Block sort_order must be finite".into()));
+    }
     let next_props = input
         .props_json
         .unwrap_or_else(|| existing.props_json.clone());
@@ -783,6 +817,7 @@ pub fn update_block(
     let next_plain = match input.plain_text {
         Some(ref s) if !s.trim().is_empty() => s.clone(),
         Some(_) => extract_plain_text(&next_type, &next_props, &next_content),
+        None if only_sort_changed => existing.plain_text.clone(),
         None => extract_plain_text(&next_type, &next_props, &next_content),
     };
 
@@ -860,6 +895,9 @@ pub fn move_block(
     advanced: &AdvancedConfig,
     now_override: Option<i64>,
 ) -> CoreResult<BlockMutationResult> {
+    if !input.new_sort_order.is_finite() {
+        return Err(CoreError::Validation("Block sort_order must be finite".into()));
+    }
     let now = now_override.unwrap_or_else(now_ms);
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let page = get_page_by_id(&tx, &input.page_id)?;

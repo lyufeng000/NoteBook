@@ -179,6 +179,20 @@ export function Sidebar({
 
   const asideRef = useRef<HTMLElement>(null)
   const [glassSettled, setGlassSettled] = useState(open)
+  const groupsRef = useRef(groups)
+  groupsRef.current = groups
+  const onToggleGroupCollapseRef = useRef(onToggleGroupCollapse)
+  onToggleGroupCollapseRef.current = onToggleGroupCollapse
+  const cancelInputRef = useRef(false)
+  const groupClickTimerRef = useRef<number | null>(null)
+
+  useEffect(() => {
+    return () => {
+      if (groupClickTimerRef.current !== null) {
+        window.clearTimeout(groupClickTimerRef.current)
+      }
+    }
+  }, [])
 
   useEffect(() => {
     const el = asideRef.current as (HTMLElement & { inert: boolean }) | null
@@ -220,6 +234,11 @@ export function Sidebar({
     if (!targetPage) return
 
     pendingRevealPageIdRef.current = null
+
+    const targetGroup = groupsRef.current.find((g) => g.id === targetPage.group_id)
+    if (targetGroup?.collapsed) {
+      void onToggleGroupCollapseRef.current(targetGroup.id, false)
+    }
 
     const toExpand: string[] = []
     let cur: Page | undefined = targetPage
@@ -265,6 +284,11 @@ export function Sidebar({
   }
 
   const commitPageRename = async (id: string) => {
+    if (cancelInputRef.current) {
+      cancelInputRef.current = false
+      setRenamingId(null)
+      return
+    }
     const trimmed = renameDraft.trim()
     setRenamingId(null)
     if (trimmed) {
@@ -273,6 +297,11 @@ export function Sidebar({
   }
 
   const commitGroupRename = async (id: string) => {
+    if (cancelInputRef.current) {
+      cancelInputRef.current = false
+      setRenamingGroupId(null)
+      return
+    }
     const trimmed = groupDraft.trim()
     setRenamingGroupId(null)
     if (trimmed) {
@@ -281,6 +310,12 @@ export function Sidebar({
   }
 
   const commitNewGroup = async () => {
+    if (cancelInputRef.current) {
+      cancelInputRef.current = false
+      setCreatingGroup(false)
+      setNewGroupName('')
+      return
+    }
     const trimmed = newGroupName.trim()
     setCreatingGroup(false)
     setNewGroupName('')
@@ -296,8 +331,11 @@ export function Sidebar({
   }
 
   const handleDragOverPage = (e: DragEvent, targetPage: PageTreeNode) => {
-    if (!draggedPageId || draggedPageId === targetPage.id) return
-    if (isDescendant(pages, targetPage.id, draggedPageId)) return
+    if (!draggedPageId) return
+    if (draggedPageId === targetPage.id || isDescendant(pages, targetPage.id, draggedPageId)) {
+      e.stopPropagation()
+      return
+    }
     e.preventDefault()
     e.stopPropagation()
     const rect = (e.currentTarget as HTMLElement).getBoundingClientRect()
@@ -376,6 +414,10 @@ export function Sidebar({
     setDropTarget(null)
     setDropGroupId(null)
     if (!sourceId) return
+    const targetGroup = groupsRef.current.find((g) => g.id === groupId)
+    if (targetGroup?.collapsed) {
+      void onToggleGroupCollapseRef.current(groupId, false)
+    }
     const roots = pages
       .filter((p) => p.group_id === groupId && p.parent_id === null && p.id !== sourceId)
       .sort((a, b) => a.sort_order - b.sort_order)
@@ -411,7 +453,8 @@ export function Sidebar({
             setDropGroupId(null)
           }}
           onDragOver={(e) => handleDragOverPage(e, node)}
-          onDragLeave={() => {
+          onDragLeave={(e) => {
+            if (e.currentTarget.contains(e.relatedTarget as Node | null)) return
             if (dropTarget?.pageId === node.id) setDropTarget(null)
           }}
           onDrop={(e) => handleDropOnPage(e, node)}
@@ -467,8 +510,15 @@ export function Sidebar({
               onChange={(e) => setRenameDraft(e.target.value)}
               onBlur={() => commitPageRename(node.id)}
               onKeyDown={(e) => {
-                if (e.key === 'Enter') commitPageRename(node.id)
-                if (e.key === 'Escape') setRenamingId(null)
+                if (e.nativeEvent.isComposing || e.keyCode === 229) return
+                if (e.key === 'Enter') {
+                  e.preventDefault()
+                  void commitPageRename(node.id)
+                } else if (e.key === 'Escape') {
+                  e.preventDefault()
+                  cancelInputRef.current = true
+                  setRenamingId(null)
+                }
               }}
               className="min-w-0 flex-1 rounded-md bg-[var(--nb-bg)] px-1.5 py-0.5 text-[13px] text-[var(--nb-text)] outline-none ring-1 ring-[var(--nb-accent)]"
             />
@@ -549,14 +599,14 @@ export function Sidebar({
           open ? 'translate-x-0 opacity-100' : '-translate-x-3 opacity-0'
         )}
       >
-      {/* Top workspace brand + 3 independent Liquid Glass buttons (8px gap, solo hover swell) */}
-      <div className="flex h-12 shrink-0 items-center justify-between gap-2 px-3">
-        <div className="flex items-center gap-2 font-semibold tracking-tight">
-          <BrandMark size={24} className="shadow-xs" />
-          <span className="text-[14px]">NoteBook</span>
+      {/* Top workspace brand + 3 independent Liquid Glass buttons (solo hover swell) */}
+      <div className={cn('flex h-12 shrink-0 items-center justify-between gap-1.5', width < 250 ? 'px-2' : 'px-3')}>
+        <div className="flex min-w-0 flex-1 items-center gap-1.5 font-semibold tracking-tight">
+          <BrandMark size={24} className="shrink-0 shadow-xs" />
+          <span className="truncate text-[14px]">NoteBook</span>
         </div>
 
-        <div className="flex shrink-0 items-center gap-2" role="toolbar" aria-label="侧栏操作">
+        <div className={cn('flex shrink-0 items-center', width < 250 ? 'gap-1' : 'gap-2')} role="toolbar" aria-label="侧栏操作">
           {defaultGroupId && (
             <AdaptiveGlassButton
               glassEnabled={glassActive}
@@ -631,8 +681,13 @@ export function Sidebar({
               onChange={(e) => setNewGroupName(e.target.value)}
               onBlur={commitNewGroup}
               onKeyDown={(e) => {
-                if (e.key === 'Enter') void commitNewGroup()
-                if (e.key === 'Escape') {
+                if (e.nativeEvent.isComposing || e.keyCode === 229) return
+                if (e.key === 'Enter') {
+                  e.preventDefault()
+                  void commitNewGroup()
+                } else if (e.key === 'Escape') {
+                  e.preventDefault()
+                  cancelInputRef.current = true
                   setCreatingGroup(false)
                   setNewGroupName('')
                 }
@@ -654,7 +709,8 @@ export function Sidebar({
                   e.preventDefault()
                   setDropGroupId(group.id)
                 }}
-                onDragLeave={() => {
+                onDragLeave={(e) => {
+                  if (e.currentTarget.contains(e.relatedTarget as Node | null)) return
                   if (dropGroupId === group.id) setDropGroupId(null)
                 }}
                 onDrop={(e) => handleDropOnGroup(e, group.id)}
@@ -684,19 +740,40 @@ export function Sidebar({
                       onChange={(e) => setGroupDraft(e.target.value)}
                       onBlur={() => void commitGroupRename(group.id)}
                       onKeyDown={(e) => {
-                        if (e.key === 'Enter') void commitGroupRename(group.id)
-                        if (e.key === 'Escape') setRenamingGroupId(null)
+                        if (e.nativeEvent.isComposing || e.keyCode === 229) return
+                        if (e.key === 'Enter') {
+                          e.preventDefault()
+                          void commitGroupRename(group.id)
+                        } else if (e.key === 'Escape') {
+                          e.preventDefault()
+                          cancelInputRef.current = true
+                          setRenamingGroupId(null)
+                        }
                       }}
                       className="min-w-0 flex-1 rounded bg-[var(--nb-bg)] px-1.5 py-0.5 text-[12px] font-medium text-[var(--nb-text)] outline-none ring-1 ring-[var(--nb-accent)]"
                     />
                   ) : (
                     <span
                       onDoubleClick={() => {
+                        if (groupClickTimerRef.current !== null) {
+                          window.clearTimeout(groupClickTimerRef.current)
+                          groupClickTimerRef.current = null
+                        }
                         setRenamingGroupId(group.id)
                         setGroupDraft(group.name)
                       }}
                       className="min-w-0 flex-1 cursor-pointer truncate tracking-wide hover:text-[var(--nb-text)]"
-                      onClick={() => void onToggleGroupCollapse(group.id, !group.collapsed)}
+                      onClick={() => {
+                        if (groupClickTimerRef.current !== null) {
+                          window.clearTimeout(groupClickTimerRef.current)
+                        }
+                        const targetGroupId = group.id
+                        const nextCollapsed = !group.collapsed
+                        groupClickTimerRef.current = window.setTimeout(() => {
+                          groupClickTimerRef.current = null
+                          void onToggleGroupCollapse(targetGroupId, nextCollapsed)
+                        }, 200)
+                      }}
                     >
                       {group.name}
                     </span>
@@ -765,9 +842,9 @@ export function Sidebar({
         </div>
       </nav>
 
-      {/* Bottom 3 independent Liquid Glass buttons: Trash | Import/Export | Settings (8px gap, solo hover swell) */}
-      <footer className="shrink-0 border-t border-[var(--nb-border)] px-2.5 py-2.5">
-        <div className="flex w-full items-center gap-2" role="toolbar" aria-label="底部功能栏">
+      {/* Bottom 3 independent Liquid Glass buttons: Trash | Import/Export | Settings */}
+      <footer className={cn('shrink-0 border-t border-[var(--nb-border)] py-2.5', width < 250 ? 'px-2' : 'px-2.5')}>
+        <div className={cn('flex w-full items-center', width < 250 ? 'gap-1' : 'gap-2')} role="toolbar" aria-label="底部功能栏">
           <AdaptiveGlassButton
             glassEnabled={glassActive}
             size="sm"
@@ -775,12 +852,15 @@ export function Sidebar({
             pull={true}
             onClick={onOpenTrash}
             title="回收站（保留 30 天）"
-            className="h-8! flex-auto! justify-center gap-1! px-2! text-[11.5px]! font-medium whitespace-nowrap [&_svg]:size-3.5!"
+            className={cn(
+              'h-8! min-w-0 flex-1 justify-center font-medium whitespace-nowrap [&_svg]:size-3.5!',
+              width < 250 ? 'gap-1! px-1! text-[11px]!' : 'gap-1! px-2! text-[11.5px]!'
+            )}
           >
             <Trash2 className="size-3.5 shrink-0" />
-            <span>回收站</span>
+            <span className="truncate">回收站</span>
             {trashCount > 0 && (
-              <span className="nb-glass-chip rounded-full px-1 py-0.5 font-mono text-[10px] leading-none">
+              <span className="nb-glass-chip shrink-0 rounded-full px-1 py-0.5 font-mono text-[10px] leading-none">
                 {trashCount}
               </span>
             )}
@@ -793,10 +873,13 @@ export function Sidebar({
             pull={true}
             onClick={onOpenTransfer}
             title="导入与导出"
-            className="h-8! flex-auto! justify-center gap-1! px-2! text-[11.5px]! font-medium whitespace-nowrap [&_svg]:size-3.5!"
+            className={cn(
+              'h-8! min-w-0 flex-1 justify-center font-medium whitespace-nowrap [&_svg]:size-3.5!',
+              width < 250 ? 'gap-1! px-1! text-[11px]!' : 'gap-1! px-2! text-[11.5px]!'
+            )}
           >
             <ArrowDownUp className="size-3.5 shrink-0" />
-            <span>导入导出</span>
+            <span className="truncate">导入导出</span>
           </AdaptiveGlassButton>
 
           <AdaptiveGlassButton
@@ -812,10 +895,13 @@ export function Sidebar({
                 ? `发现新版本 v${availableUpdateVersion}（点击查看更新）`
                 : '偏好设置'
             }
-            className="h-8! flex-auto! justify-center gap-1! px-2! text-[11.5px]! font-medium whitespace-nowrap [&_svg]:size-3.5!"
+            className={cn(
+              'h-8! min-w-0 flex-1 justify-center font-medium whitespace-nowrap [&_svg]:size-3.5!',
+              width < 250 ? 'gap-1! px-1! text-[11px]!' : 'gap-1! px-2! text-[11.5px]!'
+            )}
           >
             <Settings className="size-3.5 shrink-0" />
-            <span>设置</span>
+            <span className="truncate">设置</span>
             {availableUpdateVersion && (
               <span
                 aria-label={`发现新版本 v${availableUpdateVersion}`}

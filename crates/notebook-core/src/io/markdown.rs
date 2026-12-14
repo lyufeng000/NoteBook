@@ -31,6 +31,7 @@ pub struct ParsedMarkdown {
 /// fenced code blocks, lists, headings, and nested collapsible sections) into flat parent-linked
 /// `BlockUpsertInput` items ready for `save_page_blocks`.
 pub fn parse_markdown_to_blocks(raw: &str, asset_resolver: AssetResolver<'_>) -> ParsedMarkdown {
+    let raw = raw.strip_prefix('\u{feff}').unwrap_or(raw);
     let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
     let lines: Vec<&str> = normalized.lines().collect();
 
@@ -293,42 +294,49 @@ fn parse_lines_into_blocks(
         // 4. Display math block (`$$ ... $$` single-line or multi-line).
         if let Some(stripped) = trimmed.strip_prefix("$$") {
             let after_open = stripped.trim();
-            let latex = if after_open.ends_with("$$") && after_open.len() >= 2 {
-                i += 1;
-                after_open[..after_open.len() - 2].trim().to_string()
+            let parsed_math = if let Some(close_pos) = after_open.find("$$") {
+                if after_open[close_pos + 2..].trim().is_empty() {
+                    Some((i + 1, after_open[..close_pos].trim().to_string()))
+                } else {
+                    None
+                }
             } else {
-                i += 1;
+                let mut scan = i + 1;
                 let mut math_lines = Vec::new();
                 if !after_open.is_empty() {
                     math_lines.push(after_open);
                 }
-                while i < len {
-                    let cur = lines[i].trim();
+                let mut found_close = None;
+                while scan < len {
+                    let cur = lines[scan].trim();
                     if let Some(before_close) = cur.strip_suffix("$$") {
                         if !before_close.trim().is_empty() {
                             math_lines.push(before_close.trim());
                         }
-                        i += 1;
+                        found_close = Some(scan + 1);
                         break;
                     }
-                    math_lines.push(lines[i]);
-                    i += 1;
+                    math_lines.push(lines[scan]);
+                    scan += 1;
                 }
-                math_lines.join("\n").trim().to_string()
+                found_close.map(|next_i| (next_i, math_lines.join("\n").trim().to_string()))
             };
-            let props_json = json!({ "latex": latex }).to_string();
-            let order = *sibling_order;
-            *sibling_order += 1000.0;
-            out.push(BlockUpsertInput {
-                id: Some(new_block_id()),
-                parent_block_id: parent_block_id.map(str::to_string),
-                block_type: "math_block".to_string(),
-                sort_order: order,
-                props_json,
-                content_json: "[]".to_string(),
-                plain_text: Some(latex),
-            });
-            continue;
+            if let Some((next_i, latex)) = parsed_math {
+                i = next_i;
+                let props_json = json!({ "latex": latex }).to_string();
+                let order = *sibling_order;
+                *sibling_order += 1000.0;
+                out.push(BlockUpsertInput {
+                    id: Some(new_block_id()),
+                    parent_block_id: parent_block_id.map(str::to_string),
+                    block_type: "math_block".to_string(),
+                    sort_order: order,
+                    props_json,
+                    content_json: "[]".to_string(),
+                    plain_text: Some(latex),
+                });
+                continue;
+            }
         }
 
         // 5. Horizontal divider (`---`, `***`, `___`).
@@ -713,15 +721,34 @@ fn parse_details_summary(raw_summary: &str) -> (&'static str, u8, String) {
 }
 
 fn strip_basic_html_tags(input: &str) -> String {
+    let chars: Vec<char> = input.chars().collect();
     let mut out = String::with_capacity(input.len());
-    let mut in_tag = false;
-    for ch in input.chars() {
-        match ch {
-            '<' => in_tag = true,
-            '>' => in_tag = false,
-            _ if !in_tag => out.push(ch),
-            _ => {}
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '<'
+            && chars
+                .get(i + 1)
+                .is_some_and(|c| c.is_ascii_alphabetic() || *c == '/')
+        {
+            let mut j = i + 1;
+            let mut found_gt = false;
+            while j < chars.len() {
+                if chars[j] == '>' {
+                    found_gt = true;
+                    break;
+                }
+                if chars[j] == '<' || chars[j] == '\n' {
+                    break;
+                }
+                j += 1;
+            }
+            if found_gt {
+                i = j + 1;
+                continue;
+            }
         }
+        out.push(chars[i]);
+        i += 1;
     }
     out.trim().to_string()
 }
@@ -985,7 +1012,13 @@ fn parse_atx_heading(trimmed: &str) -> Option<(u8, &str)> {
     if !rest.starts_with(' ') && !rest.starts_with('\t') {
         return None;
     }
-    let text = rest.trim().trim_end_matches('#').trim();
+    let mut text = rest.trim();
+    let stripped_hashes = text.trim_end_matches('#');
+    if stripped_hashes.len() < text.len()
+        && (stripped_hashes.is_empty() || stripped_hashes.ends_with([' ', '\t']))
+    {
+        text = stripped_hashes.trim();
+    }
     let clamped = (hashes as u8).clamp(1, 4);
     Some((clamped, text))
 }
@@ -1133,6 +1166,29 @@ fn is_table_separator(trimmed: &str) -> bool {
         })
 }
 
+fn find_table_math_close(chars: &[char], open_idx: usize) -> Option<usize> {
+    let mut j = open_idx + 1;
+    while j < chars.len() {
+        if chars[j] == '\\' && j + 1 < chars.len() {
+            j += 2;
+            continue;
+        }
+        if chars[j] == '$' {
+            if j == open_idx + 1 {
+                return None;
+            }
+            let preceded_by_space = chars[j - 1].is_whitespace();
+            let next_is_digit = chars.get(j + 1).is_some_and(char::is_ascii_digit);
+            if preceded_by_space || next_is_digit {
+                return None;
+            }
+            return Some(j);
+        }
+        j += 1;
+    }
+    None
+}
+
 /// Split a GFM table row into cells without breaking on `\|`, inline math `$...|...$`, or backticks.
 fn split_table_cells(row: &str) -> Vec<String> {
     let mut trimmed = row.trim();
@@ -1147,7 +1203,6 @@ fn split_table_cells(row: &str) -> Vec<String> {
     let mut current = String::new();
     let chars: Vec<char> = trimmed.chars().collect();
     let mut idx = 0;
-    let mut in_math = false;
 
     while idx < chars.len() {
         let ch = chars[idx];
@@ -1158,7 +1213,7 @@ fn split_table_cells(row: &str) -> Vec<String> {
             idx += 2;
             continue;
         }
-        if ch == '`' && !in_math {
+        if ch == '`' {
             // Skip the whole code span (supports multi-backtick delimiters and pipes inside code).
             let mut run = 1_usize;
             while idx + run < chars.len() && chars[idx + run] == '`' {
@@ -1189,16 +1244,21 @@ fn split_table_cells(row: &str) -> Vec<String> {
             continue;
         }
         if ch == '$' {
-            // Skip escaped `\$`
             let escaped = idx > 0 && chars[idx - 1] == '\\';
             if !escaped {
-                in_math = !in_math;
+                if let Some(close_idx) = find_table_math_close(&chars, idx) {
+                    for c in &chars[idx..=close_idx] {
+                        current.push(*c);
+                    }
+                    idx = close_idx + 1;
+                    continue;
+                }
             }
             current.push(ch);
             idx += 1;
             continue;
         }
-        if ch == '|' && !in_math {
+        if ch == '|' {
             cells.push(current.trim().to_string());
             current.clear();
             idx += 1;
@@ -1442,6 +1502,32 @@ fn emit_parsed_list(
 
 /// Parse inline Markdown into TipTap inline JSON nodes (`text`, `inlineMath`, `hardBreak` + marks).
 pub fn parse_inline(input: &str) -> Vec<Value> {
+    parse_inline_with_depth(input, 0)
+}
+
+fn push_nodes_with_mark(inner: Vec<Value>, mark: Value, nodes: &mut Vec<Value>) {
+    for mut node in inner {
+        if node.get("type").and_then(Value::as_str) == Some("text") {
+            match node.get_mut("marks").and_then(Value::as_array_mut) {
+                Some(marks) => marks.push(mark.clone()),
+                None => {
+                    node["marks"] = json!([mark.clone()]);
+                }
+            }
+        }
+        nodes.push(node);
+    }
+}
+
+fn parse_inline_with_depth(input: &str, depth: u8) -> Vec<Value> {
+    if depth >= 6 {
+        let plain = unescape_markdown_text(input);
+        return if plain.is_empty() {
+            Vec::new()
+        } else {
+            vec![json!({ "type": "text", "text": plain })]
+        };
+    }
     let mut nodes: Vec<Value> = Vec::new();
     let mut buf = String::new();
     let chars: Vec<char> = input.chars().collect();
@@ -1520,19 +1606,38 @@ pub fn parse_inline(input: &str) -> Vec<Value> {
             continue;
         }
 
-        // Inline LaTeX math: `$...$` (not `$$`)
-        if chars[i] == '$' && (i + 1 >= len || chars[i + 1] != '$') {
-            if let Some(end) = find_unescaped_dollar(&chars, i + 1) {
-                let latex: String = chars[i + 1..end].iter().collect();
+        // Inline LaTeX math: `$$...$$` on same line, then `$...$`
+        if chars[i] == '$' && i + 1 < len && chars[i + 1] == '$' {
+            if let Some(end) = find_double(&chars, '$', i + 2) {
+                let latex: String = chars[i + 2..end].iter().collect();
                 let trimmed_latex = latex.trim();
-                if !trimmed_latex.is_empty() {
+                if !trimmed_latex.is_empty() && !trimmed_latex.contains('\n') {
                     flush_buf(&mut buf, &mut nodes);
                     nodes.push(json!({
                         "type": "inlineMath",
                         "attrs": { "latex": trimmed_latex },
                     }));
-                    i = end + 1;
+                    i = end + 2;
                     continue;
+                }
+            }
+        }
+        if chars[i] == '$' && (i + 1 >= len || chars[i + 1] != '$') {
+            if let Some(end) = find_unescaped_dollar(&chars, i + 1) {
+                let currency_like = chars[end - 1].is_whitespace()
+                    && chars.get(end + 1).is_some_and(char::is_ascii_digit);
+                if !currency_like {
+                    let latex: String = chars[i + 1..end].iter().collect();
+                    let trimmed_latex = latex.trim();
+                    if !trimmed_latex.is_empty() {
+                        flush_buf(&mut buf, &mut nodes);
+                        nodes.push(json!({
+                            "type": "inlineMath",
+                            "attrs": { "latex": trimmed_latex },
+                        }));
+                        i = end + 1;
+                        continue;
+                    }
                 }
             }
         }
@@ -1605,14 +1710,18 @@ pub fn parse_inline(input: &str) -> Vec<Value> {
                 } else {
                     href
                 };
-                nodes.push(json!({
-                    "type": "text",
-                    "text": label,
-                    "marks": [{
+                let mut inner_nodes = parse_inline_with_depth(&label, depth + 1);
+                if inner_nodes.is_empty() && !label.is_empty() {
+                    inner_nodes.push(json!({ "type": "text", "text": label }));
+                }
+                push_nodes_with_mark(
+                    inner_nodes,
+                    json!({
                         "type": "link",
                         "attrs": { "href": final_href },
-                    }],
-                }));
+                    }),
+                    &mut nodes,
+                );
                 i = next_i;
                 continue;
             }
@@ -1624,11 +1733,8 @@ pub fn parse_inline(input: &str) -> Vec<Value> {
                 let text: String = chars[i + 2..end].iter().collect();
                 if !text.is_empty() {
                     flush_buf(&mut buf, &mut nodes);
-                    nodes.push(json!({
-                        "type": "text",
-                        "text": text,
-                        "marks": [{ "type": "bold" }],
-                    }));
+                    let inner_nodes = parse_inline_with_depth(&text, depth + 1);
+                    push_nodes_with_mark(inner_nodes, json!({ "type": "bold" }), &mut nodes);
                     i = end + 2;
                     continue;
                 }
@@ -1641,11 +1747,8 @@ pub fn parse_inline(input: &str) -> Vec<Value> {
                 let text: String = chars[i + 2..end].iter().collect();
                 if !text.is_empty() {
                     flush_buf(&mut buf, &mut nodes);
-                    nodes.push(json!({
-                        "type": "text",
-                        "text": text,
-                        "marks": [{ "type": "highlight" }],
-                    }));
+                    let inner_nodes = parse_inline_with_depth(&text, depth + 1);
+                    push_nodes_with_mark(inner_nodes, json!({ "type": "highlight" }), &mut nodes);
                     i = end + 2;
                     continue;
                 }
@@ -1658,11 +1761,8 @@ pub fn parse_inline(input: &str) -> Vec<Value> {
                 let text: String = chars[i + 2..end].iter().collect();
                 if !text.is_empty() {
                     flush_buf(&mut buf, &mut nodes);
-                    nodes.push(json!({
-                        "type": "text",
-                        "text": text,
-                        "marks": [{ "type": "strike" }],
-                    }));
+                    let inner_nodes = parse_inline_with_depth(&text, depth + 1);
+                    push_nodes_with_mark(inner_nodes, json!({ "type": "strike" }), &mut nodes);
                     i = end + 2;
                     continue;
                 }
@@ -1675,11 +1775,8 @@ pub fn parse_inline(input: &str) -> Vec<Value> {
                 let text: String = chars[i + 1..end].iter().collect();
                 if !text.is_empty() && !text.ends_with(' ') {
                     flush_buf(&mut buf, &mut nodes);
-                    nodes.push(json!({
-                        "type": "text",
-                        "text": text,
-                        "marks": [{ "type": "italic" }],
-                    }));
+                    let inner_nodes = parse_inline_with_depth(&text, depth + 1);
+                    push_nodes_with_mark(inner_nodes, json!({ "type": "italic" }), &mut nodes);
                     i = end + 1;
                     continue;
                 }
@@ -1859,9 +1956,8 @@ fn try_parse_md_link(chars: &[char], start: usize) -> Option<(String, String, us
         return None;
     }
     let raw_label: String = chars[start + 1..idx].iter().collect();
-    let label = unescape_markdown_text(&raw_label);
     let (href, next_i) = parse_link_destination(chars, idx + 1)?;
-    Some((label, href, next_i))
+    Some((raw_label, href, next_i))
 }
 
 /// Escape plain text so Markdown parsers (our importer and standard CommonMark) keep it literal.

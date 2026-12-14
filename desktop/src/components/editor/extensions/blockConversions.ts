@@ -11,7 +11,11 @@ import {
   toggleLazyRuntimeBridge,
 } from './toggleBlocks'
 import { codeBlockRuntimeConfig } from './codeBlock'
-import { createEmptyParagraphJson } from '../serializer'
+import {
+  blocksToTipTapNodes,
+  createEmptyParagraphJson,
+  normalizeBgColor,
+} from '../serializer'
 
 export type ConvertibleTarget =
   | { kind: 'paragraph' }
@@ -245,8 +249,14 @@ function extractPrimaryInlineAndExtraChildren(node: ProseMirrorNode): {
   }
   if (name === 'codeBlock') {
     const text = node.textContent
+    const parts = text.split('\n')
+    const inlineJson: JSONContent[] = []
+    for (let i = 0; i < parts.length; i++) {
+      if (i > 0) inlineJson.push({ type: 'hardBreak' })
+      if (parts[i].length > 0) inlineJson.push({ type: 'text', text: parts[i] })
+    }
     return {
-      inlineJson: text ? [{ type: 'text', text }] : [],
+      inlineJson,
       extraChildren: [],
       plainText: text,
     }
@@ -521,7 +531,8 @@ function convertNonListBlock(
         attrs: { blockId: allocator.fresh() },
         content: inlineJson,
       })
-      const list = schema.nodes[target.kind].create({ blockId: sourceBlockId }, [innerPara])
+      const listItem = schema.nodes.listItem.create(null, [innerPara])
+      const list = schema.nodes[target.kind].create({ blockId: sourceBlockId }, [listItem])
       return [list, ...extraChildren]
     }
 
@@ -531,6 +542,7 @@ function convertNonListBlock(
         attrs: {
           blockId: sourceBlockId,
           language: codeBlockRuntimeConfig.defaultLanguage || 'plaintext',
+          bgColor: normalizeBgColor(source.attrs.bgColor),
           showLineNumbers: null,
           wrap: null,
         },
@@ -668,23 +680,78 @@ export function setBlockBgColorAtPos(editor: Editor, blockPos: number, bgColor: 
   return true
 }
 
+const CONTAINER_NEEDING_CHILD = new Set(['callout', 'blockquote', 'tableCell', 'tableHeader'])
+const DISALLOWED_IN_LIST_OR_TABLE = new Set(['toggleHeading', 'toggleBlock', 'table', 'htmlEmbed'])
+
+function stripBlockIdsRecursive(obj: Record<string, unknown>) {
+  if (obj.attrs && typeof obj.attrs === 'object') {
+    ;(obj.attrs as Record<string, unknown>).blockId = generateShortId('blk')
+  }
+  if (Array.isArray(obj.content)) {
+    for (const child of obj.content) {
+      if (child && typeof child === 'object') stripBlockIdsRecursive(child as Record<string, unknown>)
+    }
+  }
+}
+
+function isLazyUnloadedToggle(node: ProseMirrorNode): boolean {
+  return (
+    (node.type.name === 'toggleHeading' || node.type.name === 'toggleBlock') &&
+    node.attrs.childrenLoaded === false &&
+    Boolean(node.attrs.hasChildren)
+  )
+}
+
 export function duplicateBlockAtPos(editor: Editor, blockPos: number): boolean {
   const { state } = editor
   const node = state.doc.nodeAt(blockPos)
   if (!node) return false
-  const clonedJson = JSON.parse(JSON.stringify(node.toJSON())) as Record<string, unknown>
-  // Clear blockIds recursively so BlockIdExtension assigns fresh unique IDs
-  const stripIds = (obj: Record<string, unknown>) => {
-    if (obj.attrs && typeof obj.attrs === 'object') {
-      ;(obj.attrs as Record<string, unknown>).blockId = generateShortId('blk')
-    }
-    if (Array.isArray(obj.content)) {
-      for (const child of obj.content) {
-        if (child && typeof child === 'object') stripIds(child as Record<string, unknown>)
+
+  if (isLazyUnloadedToggle(node)) {
+    const blockId = typeof node.attrs.blockId === 'string' ? node.attrs.blockId : ''
+    const bridge = toggleLazyRuntimeBridge.current
+    if (!blockId || !bridge) return false
+    void (async () => {
+      bridge.setBlockLoading(blockId, true)
+      try {
+        const loadedBlocks = await bridge.onLoadChildBlocks(blockId)
+        if (editor.isDestroyed) return
+        const fresh = findToggleNodeById(editor.state.doc, blockId)
+        if (!fresh) return
+        const clonedJson = JSON.parse(JSON.stringify(fresh.node.toJSON())) as Record<string, unknown>
+        const clonedAttrs = (clonedJson.attrs ??= {}) as Record<string, unknown>
+        clonedAttrs.childrenLoaded = true
+        clonedAttrs.hasChildren = loadedBlocks.length > 0
+        clonedAttrs.childrenCount = loadedBlocks.length
+        const contentArr = Array.isArray(clonedJson.content)
+          ? (clonedJson.content as Array<Record<string, unknown>>)
+          : []
+        if (contentArr[0]?.attrs && typeof contentArr[0].attrs === 'object') {
+          const sumAttrs = contentArr[0].attrs as Record<string, unknown>
+          sumAttrs.childrenLoaded = true
+          sumAttrs.hiddenCount = loadedBlocks.length
+        }
+        if (contentArr[1]) {
+          contentArr[1].content = loadedBlocks.length > 0 ? blocksToTipTapNodes(loadedBlocks) : []
+        }
+        stripBlockIdsRecursive(clonedJson)
+        const cloned = editor.state.schema.nodeFromJSON(clonedJson)
+        const insertAt = Math.min(fresh.pos + fresh.node.nodeSize, editor.state.doc.content.size)
+        editor.view.dispatch(editor.state.tr.insert(insertAt, cloned))
+      } catch (err) {
+        bridge.onNotify?.(
+          `复制折叠块失败：${err instanceof Error ? err.message : String(err)}`,
+          'error'
+        )
+      } finally {
+        bridge.setBlockLoading(blockId, false)
       }
-    }
+    })()
+    return true
   }
-  stripIds(clonedJson)
+
+  const clonedJson = JSON.parse(JSON.stringify(node.toJSON())) as Record<string, unknown>
+  stripBlockIdsRecursive(clonedJson)
   const cloned = state.schema.nodeFromJSON(clonedJson)
   const insertAt = blockPos + node.nodeSize
   const tr = state.tr.insert(insertAt, cloned)
@@ -696,7 +763,43 @@ export function deleteBlockAtPos(editor: Editor, blockPos: number): boolean {
   const { state } = editor
   const node = state.doc.nodeAt(blockPos)
   if (!node) return false
-  const tr = state.tr.delete(blockPos, blockPos + node.nodeSize)
+
+  if (isLazyUnloadedToggle(node)) {
+    const blockId = typeof node.attrs.blockId === 'string' ? node.attrs.blockId : ''
+    const bridge = toggleLazyRuntimeBridge.current
+    if (!blockId || !bridge) return false
+    void (async () => {
+      const ok = await setCollapsibleState(editor, blockId, false, bridge)
+      if (!ok || editor.isDestroyed) return
+      const fresh = findToggleNodeById(editor.state.doc, blockId)
+      if (!fresh || fresh.node.attrs.childrenLoaded === false) return
+      const deleteTr = editor.state.tr.delete(fresh.pos, fresh.pos + fresh.node.nodeSize)
+      if (deleteTr.doc.childCount === 0) {
+        deleteTr.insert(0, editor.state.schema.nodeFromJSON(createEmptyParagraphJson()))
+      }
+      editor.view.dispatch(deleteTr)
+    })()
+    return true
+  }
+
+  const $pos = state.doc.resolve(blockPos)
+  const parent = $pos.depth >= 1 ? $pos.parent : null
+  let tr = state.tr
+  if (parent?.type.name === 'listItem' && parent.childCount === 1 && $pos.depth >= 2) {
+    const listItemPos = $pos.before($pos.depth - 1)
+    const listItemNode = $pos.node($pos.depth - 1)
+    const listNode = $pos.node($pos.depth - 2)
+    if (listNode.childCount > 1) {
+      tr = tr.delete(listItemPos, listItemPos + listItemNode.nodeSize)
+    } else {
+      const listPos = $pos.before($pos.depth - 2)
+      tr = tr.delete(listPos, listPos + listNode.nodeSize)
+    }
+  } else if (parent && CONTAINER_NEEDING_CHILD.has(parent.type.name) && parent.childCount === 1) {
+    tr.replaceWith(blockPos, blockPos + node.nodeSize, state.schema.nodeFromJSON(createEmptyParagraphJson()))
+  } else {
+    tr = tr.delete(blockPos, blockPos + node.nodeSize)
+  }
   if (tr.doc.childCount === 0) {
     tr.insert(0, state.schema.nodeFromJSON(createEmptyParagraphJson()))
   }
@@ -743,15 +846,54 @@ export function getActiveBlockPosition(editor: Editor): { pos: number; node: Pro
   const { $from } = editor.state.selection
   for (let d = $from.depth; d >= 1; d--) {
     const n = $from.node(d)
-    if (typeof n.attrs?.blockId === 'string' && n.type.name !== 'paragraph') {
-      // If inside a toggleSummary, prefer the outer toggleHeading/toggleBlock
+    if (
+      n.type.name === 'blockquote' ||
+      n.type.name === 'callout' ||
+      n.type.name === 'toggleHeading' ||
+      n.type.name === 'toggleBlock'
+    ) {
       return { pos: $from.before(d), node: n }
     }
-    if (d === 1 || $from.node(d - 1).type.name === 'toggleBody' || $from.node(d - 1).type.name === 'callout') {
+    if (typeof n.attrs?.blockId === 'string' && n.type.name !== 'paragraph') {
+      return { pos: $from.before(d), node: n }
+    }
+    if (d === 1 || $from.node(d - 1).type.name === 'toggleBody') {
       return { pos: $from.before(d), node: n }
     }
   }
   return null
+}
+
+/**
+ * Validate whether moving `node` at `fromPos` to `targetPos` is permitted and meaningful.
+ * Rejects self-interior/no-op adjacent slots as well as invalid schema placements.
+ */
+export function canMoveBlockToPos(doc: ProseMirrorNode, fromPos: number, targetPos: number): boolean {
+  if (!Number.isInteger(fromPos) || !Number.isInteger(targetPos)) return false
+  if (fromPos < 0 || fromPos >= doc.content.size) return false
+  if (targetPos < 0 || targetPos > doc.content.size) return false
+
+  const node = doc.nodeAt(fromPos)
+  if (!node) return false
+
+  const fromEnd = fromPos + node.nodeSize
+  if (targetPos >= fromPos && targetPos <= fromEnd) return false
+
+  try {
+    const $target = doc.resolve(targetPos)
+    const targetParent = $target.parent
+    if (DISALLOWED_IN_LIST_OR_TABLE.has(node.type.name)) {
+      for (let d = $target.depth; d >= 1; d--) {
+        const ancName = $target.node(d).type.name
+        if (ancName === 'listItem' || ancName === 'tableCell' || ancName === 'tableHeader') {
+          return false
+        }
+      }
+    }
+    return targetParent.canReplaceWith($target.index(), $target.index(), node.type)
+  } catch {
+    return false
+  }
 }
 
 /**
@@ -760,27 +902,33 @@ export function getActiveBlockPosition(editor: Editor): { pos: number; node: Pro
  */
 export function moveBlockToPos(editor: Editor, fromPos: number, targetPos: number): boolean {
   const { state } = editor
+  if (!canMoveBlockToPos(state.doc, fromPos, targetPos)) return false
+
   const node = state.doc.nodeAt(fromPos)
   if (!node) return false
-
   const fromEnd = fromPos + node.nodeSize
-  // Do not drop a container block inside itself
-  if (targetPos >= fromPos && targetPos <= fromEnd) return false
 
   const tr = state.tr
-  // Check target parent accepts block content
-  const $target = state.doc.resolve(targetPos)
-  const targetParent = $target.parent
   const frag: Fragment = state.schema.nodes.doc.create(null, node).content
-  if (!targetParent.canReplaceWith($target.index(), $target.index(), node.type)) {
-    return false
-  }
+
+  const $from = state.doc.resolve(fromPos)
+  const fromParent = $from.depth >= 1 ? $from.parent : null
+  const keepPlaceholderInSource =
+    Boolean(fromParent && CONTAINER_NEEDING_CHILD.has(fromParent.type.name) && fromParent.childCount === 1)
 
   if (targetPos > fromPos) {
     tr.insert(targetPos, frag)
-    tr.delete(fromPos, fromEnd)
+    if (keepPlaceholderInSource) {
+      tr.replaceWith(fromPos, fromEnd, state.schema.nodeFromJSON(createEmptyParagraphJson()))
+    } else {
+      tr.delete(fromPos, fromEnd)
+    }
   } else {
-    tr.delete(fromPos, fromEnd)
+    if (keepPlaceholderInSource) {
+      tr.replaceWith(fromPos, fromEnd, state.schema.nodeFromJSON(createEmptyParagraphJson()))
+    } else {
+      tr.delete(fromPos, fromEnd)
+    }
     tr.insert(targetPos, frag)
   }
 

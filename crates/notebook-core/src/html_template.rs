@@ -401,15 +401,17 @@ pub fn generate_responsive_html_template(
     );
 
     let block_props = serde_json::json!({
-        "title": title,
-        "html": html,
-        "width_mode": req.width_mode,
-        "width_pct": width_pct,
-        "height_mode": req.height_mode,
-        "aspect_ratio": aspect_ratio,
-        "viewport_height_pct": viewport_height_pct,
-        "lock_fixed_px": false,
-        "allow_external_cdn": req.allow_external_cdn,
+        "html_embed": {
+            "title": title,
+            "html": html,
+            "width_mode": req.width_mode,
+            "width_pct": width_pct,
+            "height_mode": req.height_mode,
+            "aspect_ratio": aspect_ratio,
+            "viewport_height_pct": viewport_height_pct,
+            "lock_fixed_px": false,
+            "allow_external_cdn": req.allow_external_cdn,
+        }
     });
 
     Ok(HtmlTemplateOutput {

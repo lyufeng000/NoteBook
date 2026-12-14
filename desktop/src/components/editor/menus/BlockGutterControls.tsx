@@ -21,6 +21,7 @@ import { useEditorContext } from '../EditorContext'
 import { FloatingGlassSurface } from '../FloatingGlassSurface'
 import {
   canConvertBlock,
+  canMoveBlockToPos,
   convertBlockAtPos,
   deleteBlockAtPos,
   duplicateBlockAtPos,
@@ -46,6 +47,118 @@ interface DropIndicator {
   left: number
   width: number
   targetPos: number
+}
+
+interface DragGhostMeta {
+  blockId: string
+  typeLabel: string
+  previewText: string
+  isDivider: boolean
+  initialX: number
+  initialY: number
+}
+
+function clampPreviewText(raw: string, maxLen = 48): string {
+  const collapsed = raw.replace(/\s+/g, ' ').trim()
+  if (collapsed.length <= maxLen) return collapsed
+  return `${collapsed.slice(0, maxLen - 1)}…`
+}
+
+function describeDraggedBlock(node: ProseMirrorNode): Omit<DragGhostMeta, 'blockId' | 'initialX' | 'initialY'> {
+  const name = node.type.name
+  switch (name) {
+    case 'horizontalRule':
+      return { typeLabel: '分割线', previewText: '', isDivider: true }
+    case 'heading': {
+      const level = clampHeadingLevel(node.attrs?.level)
+      const text = clampPreviewText(node.textContent)
+      return { typeLabel: `H${level}`, previewText: text || '空标题', isDivider: false }
+    }
+    case 'toggleHeading': {
+      const level = clampHeadingLevel(node.attrs?.level)
+      const summaryText = node.childCount > 0 ? node.child(0).textContent : ''
+      const text = clampPreviewText(summaryText)
+      return { typeLabel: `折叠 H${level}`, previewText: text || '空折叠标题', isDivider: false }
+    }
+    case 'toggleBlock': {
+      const summaryText = node.childCount > 0 ? node.child(0).textContent : ''
+      const text = clampPreviewText(summaryText)
+      return { typeLabel: '折叠块', previewText: text || '空折叠块', isDivider: false }
+    }
+    case 'codeBlock': {
+      const langRaw = typeof node.attrs?.language === 'string' ? node.attrs.language.trim() : ''
+      const typeLabel = langRaw ? langRaw.toUpperCase() : 'CODE'
+      const firstLine = node.textContent
+        .split('\n')
+        .map((line) => line.trim())
+        .find((line) => line.length > 0)
+      return {
+        typeLabel,
+        previewText: firstLine ? clampPreviewText(firstLine) : '空代码块',
+        isDivider: false,
+      }
+    }
+    case 'blockquote':
+      return {
+        typeLabel: '引用',
+        previewText: clampPreviewText(node.textContent) || '空引用块',
+        isDivider: false,
+      }
+    case 'callout':
+      return {
+        typeLabel: '提示框',
+        previewText: clampPreviewText(node.textContent) || '空提示框',
+        isDivider: false,
+      }
+    case 'bulletList':
+      return {
+        typeLabel: '无序列表',
+        previewText: clampPreviewText(node.textContent) || '空列表',
+        isDivider: false,
+      }
+    case 'orderedList':
+      return {
+        typeLabel: '有序列表',
+        previewText: clampPreviewText(node.textContent) || '空列表',
+        isDivider: false,
+      }
+    case 'table':
+      return {
+        typeLabel: '表格',
+        previewText: `${node.childCount} 行表格`,
+        isDivider: false,
+      }
+    case 'imageBlock': {
+      const caption = typeof node.attrs?.caption === 'string' ? clampPreviewText(node.attrs.caption) : ''
+      return { typeLabel: '图片', previewText: caption || '图片块', isDivider: false }
+    }
+    case 'mathBlock': {
+      const latex = typeof node.attrs?.latex === 'string' ? clampPreviewText(node.attrs.latex) : ''
+      return { typeLabel: '公式', previewText: latex || 'LaTeX 公式块', isDivider: false }
+    }
+    case 'htmlEmbed': {
+      const title = typeof node.attrs?.title === 'string' ? clampPreviewText(node.attrs.title) : ''
+      return { typeLabel: 'HTML', previewText: title || 'HTML 嵌入块', isDivider: false }
+    }
+    case 'subpageLink': {
+      const title = typeof node.attrs?.title === 'string' ? clampPreviewText(node.attrs.title) : ''
+      return { typeLabel: '子页面', previewText: title || '子页面链接', isDivider: false }
+    }
+    case 'tocBlock':
+      return { typeLabel: '目录', previewText: '页面目录块', isDivider: false }
+    default:
+      return {
+        typeLabel: '段落',
+        previewText: clampPreviewText(node.textContent) || '空段落',
+        isDivider: false,
+      }
+  }
+}
+
+function formatGhostTransform(clientX: number, clientY: number): string {
+  const x = Math.min(window.innerWidth - 180, Math.max(8, clientX + 14))
+  const y = Math.min(window.innerHeight - 44, Math.max(8, clientY - 18))
+  return `translate3d(${Math.round(x)}px, ${Math.round(y)}px, 0)`
 }
 
 const MENU_CONVERSIONS: ReadonlyArray<{ label: string; target: ConvertibleTarget }> = [
@@ -147,10 +260,13 @@ export function BlockGutterControls({ editor, surfaceRef }: BlockGutterControlsP
   hoveredRef.current = hovered
   const [menuOpen, setMenuOpen] = useState(false)
   const [menuCoords, setMenuCoords] = useState<{ x: number; y: number }>({ x: 0, y: 0 })
-  const [dragFromPos, setDragFromPos] = useState<number | null>(null)
+  const [dragBlockId, setDragBlockId] = useState<string | null>(null)
+  const [dragGhost, setDragGhost] = useState<DragGhostMeta | null>(null)
   const [dropIndicator, setDropIndicator] = useState<DropIndicator | null>(null)
   const menuRef = useRef<HTMLDivElement>(null)
   const gutterRef = useRef<HTMLDivElement>(null)
+  const ghostRef = useRef<HTMLDivElement>(null)
+  const suppressNextMenuClickRef = useRef(false)
 
   const resolveBlockFromElement = useCallback(
     (target: EventTarget | null): HoveredBlockInfo | null => {
@@ -168,19 +284,20 @@ export function BlockGutterControls({ editor, surfaceRef }: BlockGutterControlsP
       if (!found) return null
       let anchorEl: HTMLElement = blockEl
 
-      // Promote inner paragraph inside single-paragraph Quote/Callout or inside ListItem/TableCell
-      // to its enclosing block container so drag/convert/tint controls operate on the container naturally
+      // Promote inner paragraph inside single-block Quote/Callout, single-item List, or Table
+      // without swallowing individual paragraphs inside multi-block Callouts/Quotes or multi-item Lists.
       if (found.node.type.name === 'paragraph') {
         const $pos = editor.state.doc.resolve(found.pos)
         for (let d = $pos.depth; d >= 1; d--) {
           const anc = $pos.node(d)
-          if (
-            anc.type.name === 'blockquote' ||
-            anc.type.name === 'callout' ||
-            anc.type.name === 'bulletList' ||
-            anc.type.name === 'orderedList' ||
-            anc.type.name === 'table'
-          ) {
+          const shouldPromote =
+            anc.type.name === 'table' ||
+            ((anc.type.name === 'blockquote' ||
+              anc.type.name === 'callout' ||
+              anc.type.name === 'bulletList' ||
+              anc.type.name === 'orderedList') &&
+              anc.childCount === 1)
+          if (shouldPromote) {
             const ancId = typeof anc.attrs?.blockId === 'string' ? anc.attrs.blockId : ''
             if (ancId) {
               const ancEl = surface.querySelector<HTMLElement>(`[data-block-id="${CSS.escape(ancId)}"]`)
@@ -216,7 +333,7 @@ export function BlockGutterControls({ editor, surfaceRef }: BlockGutterControlsP
     if (!surface) return
 
     const onMouseMove = (e: MouseEvent) => {
-      if (menuOpen || dragFromPos !== null) return
+      if (menuOpen || dragBlockId !== null) return
       const current = hoveredRef.current
       if (current) {
         const surfaceRect = surface.getBoundingClientRect()
@@ -227,6 +344,15 @@ export function BlockGutterControls({ editor, surfaceRef }: BlockGutterControlsP
           (relY >= current.blockTop - 4 && relY <= current.blockBottom + 4) ||
           (relY >= current.top - 4 && relY <= current.top + GUTTER_PILL_HEIGHT + 4)
         if (inLeftCorridor && inVerticalSpan) {
+          return
+        }
+        // When sliding vertically down the gutter padding outside blocks, resolve the block aligned with Y
+        if (inLeftCorridor) {
+          const probeEl = document.elementFromPoint(surfaceRect.left + Math.max(84, surfaceRect.width * 0.25), e.clientY)
+          const probedInfo = resolveBlockFromElement(probeEl)
+          if (probedInfo) {
+            setHovered(probedInfo)
+          }
           return
         }
       }
@@ -244,7 +370,7 @@ export function BlockGutterControls({ editor, surfaceRef }: BlockGutterControlsP
     }
 
     const onMouseLeave = () => {
-      if (!menuOpen && dragFromPos === null) {
+      if (!menuOpen && dragBlockId === null) {
         setHovered(null)
       }
     }
@@ -255,11 +381,69 @@ export function BlockGutterControls({ editor, surfaceRef }: BlockGutterControlsP
       surface.removeEventListener('mousemove', onMouseMove)
       surface.removeEventListener('mouseleave', onMouseLeave)
     }
-  }, [surfaceRef, menuOpen, dragFromPos, resolveBlockFromElement])
+  }, [surfaceRef, menuOpen, dragBlockId, resolveBlockFromElement])
 
-  // Close block action menu on outside click or Escape
+  // Re-sync gutter pill Y position after moves, conversions, wraps, or scroll
+  useEffect(() => {
+    const surface = surfaceRef.current
+    if (!surface || !hovered) return
+    const syncHoveredPosition = () => {
+      const cur = hoveredRef.current
+      if (!cur || editor.isDestroyed) return
+      const fresh = findBlockByIdInDoc(editor.state.doc, cur.blockId)
+      const anchorEl = surface.querySelector<HTMLElement>(`[data-block-id="${CSS.escape(cur.blockId)}"]`)
+      if (!fresh || !anchorEl) {
+        if (!menuOpen && dragBlockId === null) setHovered(null)
+        return
+      }
+      const surfaceRect = surface.getBoundingClientRect()
+      const blockRect = anchorEl.getBoundingClientRect()
+      const nextTop = computeGutterTop(fresh.node.type.name, anchorEl, surfaceRect)
+      const nextBlockLeft = blockRect.left - surfaceRect.left
+      const nextBlockTop = blockRect.top - surfaceRect.top
+      const nextBlockBottom = blockRect.bottom - surfaceRect.top
+      if (
+        Math.abs(cur.top - nextTop) > 0.5 ||
+        Math.abs(cur.blockTop - nextBlockTop) > 0.5 ||
+        Math.abs(cur.blockBottom - nextBlockBottom) > 0.5 ||
+        cur.pos !== fresh.pos
+      ) {
+        setHovered({
+          blockId: cur.blockId,
+          pos: fresh.pos,
+          node: fresh.node,
+          top: nextTop,
+          blockLeft: nextBlockLeft,
+          blockTop: nextBlockTop,
+          blockBottom: nextBlockBottom,
+        })
+      }
+    }
+    editor.on('transaction', syncHoveredPosition)
+    window.addEventListener('scroll', syncHoveredPosition, true)
+    window.addEventListener('resize', syncHoveredPosition)
+    return () => {
+      editor.off('transaction', syncHoveredPosition)
+      window.removeEventListener('scroll', syncHoveredPosition, true)
+      window.removeEventListener('resize', syncHoveredPosition)
+    }
+  }, [editor, surfaceRef, Boolean(hovered), menuOpen, dragBlockId])
+
+  // Close block action menu on outside click or Escape & dynamically clamp menu height
   useEffect(() => {
     if (!menuOpen) return
+    const clampMenu = () => {
+      const el = menuRef.current
+      if (!el) return
+      const rect = el.getBoundingClientRect()
+      if (rect.bottom > window.innerHeight - 12) {
+        setMenuCoords((prev) => ({
+          ...prev,
+          y: Math.max(12, window.innerHeight - rect.height - 12),
+        }))
+      }
+    }
+    const raf = requestAnimationFrame(clampMenu)
     const onDown = (e: MouseEvent) => {
       if (menuRef.current && !menuRef.current.contains(e.target as globalThis.Node)) {
         setMenuOpen(false)
@@ -271,6 +455,7 @@ export function BlockGutterControls({ editor, surfaceRef }: BlockGutterControlsP
     document.addEventListener('mousedown', onDown)
     window.addEventListener('keydown', onKey)
     return () => {
+      cancelAnimationFrame(raf)
       document.removeEventListener('mousedown', onDown)
       window.removeEventListener('keydown', onKey)
     }
@@ -278,13 +463,70 @@ export function BlockGutterControls({ editor, surfaceRef }: BlockGutterControlsP
 
   // Drag-and-drop across single-column blocks and inside expanded toggle/callout containers
   const computeDropTarget = useCallback(
-    (clientY: number): DropIndicator | null => {
+    (clientY: number, activeDragBlockId: string): DropIndicator | null => {
       const surface = surfaceRef.current
       if (!surface) return null
+      const dragged = findBlockByIdInDoc(editor.state.doc, activeDragBlockId)
+      if (!dragged) return null
+
+      const draggedEl = surface.querySelector<HTMLElement>(
+        `[data-block-id="${CSS.escape(activeDragBlockId)}"]`
+      )
+      if (draggedEl) {
+        const draggedRect = draggedEl.getBoundingClientRect()
+        if (
+          draggedRect.height > 0 &&
+          clientY >= draggedRect.top &&
+          clientY <= draggedRect.bottom
+        ) {
+          return null
+        }
+      }
+
       const surfaceRect = surface.getBoundingClientRect()
       const candidates = Array.from(surface.querySelectorAll<HTMLElement>('[data-block-id]'))
-      let best: DropIndicator | null = null
-      let bestDist = Infinity
+      const draggedEnd = dragged.pos + dragged.node.nodeSize
+
+      interface DropSlot {
+        targetPos: number
+        minClientY: number
+        maxClientY: number
+        centerClientY: number
+        top: number
+        left: number
+        right: number
+      }
+
+      interface HoveredCandidate {
+        pos: number
+        afterPos: number
+        depth: number
+        rect: DOMRect
+      }
+
+      let hoveredCandidate: HoveredCandidate | null = null
+      const slots = new Map<number, DropSlot>()
+      const recordEdge = (targetPos: number, edgeClientY: number, rectLeft: number, rectWidth: number) => {
+        const existing = slots.get(targetPos)
+        if (!existing) {
+          slots.set(targetPos, {
+            targetPos,
+            minClientY: edgeClientY,
+            maxClientY: edgeClientY,
+            centerClientY: edgeClientY,
+            top: edgeClientY - surfaceRect.top,
+            left: rectLeft - surfaceRect.left,
+            right: rectLeft - surfaceRect.left + rectWidth,
+          })
+          return
+        }
+        existing.minClientY = Math.min(existing.minClientY, edgeClientY)
+        existing.maxClientY = Math.max(existing.maxClientY, edgeClientY)
+        existing.centerClientY = (existing.minClientY + existing.maxClientY) / 2
+        existing.top = existing.centerClientY - surfaceRect.top
+        existing.left = Math.min(existing.left, rectLeft - surfaceRect.left)
+        existing.right = Math.max(existing.right, rectLeft - surfaceRect.left + rectWidth)
+      }
 
       for (const el of candidates) {
         const rect = el.getBoundingClientRect()
@@ -294,55 +536,184 @@ export function BlockGutterControls({ editor, surfaceRef }: BlockGutterControlsP
         const found = findBlockByIdInDoc(editor.state.doc, blockId)
         if (!found) continue
 
-        // Before block edge
-        const distTop = Math.abs(clientY - rect.top)
-        if (distTop < bestDist) {
-          bestDist = distTop
-          best = {
-            top: rect.top - surfaceRect.top,
-            left: rect.left - surfaceRect.left,
-            width: rect.width,
-            targetPos: found.pos,
+        // Skip inner nodes inside table cells or list items so blocks are never dropped into cells/items
+        const $found = editor.state.doc.resolve(found.pos)
+        let insideCellOrListItem = false
+        for (let d = $found.depth; d >= 1; d--) {
+          const ancName = $found.node(d).type.name
+          if (ancName === 'tableCell' || ancName === 'tableHeader' || ancName === 'listItem') {
+            insideCellOrListItem = true
+            break
           }
         }
-        // After block edge
-        const distBottom = Math.abs(clientY - rect.bottom)
-        if (distBottom < bestDist) {
-          bestDist = distBottom
-          best = {
-            top: rect.bottom - surfaceRect.top,
-            left: rect.left - surfaceRect.left,
-            width: rect.width,
-            targetPos: found.pos + found.node.nodeSize,
+        if (insideCellOrListItem) continue
+
+        const afterPos = found.pos + found.node.nodeSize
+        if (
+          (afterPos <= dragged.pos || found.pos >= draggedEnd) &&
+          clientY >= rect.top &&
+          clientY <= rect.bottom &&
+          (!hoveredCandidate || $found.depth >= hoveredCandidate.depth)
+        ) {
+          hoveredCandidate = { pos: found.pos, afterPos, depth: $found.depth, rect }
+        }
+
+        recordEdge(found.pos, rect.top, rect.left, rect.width)
+        recordEdge(afterPos, rect.bottom, rect.left, rect.width)
+      }
+
+      // For tall immediate neighbor blocks (e.g. code blocks, images), cap the deadzone at 20px
+      // so the drop line switches sides without forcing a drag past the block's midpoint.
+      if (hoveredCandidate) {
+        const deadzone = Math.min(hoveredCandidate.rect.height / 2, 20)
+        if (hoveredCandidate.afterPos === dragged.pos) {
+          if (clientY <= hoveredCandidate.rect.bottom - deadzone) {
+            const slot = slots.get(hoveredCandidate.pos)
+            if (slot && canMoveBlockToPos(editor.state.doc, dragged.pos, slot.targetPos)) {
+              return {
+                top: slot.top,
+                left: slot.left,
+                width: slot.right - slot.left,
+                targetPos: slot.targetPos,
+              }
+            }
           }
+          return null
+        }
+        if (hoveredCandidate.pos === draggedEnd) {
+          if (clientY >= hoveredCandidate.rect.top + deadzone) {
+            const slot = slots.get(hoveredCandidate.afterPos)
+            if (slot && canMoveBlockToPos(editor.state.doc, dragged.pos, slot.targetPos)) {
+              return {
+                top: slot.top,
+                left: slot.left,
+                width: slot.right - slot.left,
+                targetPos: slot.targetPos,
+              }
+            }
+          }
+          return null
         }
       }
-      return best
+
+      let best: DropSlot | null = null
+      let bestDist = Infinity
+      let bestCenterDist = Infinity
+
+      for (const slot of slots.values()) {
+        const dist =
+          clientY >= slot.minClientY && clientY <= slot.maxClientY
+            ? 0
+            : Math.min(Math.abs(clientY - slot.minClientY), Math.abs(clientY - slot.maxClientY))
+        const centerDist = Math.abs(clientY - slot.centerClientY)
+        if (dist < bestDist || (dist === bestDist && centerDist < bestCenterDist)) {
+          bestDist = dist
+          bestCenterDist = centerDist
+          best = slot
+        }
+      }
+
+      if (!best || !canMoveBlockToPos(editor.state.doc, dragged.pos, best.targetPos)) {
+        return null
+      }
+
+      return {
+        top: best.top,
+        left: best.left,
+        width: best.right - best.left,
+        targetPos: best.targetPos,
+      }
     },
     [editor, surfaceRef]
   )
 
   useEffect(() => {
-    if (dragFromPos === null) return
+    if (dragBlockId === null) return
+
+    const surface = surfaceRef.current
+    const draggingSelector = `[data-block-id="${CSS.escape(dragBlockId)}"]`
+    const applyDraggingClass = () => {
+      if (!surface) return
+      const el = surface.querySelector<HTMLElement>(draggingSelector)
+      if (el && !el.classList.contains('nb-block-dragging')) {
+        el.classList.add('nb-block-dragging')
+      }
+    }
+    applyDraggingClass()
+
+    const prevBodyCursor = document.body.style.cursor
+    const prevBodyUserSelect = document.body.style.userSelect
+    document.body.style.cursor = 'grabbing'
+    document.body.style.userSelect = 'none'
+
+    const finishDrag = () => {
+      setDragBlockId(null)
+      setDragGhost(null)
+      setDropIndicator(null)
+      requestAnimationFrame(() => {
+        suppressNextMenuClickRef.current = false
+      })
+    }
+
     const onPointerMove = (e: PointerEvent) => {
-      const ind = computeDropTarget(e.clientY)
-      setDropIndicator(ind)
+      if (ghostRef.current) {
+        ghostRef.current.style.transform = formatGhostTransform(e.clientX, e.clientY)
+      }
+      const nextInd = computeDropTarget(e.clientY, dragBlockId)
+      setDropIndicator((prev) => {
+        if (prev === nextInd) return prev
+        if (
+          prev &&
+          nextInd &&
+          prev.targetPos === nextInd.targetPos &&
+          Math.abs(prev.top - nextInd.top) < 0.5 &&
+          Math.abs(prev.left - nextInd.left) < 0.5 &&
+          Math.abs(prev.width - nextInd.width) < 0.5
+        ) {
+          return prev
+        }
+        return nextInd
+      })
     }
     const onPointerUp = (e: PointerEvent) => {
-      const ind = computeDropTarget(e.clientY)
-      if (ind) {
-        moveBlockToPos(editor, dragFromPos, ind.targetPos)
+      const dragged = findBlockByIdInDoc(editor.state.doc, dragBlockId)
+      const ind = computeDropTarget(e.clientY, dragBlockId)
+      if (dragged && ind) {
+        moveBlockToPos(editor, dragged.pos, ind.targetPos)
       }
-      setDragFromPos(null)
-      setDropIndicator(null)
+      finishDrag()
     }
+    const onPointerCancel = () => {
+      finishDrag()
+    }
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault()
+        finishDrag()
+      }
+    }
+    editor.on('transaction', applyDraggingClass)
+    editor.on('focus', applyDraggingClass)
+    editor.on('blur', applyDraggingClass)
     window.addEventListener('pointermove', onPointerMove)
     window.addEventListener('pointerup', onPointerUp)
+    window.addEventListener('pointercancel', onPointerCancel)
+    window.addEventListener('keydown', onKeyDown)
     return () => {
+      editor.off('transaction', applyDraggingClass)
+      editor.off('focus', applyDraggingClass)
+      editor.off('blur', applyDraggingClass)
+      surface?.querySelectorAll('.nb-block-dragging').forEach((el) => {
+        el.classList.remove('nb-block-dragging')
+      })
+      document.body.style.cursor = prevBodyCursor
+      document.body.style.userSelect = prevBodyUserSelect
       window.removeEventListener('pointermove', onPointerMove)
       window.removeEventListener('pointerup', onPointerUp)
+      window.removeEventListener('pointercancel', onPointerCancel)
+      window.removeEventListener('keydown', onKeyDown)
     }
-  }, [dragFromPos, computeDropTarget, editor])
+  }, [dragBlockId, computeDropTarget, editor, surfaceRef])
 
   const handleInsertBelow = () => {
     if (!hovered) return
@@ -376,12 +747,16 @@ export function BlockGutterControls({ editor, surfaceRef }: BlockGutterControlsP
   }
 
   const openBlockMenu = (e: React.MouseEvent) => {
+    if (e.type !== 'contextmenu' && suppressNextMenuClickRef.current) {
+      suppressNextMenuClickRef.current = false
+      return
+    }
     e.preventDefault()
     e.stopPropagation()
     const menuW = 264
-    const menuH = 490
+    const estH = 540
     const x = Math.max(12, Math.min(window.innerWidth - menuW - 12, e.clientX))
-    const y = Math.max(12, Math.min(window.innerHeight - menuH - 12, e.clientY + 6))
+    const y = Math.max(12, Math.min(window.innerHeight - estH - 12, e.clientY + 6))
     setMenuCoords({ x, y })
     setMenuOpen(true)
   }
@@ -430,7 +805,9 @@ export function BlockGutterControls({ editor, surfaceRef }: BlockGutterControlsP
             left: `${GUTTER_FIXED_LEFT}px`,
             zIndex: 25,
           }}
-          className="inline-flex h-7 items-center gap-0.5 rounded-full border border-[var(--nb-border)] bg-[var(--nb-bg)]/90 px-0.5 shadow-xs backdrop-blur-sm select-none"
+          className={`inline-flex h-7 items-center gap-0.5 rounded-full border border-[var(--nb-border)] bg-[var(--nb-bg)]/90 px-0.5 shadow-xs backdrop-blur-sm select-none transition-opacity ${
+            dragBlockId !== null ? 'opacity-45' : ''
+          }`}
         >
           <button
             type="button"
@@ -451,29 +828,47 @@ export function BlockGutterControls({ editor, surfaceRef }: BlockGutterControlsP
           <button
             type="button"
             title="拖拽移动块 · 点击打开块菜单与类型互转"
+            onMouseDown={(e) => e.preventDefault()}
             onPointerDown={(e) => {
-              if (e.button !== 0 || activePos < 0) return
+              const targetBlockId = hovered?.blockId
+              if (e.button !== 0 || !targetBlockId) return
+              suppressNextMenuClickRef.current = false
               const startX = e.clientX
               const startY = e.clientY
-              let moved = false
+              const cleanup = () => {
+                window.removeEventListener('pointermove', onMove)
+                window.removeEventListener('pointerup', onUp)
+                window.removeEventListener('pointercancel', onCancel)
+              }
               const onMove = (ev: PointerEvent) => {
                 if (Math.hypot(ev.clientX - startX, ev.clientY - startY) > 5) {
-                  moved = true
-                  window.removeEventListener('pointermove', onMove)
-                  window.removeEventListener('pointerup', onUp)
+                  suppressNextMenuClickRef.current = true
+                  cleanup()
                   setMenuOpen(false)
-                  setDragFromPos(activePos)
+                  const dragged = findBlockByIdInDoc(editor.state.doc, targetBlockId)
+                  if (dragged) {
+                    const summary = describeDraggedBlock(dragged.node)
+                    setDragGhost({
+                      blockId: targetBlockId,
+                      ...summary,
+                      initialX: ev.clientX,
+                      initialY: ev.clientY,
+                    })
+                  }
+                  setDragBlockId(targetBlockId)
+                  setDropIndicator(computeDropTarget(ev.clientY, targetBlockId))
                 }
               }
               const onUp = () => {
-                window.removeEventListener('pointermove', onMove)
-                window.removeEventListener('pointerup', onUp)
-                if (!moved) {
-                  // Click handled by onClick
-                }
+                cleanup()
+              }
+              const onCancel = () => {
+                cleanup()
+                suppressNextMenuClickRef.current = false
               }
               window.addEventListener('pointermove', onMove)
               window.addEventListener('pointerup', onUp)
+              window.addEventListener('pointercancel', onCancel)
             }}
             onClick={openBlockMenu}
             onContextMenu={openBlockMenu}
@@ -482,6 +877,20 @@ export function BlockGutterControls({ editor, surfaceRef }: BlockGutterControlsP
             <GripVertical className="h-3.5 w-3.5" />
           </button>
         </div>
+      )}
+
+      {/* Keep dragged block placeholder styling resilient across ProseMirror DOM reconciliations */}
+      {dragBlockId && (
+        <style>{`
+          .nb-prosemirror [data-block-id="${CSS.escape(dragBlockId)}"] {
+            opacity: 0.38;
+            outline: 1.5px dashed color-mix(in srgb, var(--nb-accent) 62%, transparent);
+            outline-offset: 3px;
+            border-radius: 8px;
+            background-color: color-mix(in srgb, var(--nb-accent) 6%, transparent);
+            transition: opacity 0.12s ease, outline-color 0.12s ease;
+          }
+        `}</style>
       )}
 
       {/* Drag Drop Target Indicator */}
@@ -495,9 +904,34 @@ export function BlockGutterControls({ editor, surfaceRef }: BlockGutterControlsP
             zIndex: 40,
             boxShadow: '0 0 8px color-mix(in srgb, var(--nb-accent) 60%, transparent)',
           }}
-          className="pointer-events-none h-0.5 rounded-full bg-[var(--nb-accent)]"
+          className="nb-drag-drop-line pointer-events-none h-0.5 rounded-full bg-[var(--nb-accent)]"
         />
       )}
+
+      {/* Floating Cursor-Following Ghost Preview while dragging */}
+      {dragGhost &&
+        createPortal(
+          <div
+            ref={ghostRef}
+            data-nb-drag-ghost="true"
+            data-reduced-motion={ctx.config.appearance.reduced_motion ? 'true' : 'false'}
+            style={{ transform: formatGhostTransform(dragGhost.initialX, dragGhost.initialY) }}
+            className="nb-drag-ghost"
+          >
+            <div className="nb-drag-ghost-inner text-xs">
+              <GripVertical className="h-3.5 w-3.5 shrink-0 text-[var(--nb-accent)]" />
+              <span className="shrink-0 rounded bg-[var(--nb-accent)]/12 px-1.5 py-0.5 text-[10px] font-semibold text-[var(--nb-accent-text)]">
+                {dragGhost.typeLabel}
+              </span>
+              {dragGhost.isDivider ? (
+                <span className="h-[1.5px] w-24 rounded-full bg-[var(--nb-divider)] opacity-80" />
+              ) : (
+                <span className="max-w-[220px] truncate opacity-85">{dragGhost.previewText}</span>
+              )}
+            </div>
+          </div>,
+          document.body
+        )}
 
       {/* Official Liquid Glass Block Action & Type Conversion Menu (portaled outside .nb-editor-canvas) */}
       {menuOpen &&
@@ -506,13 +940,13 @@ export function BlockGutterControls({ editor, surfaceRef }: BlockGutterControlsP
         createPortal(
           <div
             ref={menuRef}
-            style={{ position: 'fixed', left: `${menuCoords.x}px`, top: `${menuCoords.y}px`, zIndex: 65 }}
+            style={{ position: 'fixed', left: `${menuCoords.x}px`, top: `${menuCoords.y}px`, zIndex: 40 }}
             onMouseDown={(e) => e.stopPropagation()}
           >
             <FloatingGlassSurface
               enabled={ctx.config.appearance.liquid_glass_enabled}
               blur={4}
-              className="w-64 p-2 text-xs"
+              className="nb-scroll max-h-[calc(100vh-24px)] w-64 overflow-y-auto p-2 text-xs"
             >
               {quickToggleSwap && canConvertBlock(activeNode, quickToggleSwap.target) && (
                 <button
@@ -535,7 +969,7 @@ export function BlockGutterControls({ editor, surfaceRef }: BlockGutterControlsP
                   <div className="px-2 py-1 text-[10px] font-semibold uppercase tracking-wider opacity-55">
                     转换为其他块类型
                   </div>
-                  <div className="nb-scroll grid max-h-48 grid-cols-2 gap-0.5 overflow-y-auto px-0.5 pb-1">
+                  <div className="nb-scroll grid max-h-60 grid-cols-2 gap-0.5 overflow-y-auto px-0.5 pb-1">
                     {safeConversions.map((item) => (
                       <button
                         key={item.label}

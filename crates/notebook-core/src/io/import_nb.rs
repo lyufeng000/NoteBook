@@ -6,9 +6,10 @@ use serde_json::Value;
 
 use crate::error::{CoreError, CoreResult};
 use crate::id::new_block_id;
-use crate::io::{ImportOptions, ImportResult};
+use crate::io::{ImportOptions, ImportResult, ImportRollback};
 use crate::models::{
-    BlockUpsertInput, CreateGroupInput, CreatePageInput, Page, SavePageBlocksInput, SnapshotSource,
+    BlockUpsertInput, CreateGroupInput, CreatePageInput, Group, Page, SavePageBlocksInput,
+    SnapshotSource,
 };
 use crate::repo::extract_sha256_hashes;
 use crate::NotebookStore;
@@ -86,43 +87,14 @@ pub fn import_notebook_file(
         None
     };
 
-    // Map each source group_id -> destination group_id.
-    let mut group_id_map: HashMap<String, String> = HashMap::new();
-    let mut primary_group_id = String::new();
+    let active_src_group_ids: HashSet<String> =
+        src_pages.iter().map(|p| p.group_id.clone()).collect();
+    let non_empty_src_groups: Vec<Group> = src_groups
+        .into_iter()
+        .filter(|g| active_src_group_ids.contains(&g.id))
+        .collect();
 
-    if let Some(ref target_gid) = explicit_group_id {
-        primary_group_id = target_gid.clone();
-        for g in &src_groups {
-            group_id_map.insert(g.id.clone(), target_gid.clone());
-        }
-    } else if let Some(custom_name) = opts
-        .group_name
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        let created = store.create_group(CreateGroupInput {
-            name: custom_name.to_string(),
-            sort_order: None,
-        })?;
-        primary_group_id = created.id.clone();
-        for g in &src_groups {
-            group_id_map.insert(g.id.clone(), created.id.clone());
-        }
-    } else {
-        for g in &src_groups {
-            let created = store.create_group(CreateGroupInput {
-                name: g.name.clone(),
-                sort_order: None,
-            })?;
-            if primary_group_id.is_empty() {
-                primary_group_id = created.id.clone();
-            }
-            group_id_map.insert(g.id.clone(), created.id);
-        }
-    }
-
-    // Topologically order source pages (parents before children).
+    // Topologically order source pages (parents before children) before mutating target DB.
     let mut remaining: HashMap<String, Page> =
         src_pages.into_iter().map(|p| (p.id.clone(), p)).collect();
     let all_src_ids: HashSet<String> = remaining.keys().cloned().collect();
@@ -139,7 +111,6 @@ pub fn import_notebook_file(
             .cloned()
             .collect();
         if ready.is_empty() {
-            // Break unexpected cycle defensively by taking remaining pages as roots.
             ready = remaining.values().cloned().collect();
             for p in &mut ready {
                 p.parent_id = None;
@@ -158,120 +129,171 @@ pub fn import_notebook_file(
         }
     }
 
-    // Pass 1: Create all pages with fresh IDs and build `old_page_id -> new_page_id` map.
-    let mut page_id_map: HashMap<String, String> = HashMap::new();
-    let mut root_page_ids: Vec<String> = Vec::new();
-    let root_parent_id = explicit_parent.as_ref().map(|(_, pid)| pid.clone());
+    let mut rollback = ImportRollback::default();
+    let write_result: CoreResult<ImportResult> = (|| {
+        // Map each source group_id -> destination group_id.
+        let mut group_id_map: HashMap<String, String> = HashMap::new();
+        let mut primary_group_id = String::new();
 
-    for src_page in &ordered_pages {
-        let dest_group_id = group_id_map
-            .get(&src_page.group_id)
-            .cloned()
-            .unwrap_or_else(|| primary_group_id.clone());
-        let dest_parent_id = match &src_page.parent_id {
-            Some(old_pid) => page_id_map
-                .get(old_pid)
+        if let Some(ref target_gid) = explicit_group_id {
+            primary_group_id = target_gid.clone();
+            for g in &non_empty_src_groups {
+                group_id_map.insert(g.id.clone(), target_gid.clone());
+            }
+        } else if let Some(custom_name) = opts
+            .group_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let created = store.create_group(CreateGroupInput {
+                name: custom_name.to_string(),
+                sort_order: None,
+            })?;
+            rollback.record_group(&created.id);
+            primary_group_id = created.id.clone();
+            for g in &non_empty_src_groups {
+                group_id_map.insert(g.id.clone(), created.id.clone());
+            }
+        } else {
+            for g in &non_empty_src_groups {
+                let created = store.create_group(CreateGroupInput {
+                    name: g.name.clone(),
+                    sort_order: None,
+                })?;
+                rollback.record_group(&created.id);
+                if primary_group_id.is_empty() {
+                    primary_group_id = created.id.clone();
+                }
+                group_id_map.insert(g.id.clone(), created.id);
+            }
+        }
+
+        // Pass 1: Create all pages with fresh IDs and build `old_page_id -> new_page_id` map.
+        let mut page_id_map: HashMap<String, String> = HashMap::new();
+        let mut root_page_ids: Vec<String> = Vec::new();
+        let root_parent_id = explicit_parent.as_ref().map(|(_, pid)| pid.clone());
+
+        for src_page in &ordered_pages {
+            let dest_group_id = group_id_map
+                .get(&src_page.group_id)
                 .cloned()
-                .or_else(|| root_parent_id.clone()),
-            None => root_parent_id.clone(),
-        };
+                .unwrap_or_else(|| primary_group_id.clone());
+            let dest_parent_id = match &src_page.parent_id {
+                Some(old_pid) => page_id_map
+                    .get(old_pid)
+                    .cloned()
+                    .or_else(|| root_parent_id.clone()),
+                None => root_parent_id.clone(),
+            };
 
-        let created = store.create_page(CreatePageInput {
-            name: src_page.name.clone(),
-            group_id: dest_group_id,
-            parent_id: dest_parent_id.clone(),
-            sort_order: None,
-            icon: src_page.icon.clone(),
-            full_width: Some(src_page.full_width),
-        })?;
-        if dest_parent_id == root_parent_id {
-            root_page_ids.push(created.id.clone());
-        }
-        page_id_map.insert(src_page.id.clone(), created.id);
-    }
-
-    // Pass 2: Remap all blocks (fresh block IDs + rewritten internal page links) & collect referenced assets.
-    let mut imported_blocks = 0_usize;
-    let mut referenced_hashes: HashSet<String> = HashSet::new();
-
-    for src_page in &ordered_pages {
-        let Some(new_page_id) = page_id_map.get(&src_page.id) else {
-            continue;
-        };
-        let src_blocks = src.get_page_blocks(&src_page.id)?;
-        if src_blocks.is_empty() {
-            continue;
+            let created = store.create_page(CreatePageInput {
+                name: src_page.name.clone(),
+                group_id: dest_group_id,
+                parent_id: dest_parent_id.clone(),
+                sort_order: None,
+                icon: src_page.icon.clone(),
+                full_width: Some(src_page.full_width),
+            })?;
+            rollback.record_page(&created.id);
+            if dest_parent_id == root_parent_id {
+                root_page_ids.push(created.id.clone());
+            }
+            page_id_map.insert(src_page.id.clone(), created.id);
         }
 
-        // Assign fresh block IDs for this page.
-        let mut block_id_map: HashMap<String, String> = HashMap::with_capacity(src_blocks.len());
-        for b in &src_blocks {
-            block_id_map.insert(b.id.clone(), new_block_id());
+        // Pass 2: Remap all blocks (fresh block IDs + rewritten internal page links) & collect referenced assets.
+        let mut imported_blocks = 0_usize;
+        let mut referenced_hashes: HashSet<String> = HashSet::new();
+
+        for src_page in &ordered_pages {
+            let Some(new_page_id) = page_id_map.get(&src_page.id) else {
+                continue;
+            };
+            let src_blocks = src.get_page_blocks(&src_page.id)?;
+            if src_blocks.is_empty() {
+                continue;
+            }
+
+            // Assign fresh block IDs for this page.
+            let mut block_id_map: HashMap<String, String> =
+                HashMap::with_capacity(src_blocks.len());
+            for b in &src_blocks {
+                block_id_map.insert(b.id.clone(), new_block_id());
+            }
+
+            let mut remapped_inputs: Vec<BlockUpsertInput> = Vec::with_capacity(src_blocks.len());
+            for b in &src_blocks {
+                extract_sha256_hashes(&b.props_json, &mut referenced_hashes);
+                extract_sha256_hashes(&b.content_json, &mut referenced_hashes);
+
+                let new_id = block_id_map.get(&b.id).cloned();
+                let new_parent = b
+                    .parent_block_id
+                    .as_ref()
+                    .and_then(|pid| block_id_map.get(pid).cloned());
+                let new_props = remap_page_refs_in_json(&b.props_json, &page_id_map);
+                let new_content = remap_page_refs_in_json(&b.content_json, &page_id_map);
+
+                remapped_inputs.push(BlockUpsertInput {
+                    id: new_id,
+                    parent_block_id: new_parent,
+                    block_type: b.block_type.clone(),
+                    sort_order: b.sort_order,
+                    props_json: new_props,
+                    content_json: new_content,
+                    plain_text: if b.plain_text.is_empty() {
+                        None
+                    } else {
+                        Some(b.plain_text.clone())
+                    },
+                });
+            }
+
+            let dest_page = store.get_page(new_page_id)?;
+            let saved = store.save_page_blocks(SavePageBlocksInput {
+                page_id: dest_page.id,
+                expected_version: dest_page.version,
+                blocks: remapped_inputs,
+                source: SnapshotSource::Auto,
+                snapshot_note: Some("External .nb import".to_string()),
+                force_snapshot: Some(false),
+            })?;
+            imported_blocks += saved.saved_count;
         }
 
-        let mut remapped_inputs: Vec<BlockUpsertInput> = Vec::with_capacity(src_blocks.len());
-        for b in &src_blocks {
-            extract_sha256_hashes(&b.props_json, &mut referenced_hashes);
-            extract_sha256_hashes(&b.content_json, &mut referenced_hashes);
-
-            let new_id = block_id_map.get(&b.id).cloned();
-            let new_parent = b
-                .parent_block_id
-                .as_ref()
-                .and_then(|pid| block_id_map.get(pid).cloned());
-            let new_props = remap_page_refs_in_json(&b.props_json, &page_id_map);
-            let new_content = remap_page_refs_in_json(&b.content_json, &page_id_map);
-
-            remapped_inputs.push(BlockUpsertInput {
-                id: new_id,
-                parent_block_id: new_parent,
-                block_type: b.block_type.clone(),
-                sort_order: b.sort_order,
-                props_json: new_props,
-                content_json: new_content,
-                plain_text: if b.plain_text.is_empty() {
+        // Pass 3: Deduplicate and merge all referenced assets from source `.nb`.
+        let mut imported_assets = 0_usize;
+        for hash in referenced_hashes {
+            if let Ok(blob) = src.get_asset(&hash) {
+                let fname = if blob.meta.filename.is_empty() {
                     None
                 } else {
-                    Some(b.plain_text.clone())
-                },
-            });
+                    Some(blob.meta.filename.as_str())
+                };
+                let _ = rollback.put_asset(store, &blob.data, &blob.meta.mime, fname)?;
+                imported_assets += 1;
+            }
         }
 
-        let dest_page = store.get_page(new_page_id)?;
-        let saved = store.save_page_blocks(SavePageBlocksInput {
-            page_id: dest_page.id,
-            expected_version: dest_page.version,
-            blocks: remapped_inputs,
-            source: SnapshotSource::Auto,
-            snapshot_note: Some("External .nb import".to_string()),
-            force_snapshot: Some(false),
-        })?;
-        imported_blocks += saved.saved_count;
-    }
+        Ok(ImportResult {
+            format: "nb".to_string(),
+            group_id: primary_group_id,
+            imported_pages: ordered_pages.len(),
+            imported_blocks,
+            imported_assets,
+            root_page_ids,
+            warnings: Vec::new(),
+        })
+    })();
 
-    // Pass 3: Deduplicate and merge all referenced assets from source `.nb`.
-    let mut imported_assets = 0_usize;
-    for hash in referenced_hashes {
-        if let Ok(blob) = src.get_asset(&hash) {
-            let fname = if blob.meta.filename.is_empty() {
-                None
-            } else {
-                Some(blob.meta.filename.as_str())
-            };
-            let _ = store.put_asset(&blob.data, &blob.meta.mime, fname)?;
-            imported_assets += 1;
+    match write_result {
+        Ok(res) => Ok(res),
+        Err(err) => {
+            rollback.cleanup(store);
+            Err(err)
         }
     }
-
-    Ok(ImportResult {
-        format: "nb".to_string(),
-        group_id: primary_group_id,
-        imported_pages: ordered_pages.len(),
-        imported_blocks,
-        imported_assets,
-        root_page_ids,
-        warnings: Vec::new(),
-    })
 }
 
 fn remap_page_refs_in_json(raw: &str, page_id_map: &HashMap<String, String>) -> String {

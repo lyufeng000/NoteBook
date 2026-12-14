@@ -5,18 +5,29 @@
 !define MUI_DIRECTORYPAGE_TEXT_TOP "NoteBook 采用同目录自包含便携设计（笔记库 data/notebook.nb、配置与 WebView2 缓存均位于所选安装目录内，不写入 C 盘 AppData）。建议选择具备普通写权限的目录（如 D:\NoteBook），避开只读的 Program Files。"
 
 !macro NSIS_HOOK_PREINSTALL
+  ; Wait/stop any lingering nb.exe CLI process inside the target dir so upgrade never fails on locked binary
+  nsExec::ExecToStack 'taskkill /F /IM nb.exe'
+  Pop $0
+  Pop $1
+
   ; Guard against installing into read-only Program Files when running in user-writable portable mode
   StrCpy $0 "$INSTDIR" 16
   ${If} $0 == "C:\Program Files"
     MessageBox MB_ICONEXCLAMATION|MB_OK "NoteBook 采用同目录自包含便携存储（data/ 与 cache/webview/ 均位于安装目录内）。请选择具备普通写权限的目录（如 D:\NoteBook），避免安装到只读的 Program Files。"
-    Abort
+    ${If} ${Silent}
+      SetErrorLevel 5
+    ${EndIf}
+    Quit
   ${EndIf}
   StrLen $1 "$PROGRAMFILES"
   ${If} $1 > 0
     StrCpy $0 "$INSTDIR" $1
     ${If} $0 == "$PROGRAMFILES"
       MessageBox MB_ICONEXCLAMATION|MB_OK "NoteBook 采用同目录自包含便携存储（data/ 与 cache/webview/ 均位于安装目录内）。请选择具备普通写权限的目录（如 D:\NoteBook），避免安装到只读的 Program Files。"
-      Abort
+      ${If} ${Silent}
+        SetErrorLevel 5
+      ${EndIf}
+      Quit
     ${EndIf}
   ${EndIf}
   StrLen $1 "$PROGRAMFILES64"
@@ -24,7 +35,10 @@
     StrCpy $0 "$INSTDIR" $1
     ${If} $0 == "$PROGRAMFILES64"
       MessageBox MB_ICONEXCLAMATION|MB_OK "NoteBook 采用同目录自包含便携存储（data/ 与 cache/webview/ 均位于安装目录内）。请选择具备普通写权限的目录（如 D:\NoteBook），避免安装到只读的 Program Files。"
-      Abort
+      ${If} ${Silent}
+        SetErrorLevel 5
+      ${EndIf}
+      Quit
     ${EndIf}
   ${EndIf}
 !macroend
@@ -61,6 +75,11 @@
 !macroend
 
 !macro NSIS_HOOK_POSTUNINSTALL
-  ; Clean up bundled CLI sidecar on uninstall (user data/ directory is preserved unless explicitly removed)
+  ; Clean up bundled CLI sidecar and WebView2 runtime cache on uninstall (user data/ directory is preserved)
+  nsExec::ExecToStack 'taskkill /F /IM nb.exe'
+  Pop $0
+  Pop $1
   Delete "$INSTDIR\nb.exe"
+  RMDir /r "$INSTDIR\cache\webview"
+  RMDir "$INSTDIR\cache"
 !macroend

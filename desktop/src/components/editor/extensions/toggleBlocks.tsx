@@ -1,12 +1,12 @@
 import { InputRule, Node, mergeAttributes, type Editor, type JSONContent } from '@tiptap/core'
 import { NodeViewContent, NodeViewWrapper, ReactNodeViewRenderer, type NodeViewProps } from '@tiptap/react'
-import { Plugin, PluginKey, TextSelection } from '@tiptap/pm/state'
+import { Plugin, PluginKey, NodeSelection, TextSelection } from '@tiptap/pm/state'
 import type { Node as ProseMirrorNode } from '@tiptap/pm/model'
 import type { NodeView } from '@tiptap/pm/view'
 import { ChevronRight, Loader2 } from 'lucide-react'
 import type { Block } from '@/lib/types'
 import { generateShortId } from '@/lib/utils'
-import { useEditorContext, type EditorContextValue } from '../EditorContext'
+import { useEditorContext, useEditorLoading, type EditorContextValue } from '../EditorContext'
 import { blocksToTipTapNodes, clampHeadingLevel, createEmptyParagraphJson } from '../serializer'
 import { refreshSmoothCaret } from './smoothCaret'
 
@@ -283,6 +283,8 @@ export function findParentToggleFromSummary(doc: ProseMirrorNode, summaryPos: nu
   return null
 }
 
+const inFlightToggleLoads = new WeakMap<Editor, Map<string, Promise<boolean>>>()
+
 /**
  * Toggle expand/collapse on a collapsible block (`toggleHeading` or `toggleBlock`).
  * Handles lazy-loading child blocks via `onLoadChildBlocks` when `childrenLoaded === false`.
@@ -293,6 +295,7 @@ export async function setCollapsibleState(
   nextCollapsed: boolean,
   ctx: Pick<EditorContextValue, 'onLoadChildBlocks' | 'setBlockLoading' | 'onToggleFoldPersist' | 'onNotify'>
 ): Promise<boolean> {
+  if (editor.isDestroyed) return false
   const target = findBlockNodePos(editor.state.doc, blockId)
   if (!target) return false
   const { pos, node } = target
@@ -321,58 +324,99 @@ export async function setCollapsibleState(
     return true
   }
 
-  // Expanding: if children have not been loaded from SQLite yet, fetch lazily first
+  // Expanding: if children have not been loaded from SQLite yet, fetch lazily first (deduplicated per blockId)
   if (!childrenLoaded) {
-    ctx.setBlockLoading(blockId, true)
-    try {
-      const loadedBlocks: Block[] = await ctx.onLoadChildBlocks(blockId)
-      // Re-resolve position in case doc changed while awaiting
-      const fresh = findBlockNodePos(editor.state.doc, blockId)
-      if (!fresh) return false
-      const freshNode = fresh.node
-      const freshPos = fresh.pos
-      const summaryNode = freshNode.child(0)
-      const bodyNode = freshNode.child(1)
-      const bodyPos = freshPos + 1 + summaryNode.nodeSize
+    let editorMap = inFlightToggleLoads.get(editor)
+    if (!editorMap) {
+      editorMap = new Map()
+      inFlightToggleLoads.set(editor, editorMap)
+    }
+    const existingPromise = editorMap.get(blockId)
+    if (existingPromise) {
+      return existingPromise
+    }
 
-      const childJsonNodes =
-        loadedBlocks.length > 0 ? blocksToTipTapNodes(loadedBlocks) : [createEmptyParagraphJson()]
-      const pmChildren: ProseMirrorNode[] = []
-      for (const jsonNode of childJsonNodes) {
-        try {
-          pmChildren.push(editor.schema.nodeFromJSON(jsonNode))
-        } catch {
-          pmChildren.push(editor.schema.nodeFromJSON(createEmptyParagraphJson()))
+    const loadPromise = (async (): Promise<boolean> => {
+      ctx.setBlockLoading(blockId, true)
+      try {
+        const loadedBlocks: Block[] = await ctx.onLoadChildBlocks(blockId)
+        if (editor.isDestroyed) return false
+        // Re-resolve position in case doc changed while awaiting
+        const fresh = findBlockNodePos(editor.state.doc, blockId)
+        if (!fresh) return false
+        const freshNode = fresh.node
+        if (freshNode.attrs.childrenLoaded !== false) {
+          // Already hydrated by an earlier operation
+          return !freshNode.attrs.collapsed
+            ? true
+            : setCollapsibleState(editor, blockId, false, ctx)
         }
-      }
+        const freshPos = fresh.pos
+        const summaryNode = freshNode.child(0)
+        const bodyNode = freshNode.child(1)
+        const summaryPos = freshPos + 1
+        const bodyPos = summaryPos + summaryNode.nodeSize
 
-      const newBody = editor.schema.nodes.toggleBody.create(
-        { ...bodyNode.attrs, collapsed: false },
-        pmChildren
-      )
-      const newParent = freshNode.type.create(
-        {
+        const childJsonNodes =
+          loadedBlocks.length > 0 ? blocksToTipTapNodes(loadedBlocks) : [createEmptyParagraphJson()]
+        const pmChildren: ProseMirrorNode[] = []
+        for (const jsonNode of childJsonNodes) {
+          try {
+            pmChildren.push(editor.schema.nodeFromJSON(jsonNode))
+          } catch {
+            pmChildren.push(editor.schema.nodeFromJSON(createEmptyParagraphJson()))
+          }
+        }
+
+        const newBody = editor.schema.nodes.toggleBody.create(
+          { ...bodyNode.attrs, collapsed: false },
+          pmChildren
+        )
+
+        const prevSel = editor.state.selection
+        const selInSummary =
+          prevSel.from >= summaryPos && prevSel.to <= summaryPos + summaryNode.nodeSize
+
+        // Mutate parent attrs, summary attrs, and replace ONLY toggleBody so ToggleSummary NodeView & cursor stay intact!
+        const tr = editor.state.tr
+        tr.setNodeMarkup(freshPos, undefined, {
           ...freshNode.attrs,
           collapsed: false,
           childrenLoaded: true,
           hasChildren: loadedBlocks.length > 0,
           childrenCount: loadedBlocks.length,
-        },
-        [summaryNode, newBody]
-      )
+        })
+        tr.setNodeMarkup(summaryPos, undefined, {
+          ...summaryNode.attrs,
+          collapsed: false,
+          childrenLoaded: true,
+          hiddenCount: loadedBlocks.length,
+        })
+        tr.replaceWith(bodyPos, bodyPos + bodyNode.nodeSize, newBody)
+        if (selInSummary) {
+          const maxPos = tr.doc.content.size
+          const sFrom = Math.max(0, Math.min(maxPos, prevSel.from))
+          const sTo = Math.max(0, Math.min(maxPos, prevSel.to))
+          tr.setSelection(TextSelection.create(tr.doc, sFrom, sTo))
+        }
+        tr.setMeta('addToHistory', false)
+        tr.setMeta('nbToggleOperation', true)
+        editor.view.dispatch(tr)
+        ctx.onToggleFoldPersist()
+        return true
+      } catch (err) {
+        if (!editor.isDestroyed) {
+          ctx.onNotify?.(`加载折叠子块失败：${err instanceof Error ? err.message : String(err)}`, 'error')
+        }
+        return false
+      } finally {
+        ctx.setBlockLoading(blockId, false)
+        editorMap?.delete(blockId)
+      }
+    })()
 
-      const tr = editor.state.tr.replaceWith(freshPos, freshPos + freshNode.nodeSize, newParent)
-      tr.setMeta('addToHistory', false)
-      tr.setMeta('nbToggleOperation', true)
-      editor.view.dispatch(tr)
-      ctx.onToggleFoldPersist()
-      return true
-    } catch (err) {
-      ctx.onNotify?.(`加载折叠子块失败：${err instanceof Error ? err.message : String(err)}`, 'error')
-      return false
-    } finally {
-      ctx.setBlockLoading(blockId, false)
-    }
+    editorMap.set(blockId, loadPromise)
+    return loadPromise
   }
 
   // Already loaded: simply expand (ensure at least one empty paragraph inside body so user can type)
@@ -479,14 +523,17 @@ export async function expandAllCollapsibles(
   editor: Editor,
   ctx: Pick<EditorContextValue, 'onLoadChildBlocks' | 'setBlockLoading' | 'onToggleFoldPersist' | 'onNotify'>
 ): Promise<void> {
-  // Loop until no collapsed or unloaded toggles remain (handles multi-level nested lazy loads)
+  // Loop until no unvisited collapsed or unloaded toggles remain (handles nested lazy loads safely)
+  const visited = new Set<string>()
   for (let depth = 0; depth < 12; depth++) {
+    if (editor.isDestroyed) break
     const collapsedIds: string[] = []
     editor.state.doc.descendants((node) => {
       if (
         (node.type.name === 'toggleHeading' || node.type.name === 'toggleBlock') &&
         (node.attrs.collapsed || node.attrs.childrenLoaded === false) &&
-        typeof node.attrs.blockId === 'string'
+        typeof node.attrs.blockId === 'string' &&
+        !visited.has(node.attrs.blockId)
       ) {
         collapsedIds.push(node.attrs.blockId)
       }
@@ -494,6 +541,8 @@ export async function expandAllCollapsibles(
     })
     if (collapsedIds.length === 0) break
     for (const id of collapsedIds) {
+      if (editor.isDestroyed) return
+      visited.add(id)
       await setCollapsibleState(editor, id, false, ctx)
     }
   }
@@ -539,6 +588,7 @@ export function collapseAllCollapsibles(editor: Editor, onPersist?: () => void):
 
 function ToggleSummaryView({ editor, getPos, node }: NodeViewProps) {
   const ctx = useEditorContext()
+  const loadingBlockIds = useEditorLoading()
   const pos = getValidNodeViewPos(getPos)
   const parentInfo = pos !== null ? findParentToggleFromSummary(editor.state.doc, pos) : null
   const parentNode = parentInfo?.parentNode ?? null
@@ -546,7 +596,7 @@ function ToggleSummaryView({ editor, getPos, node }: NodeViewProps) {
   const collapsed = Boolean(node.attrs.collapsed)
   const childrenLoaded = node.attrs.childrenLoaded !== false
   const hiddenCount = Number(node.attrs.hiddenCount ?? 0)
-  const isLoading = blockId ? ctx.loadingBlockIds.has(blockId) : false
+  const isLoading = blockId ? loadingBlockIds.has(blockId) : false
 
   const level = Number(node.attrs.level ?? 0)
   const isEmpty = node.content.size === 0
@@ -570,6 +620,7 @@ function ToggleSummaryView({ editor, getPos, node }: NodeViewProps) {
       <button
         type="button"
         contentEditable={false}
+        disabled={isLoading}
         onMouseDown={(e) => e.preventDefault()}
         onClick={handleToggle}
         aria-expanded={!collapsed}
@@ -597,6 +648,7 @@ function ToggleSummaryView({ editor, getPos, node }: NodeViewProps) {
         <button
           type="button"
           contentEditable={false}
+          disabled={isLoading}
           onMouseDown={(e) => e.preventDefault()}
           onClick={handleToggle}
           title="点击展开隐藏子块"
@@ -635,7 +687,14 @@ export const ToggleSummary = Node.create({
   },
 
   parseHTML() {
-    return [{ tag: 'summary[data-type="toggle-summary"]' }]
+    return [
+      { tag: 'h1[data-type="toggle-summary"]' },
+      { tag: 'h2[data-type="toggle-summary"]' },
+      { tag: 'h3[data-type="toggle-summary"]' },
+      { tag: 'h4[data-type="toggle-summary"]' },
+      { tag: 'div[data-type="toggle-summary"]' },
+      { tag: 'summary[data-type="toggle-summary"]' },
+    ]
   },
 
   renderHTML({ node, HTMLAttributes }) {
@@ -653,8 +712,16 @@ export const ToggleSummary = Node.create({
       Enter: ({ editor }) => {
         const { state } = editor
         const { selection } = state
-        if (!selection.empty) return false
-        const $from = selection.$from
+        const $selFrom = selection.$from
+        const $selTo = selection.$to
+        if ($selFrom.parent.type.name !== 'toggleSummary') return false
+        if (!selection.empty && !$selFrom.sameParent($selTo)) return false
+
+        const tr = state.tr
+        if (!selection.empty) {
+          tr.deleteSelection()
+        }
+        const $from = tr.selection.$from
         if ($from.parent.type.name !== 'toggleSummary') return false
 
         const parentDepth = $from.depth - 1
@@ -670,9 +737,8 @@ export const ToggleSummary = Node.create({
 
         // Slice trailing content if cursor was in the middle of the summary
         const summaryEndPos = $from.end()
-        const trailingSlice = atEnd ? null : state.doc.slice($from.pos, summaryEndPos)
+        const trailingSlice = atEnd ? null : tr.doc.slice($from.pos, summaryEndPos)
 
-        const tr = state.tr
         if (!atEnd) {
           tr.delete($from.pos, summaryEndPos)
         }
@@ -801,12 +867,22 @@ export const ToggleSummary = Node.create({
         const parentNode = $from.node(parentDepth)
         if (!parentNode.attrs.collapsed) return false
 
+        // Allow native downward movement across wrapped lines inside toggleSummary first
+        if (!editor.view.endOfTextblock('down')) return false
+
         // Skip collapsed toggleBody cleanly to next sibling block
         const afterPos = $from.after(parentDepth)
         if (afterPos < state.doc.content.size) {
+          const nextNode = state.doc.nodeAt(afterPos)
           const nextSel = TextSelection.near(state.doc.resolve(afterPos), 1)
-          editor.view.dispatch(state.tr.setSelection(nextSel))
-          return true
+          if (nextSel.from >= afterPos) {
+            editor.view.dispatch(state.tr.setSelection(nextSel))
+            return true
+          }
+          if (nextNode && nextNode.isAtom) {
+            editor.view.dispatch(state.tr.setSelection(NodeSelection.create(state.doc, afterPos)))
+            return true
+          }
         }
         return false
       },
@@ -887,6 +963,43 @@ export const ToggleBody = Node.create({
 
   addNodeView() {
     return ({ node }) => new LazyToggleBodyNodeView(node)
+  },
+
+  addKeyboardShortcuts() {
+    return {
+      Backspace: ({ editor }) => {
+        const { state } = editor
+        const { selection } = state
+        if (!selection.empty) return false
+        const $from = selection.$from
+        if ($from.parentOffset !== 0) return false
+        const bodyDepth = $from.depth - 1
+        if (bodyDepth < 2) return false
+        const bodyNode = $from.node(bodyDepth)
+        if (bodyNode.type.name !== 'toggleBody') return false
+        if ($from.index(bodyDepth) !== 0) return false
+        const toggleNode = $from.node(bodyDepth - 1)
+        if (toggleNode.type.name !== 'toggleHeading' && toggleNode.type.name !== 'toggleBlock') {
+          return false
+        }
+        const togglePos = $from.before(bodyDepth - 1)
+        const summaryNode = toggleNode.child(0)
+        const summaryEndPos = togglePos + 1 + summaryNode.nodeSize - 1
+        const firstChild = $from.parent
+        const tr = state.tr
+        if (
+          firstChild.type.name === 'paragraph' &&
+          firstChild.content.size === 0 &&
+          bodyNode.childCount > 1
+        ) {
+          const childPos = $from.before($from.depth)
+          tr.delete(childPos, childPos + firstChild.nodeSize)
+        }
+        tr.setSelection(TextSelection.create(tr.doc, summaryEndPos))
+        editor.view.dispatch(tr)
+        return true
+      },
+    }
   },
 })
 

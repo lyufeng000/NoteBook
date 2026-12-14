@@ -5,8 +5,42 @@ use serde::Serialize;
 use serde_json::{json, Map, Value};
 
 use crate::cli::{BlockAction, BlockCmd};
-use crate::commands::{compute_insert_location, find_block_by_id, open_store, open_store_existing};
+use crate::commands::{
+    compute_insert_location, find_block_by_id, open_store_existing, open_store_existing_writable,
+};
 use crate::error::{CliError, CliResult};
+
+const VALID_BLOCK_TYPES: &[&str] = &[
+    "paragraph",
+    "heading",
+    "toggle_heading",
+    "toggle",
+    "bullet_list",
+    "ordered_list",
+    "quote",
+    "callout",
+    "divider",
+    "code_block",
+    "math_block",
+    "table",
+    "image",
+    "subpage_link",
+    "toc",
+    "html_embed",
+];
+
+fn validate_block_type(btype: &str) -> CliResult<()> {
+    if btype.is_empty() {
+        return Err(CliError::Validation("Block --type cannot be empty".into()));
+    }
+    if !VALID_BLOCK_TYPES.contains(&btype) {
+        return Err(CliError::Validation(format!(
+            "Unsupported block --type '{btype}'. Supported types: {}",
+            VALID_BLOCK_TYPES.join(", ")
+        )));
+    }
+    Ok(())
+}
 use crate::output::{print_json, truncate_preview, BlockView};
 
 #[derive(Debug, Serialize)]
@@ -37,7 +71,7 @@ pub fn run_block(
     let (mut store, _) = if matches!(&cmd.action, BlockAction::List { .. }) {
         open_store_existing(db_override, base_dir)?
     } else {
-        open_store(db_override, base_dir)?
+        open_store_existing_writable(db_override, base_dir)?
     };
 
     match &cmd.action {
@@ -110,9 +144,7 @@ pub fn run_block(
         } => {
             let page = store.resolve_page(page_target)?;
             let btype = block_type.trim();
-            if btype.is_empty() {
-                return Err(CliError::Validation("Block --type cannot be empty".into()));
-            }
+            validate_block_type(btype)?;
 
             let mut props_obj = parse_props_object(props_json.as_deref())?;
             let content_str = build_insert_content_and_props(
@@ -203,9 +235,7 @@ pub fn run_block(
                 .as_deref()
                 .map(str::trim)
                 .unwrap_or(&existing.block_type);
-            if effective_type.is_empty() {
-                return Err(CliError::Validation("Block --type cannot be empty".into()));
-            }
+            validate_block_type(effective_type)?;
 
             let mut next_props_json: Option<String> = None;
             let mut next_content_json: Option<String> = None;

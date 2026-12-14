@@ -6,6 +6,7 @@ import { AdaptiveGlassButton } from './GlassSurface'
 
 export interface TocSidebarProps {
   open: boolean
+  width?: number
   glassEnabled: boolean
   reducedMotion?: boolean
   shortcutLabel?: string
@@ -17,6 +18,7 @@ export interface TocSidebarProps {
 
 export function TocSidebar({
   open,
+  width = 256,
   glassEnabled,
   reducedMotion = false,
   shortcutLabel = 'Ctrl+Shift+O',
@@ -53,7 +55,7 @@ export function TocSidebar({
       ref={asideRef}
       aria-label="目录大纲"
       aria-hidden={!open}
-      style={{ width: open ? '256px' : '0px' }}
+      style={{ width: open ? `${width}px` : '0px' }}
       className={cn(
         'nb-chrome-toc h-full shrink-0 overflow-hidden text-[var(--nb-text)]',
         reducedMotion
@@ -64,8 +66,9 @@ export function TocSidebar({
     >
       {/* Fixed-width inner column avoids text wrapping jitter while sliding (mirrored with Sidebar) */}
       <div
+        style={{ width: `${width}px` }}
         className={cn(
-          'flex h-full w-64 flex-col',
+          'flex h-full flex-col',
           reducedMotion
             ? 'transition-none'
             : 'transition-[transform,opacity] duration-250 ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none',

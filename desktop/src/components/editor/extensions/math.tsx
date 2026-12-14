@@ -64,13 +64,19 @@ function InlineMathNodeView({ node, updateAttributes, editor, getPos, selected, 
   const latex = String(node.attrs.latex ?? '')
   const [editing, setEditing] = useState(() => latex.length === 0)
   const [draft, setDraft] = useState(latex)
+  const initialLatexRef = useRef(latex)
   const [popoverCoords, setPopoverCoords] = useState<{ x: number; y: number } | null>(null)
   const popoverRef = useRef<HTMLDivElement>(null)
   const wrapRef = useRef<HTMLSpanElement>(null)
 
   useEffect(() => {
     setDraft(latex)
-  }, [latex])
+    if (!editing) {
+      initialLatexRef.current = latex
+    }
+  }, [latex, editing])
+
+  const rendered = useMemo(() => renderKatexSafe(editing ? draft : latex, false), [editing, draft, latex])
 
   useEffect(() => {
     if (!editing) {
@@ -81,15 +87,27 @@ function InlineMathNodeView({ node, updateAttributes, editor, getPos, selected, 
       const rect = wrapRef.current?.getBoundingClientRect()
       if (!rect) return
       const w = 336
+      const h = popoverRef.current?.offsetHeight || (rendered.hasError ? 245 : 210)
       const x = Math.max(12, Math.min(window.innerWidth - w - 12, rect.left))
-      const y = rect.bottom + 8 + 180 < window.innerHeight ? rect.bottom + 8 : Math.max(12, rect.top - 180)
+      const y =
+        rect.bottom + 8 + h < window.innerHeight
+          ? rect.bottom + 8
+          : Math.max(12, rect.top - h - 8)
       setPopoverCoords({ x, y })
     }
     updateCoords()
-    requestAnimationFrame(() => {
+    const raf = requestAnimationFrame(() => {
+      updateCoords()
       popoverRef.current?.querySelector<HTMLInputElement>('input')?.focus()
     })
-  }, [editing])
+    window.addEventListener('scroll', updateCoords, true)
+    window.addEventListener('resize', updateCoords)
+    return () => {
+      cancelAnimationFrame(raf)
+      window.removeEventListener('scroll', updateCoords, true)
+      window.removeEventListener('resize', updateCoords)
+    }
+  }, [editing, rendered.hasError])
 
   const commit = useCallback(
     (nextValue: string, moveCursorAfter = true) => {
@@ -99,6 +117,7 @@ function InlineMathNodeView({ node, updateAttributes, editor, getPos, selected, 
         deleteNode()
         return
       }
+      initialLatexRef.current = trimmed
       if (trimmed !== latex) {
         updateAttributes({ latex: trimmed })
       }
@@ -106,6 +125,7 @@ function InlineMathNodeView({ node, updateAttributes, editor, getPos, selected, 
         const pos = getPos()
         if (typeof pos === 'number') {
           requestAnimationFrame(() => {
+            if (editor.isDestroyed) return
             const target = Math.min(pos + node.nodeSize, editor.state.doc.content.size)
             editor.commands.focus()
             editor.commands.setTextSelection(target)
@@ -115,6 +135,27 @@ function InlineMathNodeView({ node, updateAttributes, editor, getPos, selected, 
     },
     [deleteNode, editor, getPos, latex, node.nodeSize, updateAttributes]
   )
+
+  const cancelEdit = useCallback(() => {
+    const initial = initialLatexRef.current
+    setEditing(false)
+    if (!initial.trim()) {
+      deleteNode()
+      return
+    }
+    setDraft(initial)
+    if (typeof getPos === 'function') {
+      const pos = getPos()
+      if (typeof pos === 'number') {
+        requestAnimationFrame(() => {
+          if (editor.isDestroyed) return
+          const target = Math.min(pos + node.nodeSize, editor.state.doc.content.size)
+          editor.commands.focus()
+          editor.commands.setTextSelection(target)
+        })
+      }
+    }
+  }, [deleteNode, editor, getPos, node.nodeSize])
 
   useEffect(() => {
     if (!editing) return
@@ -131,8 +172,6 @@ function InlineMathNodeView({ node, updateAttributes, editor, getPos, selected, 
     document.addEventListener('mousedown', handleOutside)
     return () => document.removeEventListener('mousedown', handleOutside)
   }, [editing, draft, commit])
-
-  const rendered = useMemo(() => renderKatexSafe(editing ? draft : latex, false), [editing, draft, latex])
 
   return (
     <NodeViewWrapper
@@ -172,7 +211,7 @@ function InlineMathNodeView({ node, updateAttributes, editor, getPos, selected, 
         createPortal(
           <div
             ref={popoverRef}
-            style={{ position: 'fixed', left: `${popoverCoords.x}px`, top: `${popoverCoords.y}px`, zIndex: 70 }}
+            style={{ position: 'fixed', left: `${popoverCoords.x}px`, top: `${popoverCoords.y}px`, zIndex: 40 }}
             onMouseDown={(e) => e.stopPropagation()}
           >
             <FloatingGlassSurface
@@ -184,21 +223,22 @@ function InlineMathNodeView({ node, updateAttributes, editor, getPos, selected, 
                 <span className="inline-flex items-center gap-1 font-medium">
                   <Sigma className="h-3.5 w-3.5 text-[var(--nb-accent)]" /> 行内 LaTeX 公式
                 </span>
-                <span className="nb-glass-chip rounded-md px-1.5 py-0.5 text-[10px]">Enter · Esc</span>
+                <span className="nb-glass-chip rounded-md px-1.5 py-0.5 text-[10px]">Enter 确定 · Esc 取消</span>
               </div>
               <AdaptiveGlassInput
                 glassEnabled={glassEnabled}
                 size="sm"
                 value={draft}
-                onValueChange={(v) => {
-                  setDraft(v)
-                  updateAttributes({ latex: v })
-                }}
+                onValueChange={(v) => setDraft(v)}
                 onKeyDown={(e) => {
                   e.stopPropagation()
-                  if (e.key === 'Enter' || e.key === 'Escape') {
+                  if (e.nativeEvent.isComposing || e.keyCode === 229) return
+                  if (e.key === 'Enter') {
                     e.preventDefault()
                     commit(draft, true)
+                  } else if (e.key === 'Escape') {
+                    e.preventDefault()
+                    cancelEdit()
                   }
                 }}
                 placeholder="例如: x_0, \frac{a}{b}, \alpha + \beta"
@@ -275,10 +315,15 @@ export const InlineMath = Node.create({
           const full = match[0]
           const latex = match[1]?.trim()
           if (!latex) return
-          // Preserve leading char if regex matched a non-$ prefix
           const hasLeadingChar = full.length > 0 && full[0] !== '$'
           const from = hasLeadingChar ? range.from + 1 : range.from
-          const to = range.to
+          let to = range.to
+          if (mathEditorRuntimeConfig.autoPairMath) {
+            const $to = state.doc.resolve(to)
+            if ($to.parentOffset < $to.parent.content.size && state.doc.textBetween(to, to + 1) === '$') {
+              to += 1
+            }
+          }
           const node = this.type.create({ latex })
           state.tr.replaceWith(from, to, node)
         },
@@ -293,7 +338,7 @@ export const InlineMath = Node.create({
         key: inlineMathPluginKey,
         props: {
           handleTextInput(view, from, to, text) {
-            if (text !== '$') return false
+            if (!view.editable || text !== '$') return false
             const { state } = view
             const $from = state.doc.resolve(from)
             // Never auto-pair inside code blocks or inline code marks
@@ -394,6 +439,7 @@ export const InlineMath = Node.create({
           },
 
           handleKeyDown(view, event) {
+            if (!view.editable) return false
             // Dynamic inline math shortcut synced from Settings (`config.shortcuts.inline_math`)
             if (matchesShortcut(event, mathEditorRuntimeConfig.inlineMathShortcut)) {
               const { state } = view
@@ -459,24 +505,34 @@ function MathBlockNodeView({ node, updateAttributes, editor, selected, deleteNod
   const textareaRef = useRef<HTMLTextAreaElement>(null)
   const colorBtnWrapRef = useRef<HTMLDivElement>(null)
   const colorPopoverRef = useRef<HTMLDivElement>(null)
+  const initialBlockLatexRef = useRef(latex)
 
   useEffect(() => {
     setDraft(latex)
-  }, [latex])
+    if (!editing) {
+      initialBlockLatexRef.current = latex
+    }
+  }, [latex, editing])
 
   useEffect(() => {
     if (!colorPickerOpen) {
       setColorCoords(null)
       return
     }
-    const rect = colorBtnWrapRef.current?.getBoundingClientRect()
-    if (rect) {
+    const updateColorCoords = () => {
+      const rect = colorBtnWrapRef.current?.getBoundingClientRect()
+      if (!rect) return
       const w = 260
-      const h = 210
+      const h = colorPopoverRef.current?.offsetHeight || 220
       const x = Math.max(12, Math.min(window.innerWidth - w - 12, rect.right - w))
-      const y = rect.bottom + 8 + h < window.innerHeight ? rect.bottom + 8 : Math.max(12, rect.top - h)
+      const y =
+        rect.bottom + 8 + h < window.innerHeight
+          ? rect.bottom + 8
+          : Math.max(12, rect.top - h - 8)
       setColorCoords({ x, y })
     }
+    updateColorCoords()
+    const raf = requestAnimationFrame(updateColorCoords)
     const onDown = (e: MouseEvent) => {
       const target = e.target as globalThis.Node
       if (
@@ -491,35 +547,55 @@ function MathBlockNodeView({ node, updateAttributes, editor, selected, deleteNod
     }
     document.addEventListener('mousedown', onDown)
     window.addEventListener('keydown', onKey)
+    window.addEventListener('scroll', updateColorCoords, true)
+    window.addEventListener('resize', updateColorCoords)
     return () => {
+      cancelAnimationFrame(raf)
       document.removeEventListener('mousedown', onDown)
       window.removeEventListener('keydown', onKey)
+      window.removeEventListener('scroll', updateColorCoords, true)
+      window.removeEventListener('resize', updateColorCoords)
     }
   }, [colorPickerOpen])
 
   useEffect(() => {
     if (editing) {
+      initialBlockLatexRef.current = latex
       requestAnimationFrame(() => {
         textareaRef.current?.focus()
       })
     }
   }, [editing])
 
+  const commitBlockEdit = (nextLatex: string) => {
+    initialBlockLatexRef.current = nextLatex
+    if (nextLatex !== latex) {
+      updateAttributes({ latex: nextLatex })
+    }
+    setEditing(false)
+    editor.commands.focus()
+  }
+
+  const cancelBlockEdit = () => {
+    const initial = initialBlockLatexRef.current
+    setDraft(initial)
+    setEditing(false)
+    editor.commands.focus()
+  }
+
   const rendered = useMemo(() => renderKatexSafe(editing ? draft : latex, true), [editing, draft, latex])
 
   const insertSnippet = (snippet: string) => {
+    if (!editor.isEditable) return
     const el = textareaRef.current
     if (!el) {
-      const next = draft + snippet
-      setDraft(next)
-      updateAttributes({ latex: next })
+      setDraft((prev) => prev + snippet)
       return
     }
     const start = el.selectionStart ?? draft.length
     const end = el.selectionEnd ?? draft.length
     const next = draft.slice(0, start) + snippet + draft.slice(end)
     setDraft(next)
-    updateAttributes({ latex: next })
     requestAnimationFrame(() => {
       el.focus()
       el.setSelectionRange(start + snippet.length, start + snippet.length)
@@ -618,13 +694,23 @@ function MathBlockNodeView({ node, updateAttributes, editor, selected, deleteNod
                   <Copy key="cp" className="h-3.5 w-3.5" />
                 )}
               </AdaptiveGlassButtonGroupItem>
-              <AdaptiveGlassButtonGroupSeparator />
-              <AdaptiveGlassButtonGroupItem
-                active={editing}
-                onClick={() => setEditing((v) => !v)}
-              >
-                {editing ? '完成' : '编辑源码'}
-              </AdaptiveGlassButtonGroupItem>
+              {editor.isEditable && (
+                <>
+                  <AdaptiveGlassButtonGroupSeparator />
+                  <AdaptiveGlassButtonGroupItem
+                    active={editing}
+                    onClick={() => {
+                      if (editing) {
+                        commitBlockEdit(draft)
+                      } else {
+                        setEditing(true)
+                      }
+                    }}
+                  >
+                    {editing ? '完成' : '编辑源码'}
+                  </AdaptiveGlassButtonGroupItem>
+                </>
+              )}
             </AdaptiveGlassButtonGroup>
           </div>
         )}
@@ -636,7 +722,7 @@ function MathBlockNodeView({ node, updateAttributes, editor, selected, deleteNod
         </div>
       )}
 
-      {editing && (
+      {editing && editor.isEditable && (
         <div className="nb-math-editor-drawer" onMouseDown={(e) => e.stopPropagation()}>
           <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
             <div className="flex flex-wrap items-center gap-1.5">
@@ -664,10 +750,7 @@ function MathBlockNodeView({ node, updateAttributes, editor, selected, deleteNod
                 glassEnabled={glassEnabled}
                 material="tinted"
                 size="sm"
-                onClick={() => {
-                  setEditing(false)
-                  editor.commands.focus()
-                }}
+                onClick={() => commitBlockEdit(draft)}
                 className="h-8 bg-[var(--nb-accent)] px-3.5 text-xs text-[var(--nb-accent-contrast)]"
               >
                 完成 (Ctrl+Enter)
@@ -679,20 +762,20 @@ function MathBlockNodeView({ node, updateAttributes, editor, selected, deleteNod
             ref={textareaRef}
             rows={Math.min(8, Math.max(2, draft.split('\n').length))}
             value={draft}
-            onChange={(e) => {
-              setDraft(e.target.value)
-              updateAttributes({ latex: e.target.value })
+            onChange={(e) => setDraft(e.target.value)}
+            onBlur={() => {
+              // Persist draft if user clicks outside drawer while still open
+              if (draft !== latex) updateAttributes({ latex: draft })
             }}
             onKeyDown={(e) => {
               e.stopPropagation()
+              if (e.nativeEvent.isComposing || e.keyCode === 229) return
               if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
                 e.preventDefault()
-                setEditing(false)
-                editor.commands.focus()
+                commitBlockEdit(draft)
               } else if (e.key === 'Escape') {
                 e.preventDefault()
-                setEditing(false)
-                editor.commands.focus()
+                cancelBlockEdit()
               }
             }}
             placeholder="输入 LaTeX 公式源码，例如：\sum_{n=1}^{\infty} \frac{1}{n^2} = \frac{\pi^2}{6}"
@@ -706,7 +789,7 @@ function MathBlockNodeView({ node, updateAttributes, editor, selected, deleteNod
         createPortal(
           <div
             ref={colorPopoverRef}
-            style={{ position: 'fixed', left: `${colorCoords.x}px`, top: `${colorCoords.y}px`, zIndex: 70 }}
+            style={{ position: 'fixed', left: `${colorCoords.x}px`, top: `${colorCoords.y}px`, zIndex: 40 }}
             onMouseDown={(e) => e.stopPropagation()}
           >
             <FloatingGlassSurface enabled={glassEnabled} blur={4} className="w-[260px] p-3">

@@ -1,5 +1,5 @@
 import { Folder, RotateCcw, Trash2 } from 'lucide-react'
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { notebookApi } from '@/lib/ipc'
 import type { TrashItem } from '@/lib/types'
 import { formatRelativeTime } from '@/lib/utils'
@@ -14,6 +14,7 @@ import { PageIcon } from './PageIcon'
 export interface TrashDialogProps {
   open: boolean
   glassEnabled: boolean
+  retentionDays?: number
   onOpenChange: (open: boolean) => void
   onChanged: () => Promise<void>
   onNotify: (msg: string, variant?: 'info' | 'success' | 'warning' | 'error') => void
@@ -22,15 +23,32 @@ export interface TrashDialogProps {
 export function TrashDialog({
   open,
   glassEnabled,
+  retentionDays = 30,
   onOpenChange,
   onChanged,
   onNotify,
 }: TrashDialogProps) {
   const [items, setItems] = useState<TrashItem[]>([])
   const [loading, setLoading] = useState(false)
+  const [confirmPurgeKey, setConfirmPurgeKey] = useState<string | null>(null)
+  const [purgingKey, setPurgingKey] = useState<string | null>(null)
+  const confirmTimerRef = useRef<number | null>(null)
+
+  const clearConfirmTimer = () => {
+    if (confirmTimerRef.current !== null) {
+      window.clearTimeout(confirmTimerRef.current)
+      confirmTimerRef.current = null
+    }
+  }
+
+  useEffect(() => {
+    return () => clearConfirmTimer()
+  }, [])
 
   const load = async () => {
     setLoading(true)
+    setConfirmPurgeKey(null)
+    clearConfirmTimer()
     try {
       const list = await notebookApi.listTrash()
       setItems(list)
@@ -44,6 +62,9 @@ export function TrashDialog({
   useEffect(() => {
     if (open) {
       void load()
+    } else {
+      setConfirmPurgeKey(null)
+      clearConfirmTimer()
     }
   }, [open])
 
@@ -60,6 +81,20 @@ export function TrashDialog({
   }
 
   const handlePurge = async (item: TrashItem) => {
+    const key = `${item.kind}-${item.id}`
+    if (purgingKey === key) return
+    if (confirmPurgeKey !== key) {
+      setConfirmPurgeKey(key)
+      clearConfirmTimer()
+      confirmTimerRef.current = window.setTimeout(() => {
+        confirmTimerRef.current = null
+        setConfirmPurgeKey(null)
+      }, 4000)
+      return
+    }
+    setConfirmPurgeKey(null)
+    clearConfirmTimer()
+    setPurgingKey(key)
     try {
       await notebookApi.purgeTrashItem(item.kind, item.id)
       await load()
@@ -67,6 +102,8 @@ export function TrashDialog({
       onNotify(`已永久删除「${item.name}」`, 'info')
     } catch (err) {
       onNotify(`永久删除失败：${String(err)}`, 'error')
+    } finally {
+      setPurgingKey(null)
     }
   }
 
@@ -90,8 +127,9 @@ export function TrashDialog({
       open={open}
       onOpenChange={onOpenChange}
       glassEnabled={glassEnabled}
+      dismissible={!purgingKey}
       title="回收站"
-      description="删除的页面与分组默认保留 30 天，可随时恢复；清空回收站将同时触发孤立附件 GC 与空间整理。"
+      description={`删除的页面与分组默认保留 ${retentionDays} 天，可随时恢复；清空回收站将同时触发孤立附件 GC 与空间整理。`}
       maxWidthClass="w-[min(40rem,calc(100vw-2rem))]"
       footer={
         <AdaptiveGlassButton
@@ -99,6 +137,7 @@ export function TrashDialog({
           material="tinted"
           size="sm"
           pull={true}
+          disabled={Boolean(purgingKey)}
           onClick={() => onOpenChange(false)}
           className="bg-white text-neutral-900 dark:bg-neutral-800 dark:text-neutral-100"
         >
@@ -114,10 +153,12 @@ export function TrashDialog({
         <div className="space-y-4">
           <ul className="space-y-2">
             {items.map((item) => {
-              const maybeIcon = (item as TrashItem & { icon?: string | null }).icon
+              const key = `${item.kind}-${item.id}`
+              const isConfirmingPurge = confirmPurgeKey === key
+              const isPurging = purgingKey === key
               return (
                 <li
-                  key={`${item.kind}-${item.id}`}
+                  key={key}
                   className="flex items-center justify-between gap-3 rounded-2xl border border-black/8 bg-[#f5f7fb] px-3.5 py-2.5 dark:border-white/10 dark:bg-[#1e222b]"
                 >
                   <div className="flex min-w-0 flex-1 items-center gap-2.5">
@@ -125,7 +166,7 @@ export function TrashDialog({
                       {item.kind === 'group' ? (
                         <Folder className="size-4" />
                       ) : (
-                        <PageIcon icon={maybeIcon} size={16} />
+                        <PageIcon icon={item.icon ?? null} size={16} />
                       )}
                     </span>
                     <div className="min-w-0 flex-1">
@@ -133,7 +174,8 @@ export function TrashDialog({
                         {item.name}
                       </div>
                       <div className="mt-0.5 text-[11.5px] text-[var(--nb-muted)]">
-                        {item.kind === 'group' ? '分组' : '页面'} · 删除于{' '}
+                        {item.kind === 'group' ? '分组' : '页面'}
+                        {(item.child_page_count ?? 0) > 0 && ` · 含 ${item.child_page_count} 个子页面`} · 删除于{' '}
                         {formatRelativeTime(item.deleted_at)} · 剩余 {daysRemaining(item.expires_at)}{' '}
                         天
                       </div>
@@ -148,6 +190,7 @@ export function TrashDialog({
                       icon={<RotateCcw className="size-3.5" />}
                       pendingLabel="恢复中…"
                       successLabel="已恢复"
+                      disabled={Boolean(purgingKey)}
                       onAction={() => handleRestore(item)}
                       className="bg-white text-neutral-900 dark:bg-neutral-800 dark:text-neutral-100"
                     >
@@ -158,12 +201,23 @@ export function TrashDialog({
                       material="tinted"
                       size="sm"
                       pull={true}
-                      title="永久删除"
-                      aria-label={`永久删除 ${item.name}`}
+                      disabled={isPurging}
+                      title={isConfirmingPurge ? '再次点击确认永久删除' : '永久删除'}
+                      aria-label={isConfirmingPurge ? `确认永久删除 ${item.name}` : `永久删除 ${item.name}`}
                       onClick={() => void handlePurge(item)}
-                      className="aspect-square! h-8! w-8! min-w-8! shrink-0! p-0! bg-red-50 text-red-600 dark:bg-red-950 dark:text-red-300"
+                      className={
+                        isConfirmingPurge
+                          ? 'h-8! shrink-0! px-2.5! text-[11.5px]! font-semibold! bg-red-600 text-white'
+                          : 'aspect-square! h-8! w-8! min-w-8! shrink-0! p-0! bg-red-50 text-red-600 dark:bg-red-950 dark:text-red-300'
+                      }
                     >
-                      <Trash2 className="size-3.5" />
+                      {isPurging ? (
+                        '删除中…'
+                      ) : isConfirmingPurge ? (
+                        '确认删除'
+                      ) : (
+                        <Trash2 className="size-3.5" />
+                      )}
                     </AdaptiveGlassButton>
                   </div>
                 </li>

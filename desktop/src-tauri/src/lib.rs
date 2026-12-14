@@ -6,12 +6,15 @@ pub mod watcher;
 #[cfg(any(debug_assertions, test))]
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use notebook_core::{NotebookStore, PortablePaths, ThemeMode};
+use tauri::webview::NewWindowResponse;
 use tauri::{
-    AppHandle, Emitter, Manager, RunEvent, Theme, WebviewUrl, WebviewWindowBuilder, WindowEvent,
+    AppHandle, Emitter, Manager, RunEvent, Theme, Url, WebviewUrl, WebviewWindowBuilder,
+    WindowEvent,
 };
 
 use crate::watcher::DbWatcher;
@@ -257,6 +260,9 @@ const CLOSE_DEBOUNCE: Duration = Duration::from_millis(400);
 /// If the renderer never acknowledges (crash/hang), a repeated user close attempt after this grace
 /// period forces the window down after a final checkpoint instead of leaving an unclosable window.
 const CLOSE_FORCE_AFTER: Duration = Duration::from_secs(5);
+/// Handshakes older than this threshold are considered stale (e.g. a missed cancel/focus change)
+/// and restart cleanly instead of permanently arming force-close.
+const CLOSE_STALE_AFTER: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CloseAction {
@@ -283,7 +289,12 @@ impl CloseState {
                 CloseAction::Emit
             }
             Some(since) => {
-                if now.saturating_duration_since(since) >= force_after {
+                let elapsed = now.saturating_duration_since(since);
+                if elapsed >= CLOSE_STALE_AFTER {
+                    self.pending_since = Some(now);
+                    self.last_emit = Some(now);
+                    CloseAction::Emit
+                } else if elapsed >= force_after {
                     CloseAction::ForceClose
                 } else {
                     let since_last_emit = self
@@ -308,24 +319,40 @@ impl CloseState {
 }
 
 /// Shared desktop host state owned by Tauri.
+#[derive(Clone)]
 pub struct AppState {
     pub paths: PortablePaths,
     pub store: Arc<Mutex<Option<NotebookStore>>>,
-    watcher: Mutex<Option<DbWatcher>>,
-    close: Mutex<CloseState>,
+    watcher: Arc<Mutex<Option<DbWatcher>>>,
+    close: Arc<Mutex<CloseState>>,
+    pub update_installing: Arc<AtomicBool>,
     #[cfg(target_os = "windows")]
-    window_icons: Mutex<Option<WindowsWindowIcons>>,
+    window_icons: Arc<Mutex<Option<WindowsWindowIcons>>>,
 }
 
 impl AppState {
+    fn new_pending(paths: PortablePaths) -> Self {
+        Self {
+            paths,
+            store: Arc::new(Mutex::new(None)),
+            watcher: Arc::new(Mutex::new(None)),
+            close: Arc::new(Mutex::new(CloseState::default())),
+            update_installing: Arc::new(AtomicBool::new(false)),
+            #[cfg(target_os = "windows")]
+            window_icons: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    #[cfg(test)]
     fn new(paths: PortablePaths, store: NotebookStore) -> Self {
         Self {
             paths,
             store: Arc::new(Mutex::new(Some(store))),
-            watcher: Mutex::new(None),
-            close: Mutex::new(CloseState::default()),
+            watcher: Arc::new(Mutex::new(None)),
+            close: Arc::new(Mutex::new(CloseState::default())),
+            update_installing: Arc::new(AtomicBool::new(false)),
             #[cfg(target_os = "windows")]
-            window_icons: Mutex::new(None),
+            window_icons: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -529,11 +556,88 @@ fn force_close_main_window(handle: &AppHandle) {
     handle.exit(0);
 }
 
+fn show_fatal_error(title: &str, message: &str) {
+    eprintln!("[NoteBook] {title}: {message}");
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
+        let wide_title: Vec<u16> = std::ffi::OsStr::new(title)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let wide_msg: Vec<u16> = std::ffi::OsStr::new(message)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        unsafe {
+            let _ = MessageBoxW(
+                core::ptr::null_mut(),
+                wide_msg.as_ptr(),
+                wide_title.as_ptr(),
+                MB_OK | MB_ICONERROR,
+            );
+        }
+    }
+}
+
+fn is_internal_app_url(url: &Url) -> bool {
+    let scheme = url.scheme();
+    if matches!(scheme, "tauri" | "nb-asset" | "ipc" | "about" | "blob" | "data") {
+        return true;
+    }
+    if matches!(scheme, "http" | "https") {
+        if let Some(host) = url.host_str() {
+            if host.eq_ignore_ascii_case("tauri.localhost")
+                || host.eq_ignore_ascii_case("nb-asset.localhost")
+                || host.eq_ignore_ascii_case("ipc.localhost")
+            {
+                return true;
+            }
+            if cfg!(debug_assertions)
+                && (host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1")
+                && url.port() == Some(1420)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn open_external_url_safely(url: &Url) {
+    if !matches!(url.scheme(), "http" | "https" | "mailto") {
+        return;
+    }
+    let raw = url.as_str();
+    if raw.chars().any(char::is_control) {
+        return;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let _ = std::process::Command::new("rundll32.exe")
+            .args(["url.dll,FileProtocolHandler", raw])
+            .spawn();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open").arg(raw).spawn();
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(raw).spawn();
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let paths = resolve_runtime_paths();
     if let Err(err) = paths.ensure_dirs() {
-        eprintln!("[NoteBook] Failed to initialize portable directories: {err}");
+        show_fatal_error(
+            "NoteBook 启动失败",
+            &format!("无法初始化便携运行目录：{} ({err})", paths.base_dir().display()),
+        );
+        std::process::exit(1);
     }
 
     // Belt-and-suspenders WebView2 redirect BEFORE Tauri initializes any WebView2 runtime,
@@ -541,21 +645,12 @@ pub fn run() {
     let webview_cache_dir = paths.webview_cache_dir();
     std::env::set_var("WEBVIEW2_USER_DATA_FOLDER", &webview_cache_dir);
 
-    let mut store = NotebookStore::open_portable(paths.clone())
-        .expect("Failed to open portable NoteBook database");
-
-    // Seed initial welcome workspace on first run and purge expired 30-day trash silently.
-    let _ = store.ensure_default_workspace();
-    let _ = store.purge_expired_trash(None);
-
-    let hot_reload_enabled = store.config().advanced.hot_reload_enabled;
-    let initial_theme = store.config().appearance.theme;
-    let app_state = AppState::new(paths.clone(), store);
+    let app_state = AppState::new_pending(paths.clone());
     let protocol_store = Arc::clone(&app_state.store);
-    let watcher_store = Arc::clone(&app_state.store);
+    let setup_state = app_state.clone();
     let window_data_dir = webview_cache_dir.clone();
 
-    let app = tauri::Builder::default()
+    let builder_res = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             if let Some(window) = app.get_webview_window("main") {
                 let _ = window.unminimize();
@@ -567,10 +662,58 @@ pub fn run() {
         .plugin(tauri_plugin_process::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(app_state)
-        .register_uri_scheme_protocol(protocol::ASSET_PROTOCOL, move |_ctx, request| {
-            protocol::handle_asset_request(&protocol_store, request)
-        })
+        .register_asynchronous_uri_scheme_protocol(
+            protocol::ASSET_PROTOCOL,
+            move |_ctx, request, responder| {
+                let store = Arc::clone(&protocol_store);
+                tauri::async_runtime::spawn_blocking(move || {
+                    let resp = protocol::handle_asset_request(&store, request);
+                    responder.respond(resp);
+                });
+            },
+        )
         .setup(move |app| {
+            // Open SQLite AFTER single_instance lock succeeds so a second instance exits cleanly
+            // without racing on `.nb` / WAL sidecars.
+            let mut store = match NotebookStore::open_portable(setup_state.paths.clone()) {
+                Ok(s) => s,
+                Err(err) => {
+                    show_fatal_error(
+                        "NoteBook 数据库初始化失败",
+                        &format!("无法打开便携数据库：{} ({err})", setup_state.paths.db_file().display()),
+                    );
+                    return Err(Box::new(err));
+                }
+            };
+
+            let _ = store.ensure_default_workspace();
+            let _ = store.purge_expired_trash(None);
+
+            let hot_reload_enabled = store.config().advanced.hot_reload_enabled;
+            let initial_theme = store.config().appearance.theme;
+            {
+                let mut guard = setup_state
+                    .store
+                    .lock()
+                    .map_err(|_| "Store mutex poisoned during setup".to_string())?;
+                *guard = Some(store);
+            }
+
+            // Clamp initial logical window size to primary monitor work area so scaled 1080p screens
+            // never launch with offscreen edges.
+            let (init_w, init_h, min_w, min_h) = match app.primary_monitor() {
+                Ok(Some(monitor)) => {
+                    let logical: tauri::LogicalSize<f64> =
+                        monitor.work_area().size.to_logical(monitor.scale_factor());
+                    let max_w = (logical.width - 32.0).max(640.0);
+                    let max_h = (logical.height - 32.0).max(480.0);
+                    let w = 1360.0_f64.min(max_w);
+                    let h = 860.0_f64.min(max_h);
+                    (w, h, 920.0_f64.min(w), 620.0_f64.min(h))
+                }
+                _ => (1360.0, 860.0, 920.0, 620.0),
+            };
+
             // Create the main window programmatically so `data_directory(...)` is explicitly
             // pinned to `<base>/cache/webview/` and initial native title bar theme matches config
             // from frame 1 without dark-bar flash (tauri.conf.json keeps `app.windows: []`).
@@ -580,12 +723,26 @@ pub fn run() {
                 WebviewUrl::App("index.html".into()),
             )
             .title("NoteBook")
-            .inner_size(1360.0, 860.0)
-            .min_inner_size(920.0, 620.0)
+            .inner_size(init_w, init_h)
+            .min_inner_size(min_w, min_h)
             .resizable(true)
             .center()
             .theme(to_tauri_theme(initial_theme))
-            .data_directory(window_data_dir.clone());
+            .data_directory(window_data_dir.clone())
+            .on_navigation(|url| {
+                if is_internal_app_url(url) {
+                    true
+                } else {
+                    open_external_url_safely(url);
+                    false
+                }
+            })
+            .on_new_window(|url, _features| {
+                if !is_internal_app_url(&url) {
+                    open_external_url_safely(&url);
+                }
+                NewWindowResponse::Deny
+            });
 
             #[cfg(target_os = "windows")]
             let window_builder = window_builder.visible(false);
@@ -649,12 +806,10 @@ pub fn run() {
             // Start PRAGMA data_version watcher for external `nb` CLI hot reload.
             let watcher = DbWatcher::start(
                 app.handle().clone(),
-                watcher_store.clone(),
+                Arc::clone(&setup_state.store),
                 hot_reload_enabled,
             );
-            if let Some(state) = app.try_state::<AppState>() {
-                state.set_watcher(watcher);
-            }
+            setup_state.set_watcher(watcher);
 
             Ok(())
         })
@@ -681,6 +836,7 @@ pub fn run() {
             commands::purge_trash_item,
             commands::empty_trash,
             commands::get_config,
+            commands::reload_config,
             commands::update_config,
             commands::reset_config,
             commands::set_window_theme,
@@ -698,8 +854,18 @@ pub fn run() {
             commands::confirm_close,
             commands::cancel_close,
         ])
-        .build(tauri::generate_context!())
-        .expect("error while building NoteBook Tauri application");
+        .build(tauri::generate_context!());
+
+    let app = match builder_res {
+        Ok(app) => app,
+        Err(err) => {
+            show_fatal_error(
+                "NoteBook 启动失败",
+                &format!("初始化桌面宿主窗口失败：{err}"),
+            );
+            std::process::exit(1);
+        }
+    };
 
     app.run(|app_handle, event| match event {
         RunEvent::ExitRequested { .. } => {
@@ -926,6 +1092,11 @@ mod tests {
         state.clear();
         assert_eq!(
             state.request(base + Duration::from_millis(20), CLOSE_DEBOUNCE, CLOSE_FORCE_AFTER),
+            CloseAction::Emit
+        );
+        // Stale handshake past 30s restarts cleanly as Emit rather than force-closing.
+        assert_eq!(
+            state.request(base + CLOSE_STALE_AFTER + Duration::from_secs(1), CLOSE_DEBOUNCE, CLOSE_FORCE_AFTER),
             CloseAction::Emit
         );
     }

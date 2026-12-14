@@ -9,6 +9,13 @@ export interface CodeBlockIndentOptions {
   backward?: boolean
 }
 
+export interface CodeBlockBackspaceOptions {
+  text: string
+  from: number
+  to: number
+  tabSize: number
+}
+
 export interface CodeBlockTextEdit {
   from: number
   to: number
@@ -173,4 +180,82 @@ export function computeCodeBlockIndent(options: CodeBlockIndentOptions): CodeBlo
     },
     changed: true,
   }
+}
+
+/**
+ * Outdent-on-Backspace calculation for code blocks and source textareas.
+ * When the caret is collapsed inside pure leading indentation of a line, pressing Backspace
+ * deletes spaces back to the previous tab stop (or deletes one literal `\t`).
+ */
+export function computeCodeBlockBackspace(options: CodeBlockBackspaceOptions): CodeBlockIndentResult {
+  const source = options.text
+  const from = clampOffset(options.from, source.length)
+  const to = clampOffset(options.to, source.length)
+  const tabSize = Number.isFinite(options.tabSize) ? Math.max(1, Math.floor(options.tabSize)) : 2
+
+  const noChange = (): CodeBlockIndentResult => ({
+    text: source,
+    edits: [],
+    selection: { from, to, backward: false },
+    changed: false,
+  })
+
+  if (from !== to || from <= 0) {
+    return noChange()
+  }
+
+  const lineStart = getLineStart(source, from)
+  if (from <= lineStart) {
+    return noChange()
+  }
+
+  const beforeCaret = source.slice(lineStart, from)
+  if (!/^[ \t]+$/.test(beforeCaret)) {
+    return noChange()
+  }
+
+  if (source[from - 1] === '\t') {
+    const edit: CodeBlockTextEdit = { from: from - 1, to: from, insert: '' }
+    const caret = from - 1
+    return {
+      text: applyEdits(source, [edit]),
+      edits: [edit],
+      selection: { from: caret, to: caret, backward: false },
+      changed: true,
+    }
+  }
+
+  if (source[from - 1] === ' ') {
+    let visualCol = 0
+    for (let i = 0; i < beforeCaret.length; i += 1) {
+      if (beforeCaret[i] === '\t') {
+        visualCol += tabSize - (visualCol % tabSize)
+      } else {
+        visualCol += 1
+      }
+    }
+
+    let trailingSpaces = 0
+    for (let i = beforeCaret.length - 1; i >= 0 && beforeCaret[i] === ' '; i -= 1) {
+      trailingSpaces += 1
+    }
+
+    const remainder = visualCol % tabSize
+    const targetDelete = remainder === 0 ? tabSize : remainder
+    const deleteLen = Math.min(trailingSpaces, targetDelete)
+    if (deleteLen <= 0) {
+      return noChange()
+    }
+
+    const edit: CodeBlockTextEdit = { from: from - deleteLen, to: from, insert: '' }
+    const caret = from - deleteLen
+    return {
+      text: applyEdits(source, [edit]),
+      edits: [edit],
+      selection: { from: caret, to: caret, backward: false },
+      changed: true,
+    }
+  }
+
+  return noChange()
 }

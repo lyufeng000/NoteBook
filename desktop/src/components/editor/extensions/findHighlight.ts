@@ -21,14 +21,37 @@ export function setFindHighlightState(
   view.dispatch(view.state.tr.setMeta(findHighlightPluginKey, params))
 }
 
+type UnitMapEntry =
+  | { kind: 'text'; docStart: number; docEnd: number }
+  | { kind: 'math'; nodePos: number; nodeEnd: number }
+
+function appendLoweredUnits(
+  raw: string,
+  makeEntry: (rawUtf16Offset: number, rawUtf16Len: number) => UnitMapEntry,
+  unitMap: UnitMapEntry[]
+): string {
+  let out = ''
+  for (let i = 0; i < raw.length; ) {
+    const cp = raw.codePointAt(i)!
+    const rawLen = cp > 0xffff ? 2 : 1
+    const lowered = raw.slice(i, i + rawLen).toLowerCase()
+    const entry = makeEntry(i, rawLen)
+    for (let k = 0; k < lowered.length; k++) {
+      unitMap.push(entry)
+    }
+    out += lowered
+    i += rawLen
+  }
+  return out
+}
+
 function buildFindDecorations(
   doc: ProseMirrorNode,
   query: string,
   activeMatch: PageFindMatch | null,
   flashBlockId: string | null
 ): DecorationSet {
-  const trimmed = query.trim()
-  const qLower = trimmed.toLowerCase()
+  const qLower = query.toLowerCase()
   const decos: Decoration[] = []
 
   // Flash block highlight (e.g. TOC jump)
@@ -61,36 +84,53 @@ function buildFindDecorations(
     return decos.length > 0 ? DecorationSet.create(doc, decos) : DecorationSet.empty
   }
 
-  // Walk every block and decorate inline text matches
+  // Walk every block and decorate inline text + inlineMath matches in exact document order
   const matchCountByBlock = new Map<string, number>()
 
   doc.descendants((node, pos) => {
     if (!node.isTextblock) return true
     const blockId = findEnclosingBlockId(doc, pos)
-    // Collect continuous text runs with doc position mapping
-    let fullText = ''
-    const posMap: number[] = []
+    let lowerText = ''
+    const unitMap: UnitMapEntry[] = []
+
     node.forEach((child, offset) => {
       const childPos = pos + 1 + offset
       if (child.isText && child.text) {
-        for (let i = 0; i < child.text.length; i++) {
-          fullText += child.text[i]
-          posMap.push(childPos + i)
-        }
+        lowerText += appendLoweredUnits(
+          child.text,
+          (rawOffset, rawLen) => ({
+            kind: 'text',
+            docStart: childPos + rawOffset,
+            docEnd: childPos + rawOffset + rawLen,
+          }),
+          unitMap
+        )
+      } else if (child.type.name === 'inlineMath') {
+        const latex = String(child.attrs.latex ?? '')
+        const nodeEnd = childPos + child.nodeSize
+        lowerText += appendLoweredUnits(
+          latex,
+          () => ({
+            kind: 'math',
+            nodePos: childPos,
+            nodeEnd,
+          }),
+          unitMap
+        )
       } else {
-        // Atomic inline node (e.g., inlineMath): pad 1 char so indices stay aligned
-        fullText += '\ufffc'
-        posMap.push(childPos)
+        lowerText += '\ufffc'
+        unitMap.push({ kind: 'text', docStart: childPos, docEnd: childPos + child.nodeSize })
       }
     })
 
-    const lower = fullText.toLowerCase()
     let fromIdx = 0
-    while (fromIdx < lower.length) {
-      const hit = lower.indexOf(qLower, fromIdx)
+    while (fromIdx < lowerText.length) {
+      const hit = lowerText.indexOf(qLower, fromIdx)
       if (hit === -1) break
-      const docFrom = posMap[hit]
-      const docTo = posMap[hit + qLower.length - 1] + 1
+      const startMeta = unitMap[hit]
+      const endMeta = unitMap[hit + qLower.length - 1]
+      if (!startMeta || !endMeta) break
+
       const currentIdxInBlock = matchCountByBlock.get(blockId) ?? 0
       matchCountByBlock.set(blockId, currentIdxInBlock + 1)
 
@@ -98,30 +138,23 @@ function buildFindDecorations(
         activeMatch !== null &&
         activeMatch.block_id === blockId &&
         activeMatch.match_index_in_block === currentIdxInBlock
+      const cls = isActive ? 'nb-find-match nb-find-match-active' : 'nb-find-match'
 
-      decos.push(
-        Decoration.inline(docFrom, docTo, {
-          class: isActive ? 'nb-find-match nb-find-match-active' : 'nb-find-match',
-        })
-      )
-      fromIdx = hit + Math.max(1, qLower.length)
-    }
-
-    // Also match inlineMath latex inside textblocks
-    node.forEach((child, offset) => {
-      if (child.type.name === 'inlineMath') {
-        const latex = String(child.attrs.latex ?? '').toLowerCase()
-        if (latex.includes(qLower)) {
-          const childPos = pos + 1 + offset
-          const isActive = activeMatch !== null && activeMatch.block_id === blockId
-          decos.push(
-            Decoration.node(childPos, childPos + child.nodeSize, {
-              class: isActive ? 'nb-find-match nb-find-match-active' : 'nb-find-match',
-            })
-          )
+      if (
+        startMeta.kind === 'math' &&
+        endMeta.kind === 'math' &&
+        startMeta.nodePos === endMeta.nodePos
+      ) {
+        decos.push(Decoration.node(startMeta.nodePos, startMeta.nodeEnd, { class: cls }))
+      } else {
+        const docFrom = startMeta.kind === 'text' ? startMeta.docStart : startMeta.nodePos
+        const docTo = endMeta.kind === 'text' ? endMeta.docEnd : endMeta.nodeEnd
+        if (docTo > docFrom) {
+          decos.push(Decoration.inline(docFrom, docTo, { class: cls }))
         }
       }
-    })
+      fromIdx = hit + Math.max(1, qLower.length)
+    }
 
     return false
   })
@@ -130,6 +163,10 @@ function buildFindDecorations(
 }
 
 function findEnclosingBlockId(doc: ProseMirrorNode, pos: number): string {
+  const direct = doc.nodeAt(pos)
+  if (typeof direct?.attrs?.blockId === 'string' && direct.attrs.blockId) {
+    return direct.attrs.blockId
+  }
   const $pos = doc.resolve(pos)
   for (let d = $pos.depth; d >= 0; d--) {
     const n = $pos.node(d)
@@ -137,8 +174,6 @@ function findEnclosingBlockId(doc: ProseMirrorNode, pos: number): string {
       return n.attrs.blockId
     }
   }
-  const direct = doc.nodeAt(pos)
-  if (typeof direct?.attrs?.blockId === 'string') return direct.attrs.blockId
   return ''
 }
 
@@ -168,6 +203,9 @@ export const FindHighlightExtension = Extension.create({
             const nextQuery = meta?.query !== undefined ? meta.query : prev.query
             const nextMatch = meta?.activeMatch !== undefined ? meta.activeMatch : prev.activeMatch
             const nextFlash = meta?.flashBlockId !== undefined ? meta.flashBlockId : prev.flashBlockId
+            if (!meta && tr.docChanged && !nextQuery && !nextMatch && !nextFlash) {
+              return prev
+            }
             return {
               query: nextQuery,
               activeMatch: nextMatch,

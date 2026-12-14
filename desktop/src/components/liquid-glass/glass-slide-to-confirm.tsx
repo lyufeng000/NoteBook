@@ -2,7 +2,7 @@ import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from 
 
 import { drawAround, drawDom } from './dom-snapshot'
 import { GlassStyles } from './glass-layer'
-import { SPRINGS, clamp, getGlassEngine, lerp, mixRgb, smooth, stepSpring, surfaceColorOf, type GlassView, type Rgb, type Spring } from './engine'
+import { SPRINGS, clamp, getGlassEngine, isGlassReducedMotion, lerp, mixRgb, smooth, stepSpring, surfaceColorOf, type GlassView, type Rgb, type Spring } from './engine'
 
 export type GlassSlideState = 'idle' | 'pending' | 'success'
 export type GlassSlideSize = 'sm' | 'md' | 'lg' | 'xl'
@@ -258,7 +258,6 @@ export function GlassSlideToConfirm({
     const ink = mark.querySelector('[data-glass-slide="ink"]')
     const checkPath = check.querySelector('path')
     let engine = getGlassEngine()
-    const reduced = window.matchMedia('(prefers-reduced-motion: reduce)')
 
     // Geometry (CSS px): track width and height, thumb diameter and inset, the thumb's travel.
     let W = 0
@@ -322,7 +321,7 @@ export function GlassSlideToConfirm({
     const syncShimmer = () => {
       const band = part('band')
       const lit = band?.firstElementChild
-      const on = !!band && !!lit && live.current.shimmers && view.visible && !faded && !reduced.matches
+      const on = !!band && !!lit && live.current.shimmers && view.visible && !faded && !isGlassReducedMotion()
       if (on === shimmering) return
       shimmering = on
       bands.forEach((one) => one.cancel())
@@ -576,7 +575,7 @@ export function GlassSlideToConfirm({
       view.dirty = true
     }
     const startLens = () => {
-      if (lensOn || !engine || !view.visible || reduced.matches) return
+      if (lensOn || !engine || !view.visible || isGlassReducedMotion()) return
       measure()
       lensOn = true
     }
@@ -703,7 +702,7 @@ export function GlassSlideToConfirm({
       raf = 0
       const dt = last ? Math.min((now - last) / 1000, 1 / 30) : 1 / 60
       last = now
-      if (tick(dt, reduced.matches)) raf = requestAnimationFrame(loop)
+      if (tick(dt, isGlassReducedMotion())) raf = requestAnimationFrame(loop)
       else last = 0
     }
     const wake = () => {
@@ -943,7 +942,7 @@ export function GlassSlideToConfirm({
     document.fonts?.addEventListener('loadingdone', forgetLit)
     // The idle nudge: a small push the spring returns, until the thumb has been touched.
     const nudge = setInterval(() => {
-      if (nudged || !live.current.hint || !usable() || input !== 'none' || !view.visible || reduced.matches || document.hidden) return
+      if (nudged || !live.current.hint || !usable() || input !== 'none' || !view.visible || isGlassReducedMotion() || document.hidden) return
       x.v = 8 * d
       wake()
     }, HINT_EVERY)

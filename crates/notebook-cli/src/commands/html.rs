@@ -10,7 +10,7 @@ use serde::Serialize;
 use serde_json::json;
 
 use crate::cli::{HtmlAction, HtmlCmd};
-use crate::commands::{compute_insert_location, open_store, resolve_cli_paths};
+use crate::commands::{compute_insert_location, open_store_existing_writable, resolve_cli_paths};
 use crate::error::{CliError, CliResult};
 use crate::output::print_json;
 
@@ -148,7 +148,7 @@ pub fn run_html(
                 )));
             }
 
-            let (mut store, _) = open_store(db_override, base_dir)?;
+            let (mut store, _) = open_store_existing_writable(db_override, base_dir)?;
             let page = store.resolve_page(page_target)?;
             let adv = store.config().advanced.clone();
 

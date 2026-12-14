@@ -67,28 +67,61 @@ fn prune_snapshots_in_tx(
     conn: &Connection,
     page_id: &str,
     max_keep: u32,
-    protected_id: &str,
+    protected_ids: &[&str],
 ) -> CoreResult<()> {
-    // The snapshot that was just inserted (or the pre-rollback backup) always survives its own
-    // prune, even when its timestamp is older than existing snapshots (e.g. tests/clock skew).
+    // The snapshot that was just inserted (and during rollback, the target snapshot when
+    // max_keep >= 2) always survives pruning, even on identical timestamps / clock skew.
     let keep = max_keep.max(1) as i64;
-    let keep_others = (keep - 1).max(0);
-    conn.execute(
-        "DELETE FROM page_snapshots
-         WHERE page_id = ?1
-           AND id != ?3
-           AND id NOT IN (
-               SELECT id FROM page_snapshots
-               WHERE page_id = ?1
-                  AND id != ?3
-               ORDER BY created_at DESC, rowid DESC
-               LIMIT ?2
-           )",
-        params![page_id, keep_others, protected_id],
-    )?;
+    let protected: Vec<&str> = protected_ids
+        .iter()
+        .copied()
+        .take(keep as usize)
+        .collect();
+    let keep_others = (keep - protected.len() as i64).max(0);
+    let mut keep_ids: Vec<String> = protected.iter().map(|s| (*s).to_string()).collect();
+
+    if keep_others > 0 {
+        let mut stmt = conn.prepare(
+            "SELECT id FROM page_snapshots
+             WHERE page_id = ?1
+             ORDER BY created_at DESC, rowid DESC",
+        )?;
+        let rows = stmt
+            .query_map([page_id], |row| row.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut remaining_needed = keep_others as usize;
+        for id in rows {
+            if remaining_needed == 0 {
+                break;
+            }
+            if !keep_ids.iter().any(|k| k == &id) {
+                keep_ids.push(id);
+                remaining_needed -= 1;
+            }
+        }
+    }
+
+    let placeholders: Vec<String> = (0..keep_ids.len())
+        .map(|i| format!("?{}", i + 2))
+        .collect();
+    let sql = if placeholders.is_empty() {
+        "DELETE FROM page_snapshots WHERE page_id = ?1".to_string()
+    } else {
+        format!(
+            "DELETE FROM page_snapshots WHERE page_id = ?1 AND id NOT IN ({})",
+            placeholders.join(", ")
+        )
+    };
+    let mut params_vec: Vec<rusqlite::types::Value> =
+        vec![rusqlite::types::Value::Text(page_id.to_string())];
+    for id in keep_ids {
+        params_vec.push(rusqlite::types::Value::Text(id));
+    }
+    conn.execute(&sql, rusqlite::params_from_iter(params_vec.iter()))?;
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn insert_snapshot_in_tx(
     conn: &Connection,
     page: &Page,
@@ -97,6 +130,7 @@ fn insert_snapshot_in_tx(
     note: &str,
     max_keep: u32,
     created_at: i64,
+    extra_protected_ids: &[&str],
 ) -> CoreResult<SnapshotMeta> {
     let payload = SnapshotPayload {
         schema_version: SNAPSHOT_PAYLOAD_SCHEMA_VERSION,
@@ -116,7 +150,10 @@ fn insert_snapshot_in_tx(
         params![id, page.id, source.as_str(), note, compressed, created_at],
     )?;
 
-    prune_snapshots_in_tx(conn, &page.id, max_keep, &id)?;
+    let mut protected: Vec<&str> = Vec::with_capacity(1 + extra_protected_ids.len());
+    protected.push(&id);
+    protected.extend_from_slice(extra_protected_ids);
+    prune_snapshots_in_tx(conn, &page.id, max_keep, &protected)?;
 
     Ok(SnapshotMeta {
         id,
@@ -213,6 +250,7 @@ pub(crate) fn maybe_create_prewrite_snapshot_in_tx(
         note.unwrap_or(default_note),
         advanced.snapshot_max_per_page,
         now,
+        &[],
     )?;
     Ok(Some(meta))
 }
@@ -238,6 +276,7 @@ pub fn create_snapshot(
         note.unwrap_or(""),
         max_snapshots_per_page,
         now,
+        &[],
     )?;
     tx.commit()?;
     Ok(meta)
@@ -326,8 +365,13 @@ pub fn rollback_snapshot(
         )));
     }
 
-    // Back up current state before overwriting.
+    // Back up current state before overwriting. Protect both backup and target snapshot when max_keep >= 2.
     let current_blocks = get_page_blocks(&tx, &page.id)?;
+    let extra_protected: Vec<&str> = if max_snapshots_per_page >= 2 {
+        vec![snapshot_id]
+    } else {
+        Vec::new()
+    };
     let backup = insert_snapshot_in_tx(
         &tx,
         &page,
@@ -336,10 +380,39 @@ pub fn rollback_snapshot(
         &format!("Pre-rollback backup before restoring {snapshot_id}"),
         max_snapshots_per_page,
         now,
+        &extra_protected,
     )?;
 
     // Topologically order blocks from snapshot (parents before children) for FK safety.
     let mut restored_blocks = detail.payload.blocks;
+    // Remap any block IDs that currently collide with blocks belonging to OTHER pages.
+    {
+        let mut collide_stmt =
+            tx.prepare("SELECT 1 FROM blocks WHERE id = ?1 AND page_id != ?2 LIMIT 1")?;
+        let mut id_remap: std::collections::HashMap<String, String> =
+            std::collections::HashMap::new();
+        for b in &restored_blocks {
+            let collides = collide_stmt
+                .query_row(params![&b.id, &page.id], |_| Ok(()))
+                .optional()?
+                .is_some();
+            if collides {
+                id_remap.insert(b.id.clone(), crate::id::new_block_id());
+            }
+        }
+        if !id_remap.is_empty() {
+            for b in &mut restored_blocks {
+                if let Some(new_id) = id_remap.get(&b.id) {
+                    b.id = new_id.clone();
+                }
+                if let Some(ref pid) = b.parent_block_id {
+                    if let Some(new_pid) = id_remap.get(pid) {
+                        b.parent_block_id = Some(new_pid.clone());
+                    }
+                }
+            }
+        }
+    }
     let mut inserted = std::collections::HashSet::new();
     let mut ordered = Vec::with_capacity(restored_blocks.len());
     while !restored_blocks.is_empty() {

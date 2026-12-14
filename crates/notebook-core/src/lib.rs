@@ -270,11 +270,11 @@ impl NotebookStore {
     }
 
     pub fn create_group(&mut self, input: CreateGroupInput) -> CoreResult<Group> {
-        repo::groups::create_group(self.db.conn(), input)
+        repo::groups::create_group(self.db.conn_mut(), input)
     }
 
     pub fn update_group(&mut self, id: &str, input: UpdateGroupInput) -> CoreResult<Group> {
-        repo::groups::update_group(self.db.conn(), id, input)
+        repo::groups::update_group(self.db.conn_mut(), id, input)
     }
 
     pub fn soft_delete_group(&mut self, id: &str) -> CoreResult<TrashMutationResult> {

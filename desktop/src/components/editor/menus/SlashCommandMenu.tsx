@@ -26,6 +26,7 @@ import { generateShortId } from '@/lib/utils'
 import { useEditorContext } from '../EditorContext'
 import { FloatingGlassSurface } from '../FloatingGlassSurface'
 import { insertToggleAtSelection } from '../extensions/toggleBlocks'
+import { insertPastedBlockNodes } from '../pasteInsertion'
 import { createDefaultHtmlEmbedProps } from '../serializer'
 
 interface SlashItem {
@@ -63,6 +64,40 @@ export function SlashCommandMenu({ editor }: SlashCommandMenuProps) {
   const [selectedIndex, setSelectedIndex] = useState(0)
   const listRef = useRef<HTMLDivElement>(null)
   const menuRef = useRef<HTMLDivElement>(null)
+  const pageIdRef = useRef(ctx.pageId)
+  pageIdRef.current = ctx.pageId
+  const anchorFromRef = useRef<number | null>(null)
+  const dismissedAnchorRef = useRef<{ parentStart: number; from: number } | null>(null)
+  const suppressMouseHoverRef = useRef(false)
+
+  const insertBlockJsonSafely = useCallback(
+    (ed: Editor, rawNodes: Record<string, unknown> | Array<Record<string, unknown>>, targetPos?: number) => {
+      if (ed.isDestroyed || !ed.isEditable) return
+      const arr = Array.isArray(rawNodes) ? rawNodes : [rawNodes]
+      const pmNodes = arr
+        .map((n) => {
+          try {
+            return ed.state.schema.nodeFromJSON(n)
+          } catch {
+            return null
+          }
+        })
+        .filter((n): n is NonNullable<typeof n> => n !== null)
+      if (pmNodes.length === 0) return
+      const tr = insertPastedBlockNodes(ed.state, pmNodes, targetPos)
+      ed.view.focus()
+      ed.view.dispatch(tr.scrollIntoView())
+    },
+    []
+  )
+
+  const isInsideToggleSummary = (ed: Editor): boolean => {
+    const { $from } = ed.state.selection
+    for (let d = $from.depth; d > 0; d--) {
+      if ($from.node(d).type.name === 'toggleSummary') return true
+    }
+    return false
+  }
 
   const items = useMemo<SlashItem[]>(
     () => [
@@ -74,6 +109,10 @@ export function SlashCommandMenu({ editor }: SlashCommandMenuProps) {
         keywords: ['p', 'text', 'paragraph', 'duanluo', '文本', '段落'],
         icon: <Pilcrow className="h-4 w-4" />,
         action: (ed) => {
+          if (isInsideToggleSummary(ed)) {
+            insertBlockJsonSafely(ed, { type: 'paragraph', attrs: { blockId: generateShortId('blk') }, content: [] })
+            return
+          }
           ed.chain().focus().setParagraph().run()
         },
       },
@@ -85,6 +124,10 @@ export function SlashCommandMenu({ editor }: SlashCommandMenuProps) {
         keywords: ['h1', 'heading1', 'title', '标题', '一级'],
         icon: <Heading1 className="h-4 w-4" />,
         action: (ed) => {
+          if (isInsideToggleSummary(ed)) {
+            insertBlockJsonSafely(ed, { type: 'heading', attrs: { blockId: generateShortId('blk'), level: 1 }, content: [] })
+            return
+          }
           ed.chain().focus().setHeading({ level: 1 }).run()
         },
       },
@@ -96,6 +139,10 @@ export function SlashCommandMenu({ editor }: SlashCommandMenuProps) {
         keywords: ['h2', 'heading2', '标题', '二级'],
         icon: <Heading2 className="h-4 w-4" />,
         action: (ed) => {
+          if (isInsideToggleSummary(ed)) {
+            insertBlockJsonSafely(ed, { type: 'heading', attrs: { blockId: generateShortId('blk'), level: 2 }, content: [] })
+            return
+          }
           ed.chain().focus().setHeading({ level: 2 }).run()
         },
       },
@@ -107,6 +154,10 @@ export function SlashCommandMenu({ editor }: SlashCommandMenuProps) {
         keywords: ['h3', 'heading3', '标题', '三级'],
         icon: <Heading3 className="h-4 w-4" />,
         action: (ed) => {
+          if (isInsideToggleSummary(ed)) {
+            insertBlockJsonSafely(ed, { type: 'heading', attrs: { blockId: generateShortId('blk'), level: 3 }, content: [] })
+            return
+          }
           ed.chain().focus().setHeading({ level: 3 }).run()
         },
       },
@@ -118,6 +169,10 @@ export function SlashCommandMenu({ editor }: SlashCommandMenuProps) {
         keywords: ['h4', 'heading4', '标题', '四级'],
         icon: <Heading4 className="h-4 w-4" />,
         action: (ed) => {
+          if (isInsideToggleSummary(ed)) {
+            insertBlockJsonSafely(ed, { type: 'heading', attrs: { blockId: generateShortId('blk'), level: 4 }, content: [] })
+            return
+          }
           ed.chain().focus().setHeading({ level: 4 }).run()
         },
       },
@@ -189,13 +244,10 @@ export function SlashCommandMenu({ editor }: SlashCommandMenuProps) {
         keywords: ['math', 'latex', 'katex', 'equation', 'formula', '$$', '公式', '数学'],
         icon: <Sigma className="h-4 w-4" />,
         action: (ed) => {
-          ed.chain()
-            .focus()
-            .insertContent({
-              type: 'mathBlock',
-              attrs: { blockId: generateShortId('blk'), latex: '' },
-            })
-            .run()
+          insertBlockJsonSafely(ed, {
+            type: 'mathBlock',
+            attrs: { blockId: generateShortId('blk'), latex: '' },
+          })
         },
       },
       {
@@ -217,6 +269,17 @@ export function SlashCommandMenu({ editor }: SlashCommandMenuProps) {
         keywords: ['code', 'pre', 'snippet', 'daima', '代码'],
         icon: <Code2 className="h-4 w-4" />,
         action: (ed) => {
+          if (isInsideToggleSummary(ed)) {
+            insertBlockJsonSafely(ed, {
+              type: 'codeBlock',
+              attrs: {
+                blockId: generateShortId('blk'),
+                language: ctx.config.editor.default_code_language || 'typescript',
+              },
+              content: [],
+            })
+            return
+          }
           ed.chain()
             .focus()
             .setCodeBlock({ language: ctx.config.editor.default_code_language || 'typescript' })
@@ -231,6 +294,8 @@ export function SlashCommandMenu({ editor }: SlashCommandMenuProps) {
         keywords: ['html', 'embed', 'iframe', 'widget', 'sandbox', '可视化', '网页', '挂载'],
         icon: <FileCode2 className="h-4 w-4 text-[var(--nb-accent)]" />,
         action: async (ed) => {
+          const originPageId = pageIdRef.current
+          const targetPos = ed.state.selection.from
           const defaultAspect = ctx.config.advanced.html_default_aspect_ratio || '16:9'
           let html = ''
           try {
@@ -245,9 +310,10 @@ export function SlashCommandMenu({ editor }: SlashCommandMenuProps) {
           } catch {
             html = ''
           }
-          ed.chain()
-            .focus()
-            .insertContent({
+          if (ed.isDestroyed || pageIdRef.current !== originPageId) return
+          insertBlockJsonSafely(
+            ed,
+            {
               type: 'htmlEmbed',
               attrs: {
                 blockId: generateShortId('blk'),
@@ -258,8 +324,9 @@ export function SlashCommandMenu({ editor }: SlashCommandMenuProps) {
                   view_mode: 'preview',
                 }),
               },
-            })
-            .run()
+            },
+            targetPos
+          )
         },
       },
       {
@@ -270,6 +337,22 @@ export function SlashCommandMenu({ editor }: SlashCommandMenuProps) {
         keywords: ['table', 'grid', 'biaoge', '表格'],
         icon: <Table2 className="h-4 w-4" />,
         action: (ed) => {
+          if (isInsideToggleSummary(ed)) {
+            const makeCell = (type: 'tableHeader' | 'tableCell') => ({
+              type,
+              content: [{ type: 'paragraph', attrs: { blockId: generateShortId('blk') }, content: [] }],
+            })
+            insertBlockJsonSafely(ed, {
+              type: 'table',
+              attrs: { blockId: generateShortId('blk') },
+              content: [
+                { type: 'tableRow', content: [makeCell('tableHeader'), makeCell('tableHeader'), makeCell('tableHeader')] },
+                { type: 'tableRow', content: [makeCell('tableCell'), makeCell('tableCell'), makeCell('tableCell')] },
+                { type: 'tableRow', content: [makeCell('tableCell'), makeCell('tableCell'), makeCell('tableCell')] },
+              ],
+            })
+            return
+          }
           ed.chain().focus().insertTable({ rows: 3, cols: 3, withHeaderRow: true }).run()
         },
       },
@@ -292,14 +375,11 @@ export function SlashCommandMenu({ editor }: SlashCommandMenuProps) {
         keywords: ['callout', 'tip', 'note', 'alert', 'tishi', '提示'],
         icon: <Sparkles className="h-4 w-4" />,
         action: (ed) => {
-          ed.chain()
-            .focus()
-            .insertContent({
-              type: 'callout',
-              attrs: { blockId: generateShortId('blk'), icon: '✦', bgColor: 'default' },
-              content: [{ type: 'paragraph', attrs: { blockId: generateShortId('blk') }, content: [] }],
-            })
-            .run()
+          insertBlockJsonSafely(ed, {
+            type: 'callout',
+            attrs: { blockId: generateShortId('blk'), icon: '✦', bgColor: 'default' },
+            content: [{ type: 'paragraph', attrs: { blockId: generateShortId('blk') }, content: [] }],
+          })
         },
       },
       {
@@ -310,6 +390,14 @@ export function SlashCommandMenu({ editor }: SlashCommandMenuProps) {
         keywords: ['quote', 'blockquote', 'yinyong', '引用'],
         icon: <MessageSquareQuote className="h-4 w-4" />,
         action: (ed) => {
+          if (isInsideToggleSummary(ed)) {
+            insertBlockJsonSafely(ed, {
+              type: 'blockquote',
+              attrs: { blockId: generateShortId('blk'), bgColor: 'default' },
+              content: [{ type: 'paragraph', attrs: { blockId: generateShortId('blk') }, content: [] }],
+            })
+            return
+          }
           ed.chain().focus().toggleBlockquote().run()
         },
       },
@@ -321,14 +409,11 @@ export function SlashCommandMenu({ editor }: SlashCommandMenuProps) {
         keywords: ['quote', 'yellow', 'highlight', '易错', '浅黄引用'],
         icon: <MessageSquareQuote className="h-4 w-4 text-amber-500" />,
         action: (ed) => {
-          ed.chain()
-            .focus()
-            .insertContent({
-              type: 'blockquote',
-              attrs: { blockId: generateShortId('blk'), bgColor: 'yellow' },
-              content: [{ type: 'paragraph', attrs: { blockId: generateShortId('blk') }, content: [] }],
-            })
-            .run()
+          insertBlockJsonSafely(ed, {
+            type: 'blockquote',
+            attrs: { blockId: generateShortId('blk'), bgColor: 'yellow' },
+            content: [{ type: 'paragraph', attrs: { blockId: generateShortId('blk') }, content: [] }],
+          })
         },
       },
       {
@@ -339,6 +424,14 @@ export function SlashCommandMenu({ editor }: SlashCommandMenuProps) {
         keywords: ['ul', 'bullet', 'list', 'liebiao', '无序列表'],
         icon: <List className="h-4 w-4" />,
         action: (ed) => {
+          if (isInsideToggleSummary(ed)) {
+            insertBlockJsonSafely(ed, {
+              type: 'bulletList',
+              attrs: { blockId: generateShortId('blk') },
+              content: [{ type: 'listItem', content: [{ type: 'paragraph', attrs: { blockId: generateShortId('blk') }, content: [] }] }],
+            })
+            return
+          }
           ed.chain().focus().toggleBulletList().run()
         },
       },
@@ -350,6 +443,14 @@ export function SlashCommandMenu({ editor }: SlashCommandMenuProps) {
         keywords: ['ol', 'ordered', 'number', 'list', '有序列表'],
         icon: <ListOrdered className="h-4 w-4" />,
         action: (ed) => {
+          if (isInsideToggleSummary(ed)) {
+            insertBlockJsonSafely(ed, {
+              type: 'orderedList',
+              attrs: { blockId: generateShortId('blk') },
+              content: [{ type: 'listItem', content: [{ type: 'paragraph', attrs: { blockId: generateShortId('blk') }, content: [] }] }],
+            })
+            return
+          }
           ed.chain().focus().toggleOrderedList().run()
         },
       },
@@ -361,6 +462,10 @@ export function SlashCommandMenu({ editor }: SlashCommandMenuProps) {
         keywords: ['hr', 'divider', 'line', 'fengexian', '分割线'],
         icon: <Minus className="h-4 w-4" />,
         action: (ed) => {
+          if (isInsideToggleSummary(ed)) {
+            insertBlockJsonSafely(ed, { type: 'horizontalRule', attrs: { blockId: generateShortId('blk') } })
+            return
+          }
           ed.chain().focus().setHorizontalRule().run()
         },
       },
@@ -372,13 +477,10 @@ export function SlashCommandMenu({ editor }: SlashCommandMenuProps) {
         keywords: ['toc', 'outline', 'mulu', '目录', '大纲'],
         icon: <ListTree className="h-4 w-4" />,
         action: (ed) => {
-          ed.chain()
-            .focus()
-            .insertContent({
-              type: 'tocBlock',
-              attrs: { blockId: generateShortId('blk') },
-            })
-            .run()
+          insertBlockJsonSafely(ed, {
+            type: 'tocBlock',
+            attrs: { blockId: generateShortId('blk') },
+          })
         },
       },
       {
@@ -389,38 +491,44 @@ export function SlashCommandMenu({ editor }: SlashCommandMenuProps) {
         keywords: ['subpage', 'page', 'child', 'ziyemian', '子页面'],
         icon: <FilePlus2 className="h-4 w-4" />,
         action: async (ed) => {
+          const originPageId = pageIdRef.current
+          const targetPos = ed.state.selection.from
           if (ctx.onCreateSubpage) {
             try {
               const page = await ctx.onCreateSubpage('新建子页面')
-              ed.chain()
-                .focus()
-                .insertContent({
+              if (ed.isDestroyed || pageIdRef.current !== originPageId) return
+              insertBlockJsonSafely(
+                ed,
+                {
                   type: 'subpageLink',
                   attrs: {
                     blockId: generateShortId('blk'),
                     targetPageId: page.id,
                     targetPageName: page.name,
                   },
-                })
-                .run()
+                },
+                targetPos
+              )
               ctx.onNotify?.(`已创建子页面「${page.name}」`, 'success')
               return
             } catch (err) {
               ctx.onNotify?.(`创建子页面失败：${err instanceof Error ? err.message : String(err)}`, 'error')
             }
           }
+          if (ed.isDestroyed || pageIdRef.current !== originPageId) return
           const fallback = ctx.allPages.find((p) => p.id !== ctx.pageId && p.deleted_at === null)
-          ed.chain()
-            .focus()
-            .insertContent({
+          insertBlockJsonSafely(
+            ed,
+            {
               type: 'subpageLink',
               attrs: {
                 blockId: generateShortId('blk'),
                 targetPageId: fallback?.id ?? '',
                 targetPageName: fallback?.name ?? '选择目标页面',
               },
-            })
-            .run()
+            },
+            targetPos
+          )
         },
       },
       {
@@ -432,21 +540,18 @@ export function SlashCommandMenu({ editor }: SlashCommandMenuProps) {
         icon: <Link2 className="h-4 w-4" />,
         action: (ed) => {
           const target = ctx.allPages.find((p) => p.id !== ctx.pageId && p.deleted_at === null)
-          ed.chain()
-            .focus()
-            .insertContent({
-              type: 'subpageLink',
-              attrs: {
-                blockId: generateShortId('blk'),
-                targetPageId: target?.id ?? '',
-                targetPageName: target?.name ?? '点击选择关联页面',
-              },
-            })
-            .run()
+          insertBlockJsonSafely(ed, {
+            type: 'subpageLink',
+            attrs: {
+              blockId: generateShortId('blk'),
+              targetPageId: target?.id ?? '',
+              targetPageName: target?.name ?? '点击选择关联页面',
+            },
+          })
         },
       },
     ],
-    [ctx]
+    [ctx, insertBlockJsonSafely]
   )
 
   const filtered = useMemo(() => {
@@ -480,11 +585,29 @@ export function SlashCommandMenu({ editor }: SlashCommandMenuProps) {
     [editor, slash.range]
   )
 
+  const computeCoords = useCallback(
+    (fromPos: number, measuredHeight?: number) => {
+      const coords = editor.view.coordsAtPos(fromPos)
+      const menuW = 316
+      const menuH = measuredHeight ?? (menuRef.current?.offsetHeight || Math.min(365, 48 + filtered.length * 46))
+      const x = Math.max(12, Math.min(window.innerWidth - menuW - 12, coords.left))
+      const fitsBelow = coords.bottom + 8 + menuH <= window.innerHeight - 12
+      const y = fitsBelow
+        ? coords.bottom + 8
+        : Math.max(12, Math.min(window.innerHeight - menuH - 12, coords.top - menuH - 8))
+      return { x, y }
+    },
+    [editor, filtered.length]
+  )
+
   // Detect `/` trigger on selection/transaction updates
   useEffect(() => {
     const updateSlash = () => {
       if (!editor.isEditable || !editor.isFocused) {
         setSlash((prev) => (prev.open ? { ...prev, open: false } : prev))
+        return
+      }
+      if (editor.view.composing) {
         return
       }
       const { state } = editor
@@ -494,13 +617,18 @@ export function SlashCommandMenu({ editor }: SlashCommandMenuProps) {
         return
       }
       const $from = selection.$from
-      if ($from.parent.type.name === 'codeBlock') {
+      if (
+        $from.parent.type.name === 'codeBlock' ||
+        $from.marks().some((m) => m.type.name === 'code')
+      ) {
         setSlash((prev) => (prev.open ? { ...prev, open: false } : prev))
         return
       }
       const textBefore = $from.parent.textBetween(0, $from.parentOffset, undefined, '\ufffc')
       const match = textBefore.match(/(?:^|\s)\/([^\s/]{0,24})$/)
       if (!match) {
+        dismissedAnchorRef.current = null
+        anchorFromRef.current = null
         setSlash((prev) => (prev.open ? { ...prev, open: false } : prev))
         return
       }
@@ -512,13 +640,16 @@ export function SlashCommandMenu({ editor }: SlashCommandMenuProps) {
       const to = selection.from
       const query = match[1] ?? ''
 
+      const dismissed = dismissedAnchorRef.current
+      if (dismissed && dismissed.parentStart === $from.start() && dismissed.from === from) {
+        setSlash((prev) => (prev.open ? { ...prev, open: false } : prev))
+        return
+      }
+      dismissedAnchorRef.current = null
+      anchorFromRef.current = from
+
       try {
-        const coords = editor.view.coordsAtPos(from)
-        const menuH = 340
-        const menuW = 300
-        const x = Math.max(12, Math.min(window.innerWidth - menuW - 12, coords.left))
-        const fitsBelow = coords.bottom + 8 + menuH < window.innerHeight
-        const y = fitsBelow ? coords.bottom + 6 : Math.max(12, coords.top - menuH - 6)
+        const { x, y } = computeCoords(from)
         setSlash({ open: true, query, range: { from, to }, x, y })
       } catch {
         setSlash((prev) => (prev.open ? { ...prev, open: false } : prev))
@@ -531,7 +662,35 @@ export function SlashCommandMenu({ editor }: SlashCommandMenuProps) {
       editor.off('update', updateSlash)
       editor.off('selectionUpdate', updateSlash)
     }
-  }, [editor])
+  }, [editor, computeCoords])
+
+  // Re-clamp menu vertically after render & track scroll/resize so it never overlaps `/query` or clips
+  useEffect(() => {
+    if (!slash.open) return
+    const syncPosition = () => {
+      const from = anchorFromRef.current
+      if (from === null || editor.isDestroyed) return
+      try {
+        const measuredH = menuRef.current?.getBoundingClientRect().height
+        const { x, y } = computeCoords(from, measuredH)
+        setSlash((prev) =>
+          prev.open && (Math.abs(prev.x - x) > 0.5 || Math.abs(prev.y - y) > 0.5)
+            ? { ...prev, x, y }
+            : prev
+        )
+      } catch {
+        // ignore if doc shrank
+      }
+    }
+    const raf = requestAnimationFrame(syncPosition)
+    window.addEventListener('scroll', syncPosition, true)
+    window.addEventListener('resize', syncPosition)
+    return () => {
+      cancelAnimationFrame(raf)
+      window.removeEventListener('scroll', syncPosition, true)
+      window.removeEventListener('resize', syncPosition)
+    }
+  }, [slash.open, slash.query, filtered.length, editor, computeCoords])
 
   // Keyboard navigation while Slash Menu is open
   useEffect(() => {
@@ -542,10 +701,12 @@ export function SlashCommandMenu({ editor }: SlashCommandMenuProps) {
       if (e.key === 'ArrowDown') {
         e.preventDefault()
         e.stopPropagation()
+        suppressMouseHoverRef.current = true
         setSelectedIndex((i) => (filtered.length > 0 ? (i + 1) % filtered.length : 0))
       } else if (e.key === 'ArrowUp') {
         e.preventDefault()
         e.stopPropagation()
+        suppressMouseHoverRef.current = true
         setSelectedIndex((i) => (filtered.length > 0 ? (i - 1 + filtered.length) % filtered.length : 0))
       } else if (e.key === 'Enter') {
         if (filtered.length > 0) {
@@ -556,6 +717,10 @@ export function SlashCommandMenu({ editor }: SlashCommandMenuProps) {
       } else if (e.key === 'Escape') {
         e.preventDefault()
         e.stopPropagation()
+        const $from = editor.state.selection.$from
+        if (slash.range) {
+          dismissedAnchorRef.current = { parentStart: $from.start(), from: slash.range.from }
+        }
         setSlash((s) => ({ ...s, open: false }))
       }
     }
@@ -572,7 +737,7 @@ export function SlashCommandMenu({ editor }: SlashCommandMenuProps) {
       window.removeEventListener('keydown', onKeyDown, true)
       document.removeEventListener('mousedown', onMouseDown)
     }
-  }, [slash.open, filtered, selectedIndex, executeItem])
+  }, [slash.open, slash.range, editor, filtered, selectedIndex, executeItem])
 
   // Keep active item scrolled into view
   useEffect(() => {
@@ -586,8 +751,11 @@ export function SlashCommandMenu({ editor }: SlashCommandMenuProps) {
   return (
     <div
       ref={menuRef}
-      style={{ position: 'fixed', left: `${slash.x}px`, top: `${slash.y}px`, zIndex: 60 }}
+      style={{ position: 'fixed', left: `${slash.x}px`, top: `${slash.y}px`, zIndex: 40 }}
       onMouseDown={(e) => e.preventDefault()}
+      onMouseMove={() => {
+        suppressMouseHoverRef.current = false
+      }}
     >
       <FloatingGlassSurface
         enabled={ctx.config.appearance.liquid_glass_enabled}
@@ -618,7 +786,11 @@ export function SlashCommandMenu({ editor }: SlashCommandMenuProps) {
                   <button
                     type="button"
                     data-slash-idx={idx}
-                    onMouseEnter={() => setSelectedIndex(idx)}
+                    onMouseEnter={() => {
+                      if (!suppressMouseHoverRef.current) {
+                        setSelectedIndex(idx)
+                      }
+                    }}
                     onClick={() => executeItem(item)}
                     className={`flex w-full cursor-pointer items-center gap-2.5 rounded-xl px-2.5 py-1.5 text-left transition-colors ${
                       isSelected

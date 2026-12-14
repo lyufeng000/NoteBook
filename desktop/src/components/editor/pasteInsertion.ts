@@ -11,15 +11,37 @@ import { TextSelection, type EditorState, type Transaction } from '@tiptap/pm/st
  */
 export function insertPastedBlockNodes(
   state: EditorState,
-  blockNodes: ProseMirrorNode[]
+  blockNodes: ProseMirrorNode[],
+  targetPos?: number
 ): Transaction {
-  let tr = state.tr
+  const tr = state.tr
   if (blockNodes.length === 0) return tr
 
-  const { $from } = state.selection
+  // When pasting a single paragraph into an existing non-empty textblock (including toggleSummary),
+  // insert its inline content directly so we never split sentences into 3 paragraphs or eject inline pastes.
+  if (
+    targetPos === undefined &&
+    blockNodes.length === 1 &&
+    blockNodes[0].type.name === 'paragraph' &&
+    state.selection.$from.parent.isTextblock &&
+    state.selection.$from.parent.content.size > 0
+  ) {
+    tr.deleteSelection()
+    const inlineFrag = blockNodes[0].content
+    if (inlineFrag.size > 0) {
+      tr.insert(tr.selection.from, inlineFrag)
+    }
+    return tr
+  }
+
+  const anchorPos =
+    targetPos !== undefined
+      ? Math.max(0, Math.min(targetPos, state.doc.content.size))
+      : state.selection.from
+  const $anchor = state.doc.resolve(anchorPos)
   let summaryDepth = -1
-  for (let d = $from.depth; d > 0; d--) {
-    if ($from.node(d).type.name === 'toggleSummary') {
+  for (let d = $anchor.depth; d > 0; d--) {
+    if ($anchor.node(d).type.name === 'toggleSummary') {
       summaryDepth = d
       break
     }
@@ -27,10 +49,10 @@ export function insertPastedBlockNodes(
 
   if (summaryDepth > 1) {
     const toggleDepth = summaryDepth - 1
-    const toggleNode = $from.node(toggleDepth)
+    const toggleNode = $anchor.node(toggleDepth)
     if (toggleNode.type.name === 'toggleHeading' || toggleNode.type.name === 'toggleBlock') {
-      const toggleEnd = $from.after(toggleDepth)
-      if (!state.selection.empty) tr.deleteSelection()
+      const toggleEnd = $anchor.after(toggleDepth)
+      if (targetPos === undefined && !state.selection.empty) tr.deleteSelection()
       // `toggleEnd` is exclusive; mapping with positive bias stays after the (possibly shortened) toggle.
       const insertAt = tr.mapping.map(toggleEnd, 1)
       const $insert = tr.doc.resolve(insertAt)
@@ -46,11 +68,16 @@ export function insertPastedBlockNodes(
     }
   }
 
-  tr.deleteSelection()
-  const insertAt = tr.selection.from
+  if (targetPos === undefined) {
+    tr.deleteSelection()
+  }
+  const insertAt =
+    targetPos !== undefined
+      ? Math.max(0, Math.min(targetPos, tr.doc.content.size))
+      : tr.selection.from
   const $ins = tr.doc.resolve(insertAt)
   // If inside an empty paragraph, replace that paragraph cleanly with the pasted blocks.
-  if ($ins.parent.type.name === 'paragraph' && $ins.parent.content.size === 0) {
+  if (targetPos === undefined && $ins.parent.type.name === 'paragraph' && $ins.parent.content.size === 0) {
     tr.replaceWith($ins.before(), $ins.after(), blockNodes)
   } else {
     tr.insert(insertAt, blockNodes)

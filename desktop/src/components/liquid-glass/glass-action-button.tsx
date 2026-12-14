@@ -254,8 +254,12 @@ export function GlassActionButton({
     setState('pending')
     // (An action that throws at once fails as one whose promise rejects does.)
     const work = new Promise<unknown>((done) => done(onAction()))
-    const land = () => {
+    const land = (res?: unknown) => {
       if (!current()) return
+      if ((res as { __nbCancelled?: boolean } | null | undefined)?.__nbCancelled) {
+        setState('idle')
+        return
+      }
       setState('success')
       setLanded((n) => n + 1)
     }

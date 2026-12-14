@@ -16,31 +16,39 @@ if (-not (Test-Path $cliManifest)) {
 }
 
 function Find-VcVars64 {
-    $pf86 = ${env:ProgramFiles(x86)}
-    if (-not $pf86) { return $null }
-
-    $vswhere = Join-Path $pf86 'Microsoft Visual Studio\Installer\vswhere.exe'
-    if (Test-Path $vswhere) {
-        $installPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath 2>$null
-        if ($installPath) {
-            $candidate = Join-Path $installPath 'VC\Auxiliary\Build\vcvars64.bat'
-            if (Test-Path $candidate) { return $candidate }
+    $roots = @(${env:ProgramFiles(x86)}, $env:ProgramFiles) | Where-Object { $_ -and (Test-Path $_) }
+    foreach ($root in $roots) {
+        $vswhere = Join-Path $root 'Microsoft Visual Studio\Installer\vswhere.exe'
+        if (Test-Path $vswhere) {
+            $installPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath 2>$null
+            if ($installPath) {
+                $candidate = Join-Path $installPath 'VC\Auxiliary\Build\vcvars64.bat'
+                if (Test-Path $candidate) { return $candidate }
+            }
         }
     }
 
-    foreach ($edition in @('BuildTools', 'Enterprise', 'Professional', 'Community')) {
-        $candidate = Join-Path $pf86 "Microsoft Visual Studio\2022\$edition\VC\Auxiliary\Build\vcvars64.bat"
-        if (Test-Path $candidate) { return $candidate }
+    foreach ($root in $roots) {
+        foreach ($year in @('2022', '2019')) {
+            foreach ($edition in @('BuildTools', 'Enterprise', 'Professional', 'Community')) {
+                $candidate = Join-Path $root "Microsoft Visual Studio\$year\$edition\VC\Auxiliary\Build\vcvars64.bat"
+                if (Test-Path $candidate) { return $candidate }
+            }
+        }
     }
     return $null
 }
 
-$nbSrc = Join-Path $repoRoot "target\$profile\nb.exe"
+$targetRoot = if (-not [string]::IsNullOrWhiteSpace($env:CARGO_TARGET_DIR)) { $env:CARGO_TARGET_DIR } else { Join-Path $repoRoot 'target' }
+$nbSrc = Join-Path $targetRoot "$profile\nb.exe"
 $skipBuild = ($env:NOTEBOOK_SKIP_BUILD_CLI -eq '1') -and (Test-Path $nbSrc)
 
 if (-not $skipBuild) {
     Write-Host "[stage-sidecars] Building notebook-cli ($profile)..."
-    $vcvars = if (-not (Get-Command link.exe -ErrorAction SilentlyContinue)) { Find-VcVars64 } else { $null }
+    $msvcLink = Get-Command link.exe -All -ErrorAction SilentlyContinue | Where-Object {
+        $_.Source -and $_.Source -notmatch '[\\/]Git[\\/]usr[\\/]bin[\\/]' -and $_.Source -notmatch '[\\/]msys'
+    } | Select-Object -First 1
+    $vcvars = if (-not $msvcLink) { Find-VcVars64 } else { $null }
     if ($vcvars) {
         & cmd.exe /c "`"$vcvars`" >nul && cd /d `"$repoRoot`" && cargo $cargoArgs"
     } else {

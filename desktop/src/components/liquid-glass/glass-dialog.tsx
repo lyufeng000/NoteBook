@@ -33,6 +33,8 @@ export type GlassDialogContentProps = {
   tint?: number
   /** The pane's glass: how much the page is frosted, in px like CSS `blur()` (default 10.25). */
   blur?: number
+  /** Fallback / direct click handler for backdrop surface dismissal. */
+  onBackdropClick?: () => void
 } & Pick<GlassCardProps, 'optics'> &
   Omit<ComponentProps<typeof DialogContent>, 'children' | 'className' | 'render'>
 
@@ -132,7 +134,7 @@ export function GlassDialogTrigger({ children, asChild = false, className, mater
  * 28rem wide at most (20rem for an alert); it is never a scroll box itself (the glass is drawn a little past its
  * edge), so long content scrolls in an element of its own inside (`min-h-0 overflow-y-auto`).
  */
-export function GlassDialogContent({ children, className = '', dim = DIM, tint = TINT, blur = BLUR, optics, inline = false, onKeyDown, ...rest }: GlassDialogContentProps) {
+export function GlassDialogContent({ children, className = '', dim = DIM, tint = TINT, blur = BLUR, optics, inline = false, onBackdropClick, onKeyDown, ...rest }: GlassDialogContentProps) {
   const modal = useContext(Modal)
   const parts = useContext(Parts)
   const { Backdrop: DialogBackdrop, Content: DialogContent } = parts
@@ -149,6 +151,9 @@ export function GlassDialogContent({ children, className = '', dim = DIM, tint =
         <DialogBackdrop
           // The glass pictures the page as it is, not its dim.
           data-glass-skip=""
+          onClick={(e) => {
+            if (e.target === e.currentTarget) onBackdropClick?.()
+          }}
           className={`${place} inset-0 m-0 size-auto border-0 bg-black/(--glass-dialog-dim) p-0 transition-opacity duration-200 ease-out data-[ending-style]:opacity-0 data-[ending-style]:duration-150 data-[starting-style]:opacity-0`}
           style={{ '--glass-dialog-dim': `${Math.min(1, dim) * 100}%` } as CSSProperties}
         />

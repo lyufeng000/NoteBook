@@ -409,7 +409,31 @@ try {
     # 3. Load Visual Studio x64 toolchain environment
     Import-MsvcEnvironment
 
-    # 4. Resolve or sync version
+    # 4. Resolve or sync version (validate clean tree BEFORE -Version modifies manifests)
+    $versionBumpedPaths = @(
+        'Cargo.toml',
+        'Cargo.lock',
+        'desktop/src-tauri/Cargo.toml',
+        'desktop/package.json',
+        'desktop/src-tauri/tauri.conf.json',
+        'desktop/src/lib/ipc.ts',
+        'desktop/src/App.tsx'
+    )
+    if ($Publish -and -not $AllowDirty) {
+        $preGitExe = Resolve-Tool @('git.exe', 'git')
+        if ($preGitExe) {
+            Push-Location $repoRoot
+            try {
+                $preDirty = & $preGitExe status --porcelain
+                if ($LASTEXITCODE -eq 0 -and $preDirty) {
+                    throw 'Git working tree already has uncommitted changes before build. Commit or stash before running -Publish (or pass -AllowDirty).'
+                }
+            } finally {
+                Pop-Location
+            }
+        }
+    }
+
     if (-not [string]::IsNullOrWhiteSpace($Version)) {
         $normalized = $Version.Trim()
         if ($normalized.StartsWith('v') -or $normalized.StartsWith('V')) {
@@ -578,9 +602,15 @@ try {
         if (-not $AllowDirty) {
             Push-Location $repoRoot
             try {
-                $dirty = & $gitExe status --porcelain
+                $dirtyLines = @(& $gitExe status --porcelain)
                 if ($LASTEXITCODE -ne 0) { throw "git status failed with exit code $LASTEXITCODE" }
-                if ($dirty) {
+                if (-not [string]::IsNullOrWhiteSpace($Version)) {
+                    $dirtyLines = @($dirtyLines | Where-Object {
+                        $linePath = ($_.Substring(3).Trim().Trim('"') -replace '\\', '/')
+                        $versionBumpedPaths -notcontains $linePath
+                    })
+                }
+                if ($dirtyLines.Count -gt 0) {
                     throw "Git working tree has uncommitted changes. Commit and push to main before running -Publish (build artifacts are already saved in target/release/release-bundle/$tag/), or pass -AllowDirty to override."
                 }
             } finally {
@@ -603,10 +633,10 @@ try {
             $releaseExists = Test-NativeCommand -Executable $ghExe -Arguments @('release', 'view', $tag, '--repo', $Repo)
 
             if (-not $releaseExists) {
-                Write-Step "Creating GitHub Release $tag and uploading all 5 assets"
+                Write-Step "Creating GitHub Release $tag (binaries first, latest.json uploaded last)"
                 $createArgs = @(
                     'release', 'create', $tag,
-                    $outInstaller, $outSig, $outNb, $outSkill, $outLatest,
+                    $outInstaller, $outSig, $outNb, $outSkill,
                     '--repo', $Repo,
                     '--title', "NoteBook $tag",
                     '--notes-file', $notesTmp
@@ -615,6 +645,11 @@ try {
                     $createArgs += '--prerelease'
                 }
                 Invoke-Checked -Executable $ghExe -Arguments $createArgs
+                Invoke-Checked -Executable $ghExe -Arguments @(
+                    'release', 'upload', $tag,
+                    $outLatest,
+                    '--repo', $Repo, '--clobber'
+                )
             } else {
                 Write-Step "Updating existing GitHub Release $tag assets (--clobber; latest.json uploaded last)"
                 Invoke-Checked -Executable $ghExe -Arguments @(

@@ -24,6 +24,7 @@ struct PendingObsidianAsset {
 struct PreparedObsidianPage {
     md_rel: String,
     base_dir: String,
+    icon: Option<String>,
     blocks: Vec<BlockUpsertInput>,
 }
 
@@ -105,11 +106,23 @@ pub fn import_obsidian(
         )));
     }
 
-    // Detect folder notes (`Folder/Folder.md` or `Folder/index.md`) so they represent their folder cleanly.
+    // Detect folder notes (`Folder/Folder.md`, `Folder/index.md`, or sibling `Folder.md`
+    // produced by NoteBook's own Markdown exporter) so they represent their folder cleanly.
     let mut folder_note_md: HashMap<String, String> = HashMap::new(); // dir_rel -> md_rel
     let mut md_is_folder_note: HashMap<String, String> = HashMap::new(); // md_rel -> dir_rel
+    let mut md_by_lower_stem: HashMap<String, String> = HashMap::new();
+    let mut all_dirs: BTreeSet<String> = BTreeSet::new();
 
     for (rel, _) in &md_files {
+        let stem = strip_md_ext(rel);
+        md_by_lower_stem
+            .entry(stem.to_ascii_lowercase())
+            .or_insert_with(|| rel.clone());
+        let mut cur = parent_dir(rel);
+        while !cur.is_empty() {
+            all_dirs.insert(cur.to_string());
+            cur = parent_dir(cur);
+        }
         if let Some(slash) = rel.rfind('/') {
             let dir = &rel[..slash];
             let file_stem = strip_md_ext(&rel[slash + 1..]);
@@ -124,15 +137,20 @@ pub fn import_obsidian(
         }
     }
 
+    for dir in &all_dirs {
+        if !folder_note_md.contains_key(dir) {
+            if let Some(sibling_md) = md_by_lower_stem.get(&dir.to_ascii_lowercase()) {
+                folder_note_md.insert(dir.clone(), sibling_md.clone());
+                md_is_folder_note.insert(sibling_md.clone(), dir.clone());
+            }
+        }
+    }
+
     // Collect every folder without a folder note so we create hierarchy container pages.
     let mut synthetic_dirs: BTreeSet<String> = BTreeSet::new();
-    for (rel, _) in &md_files {
-        let mut cur = parent_dir(rel);
-        while !cur.is_empty() {
-            if !folder_note_md.contains_key(cur) {
-                synthetic_dirs.insert(cur.to_string());
-            }
-            cur = parent_dir(cur);
+    for dir in all_dirs {
+        if !folder_note_md.contains_key(&dir) {
+            synthetic_dirs.insert(dir);
         }
     }
 
@@ -199,8 +217,9 @@ pub fn import_obsidian(
         })?;
         let base_dir = parent_dir(md_rel).to_string();
         let mut resolver = |raw_href: &str| -> Option<String> {
-            let decoded = percent_decode_path(raw_href);
-            let cleaned = decoded.split('#').next().unwrap_or(&decoded).trim();
+            let no_frag = raw_href.split('#').next().unwrap_or(raw_href);
+            let decoded = percent_decode_path(no_frag);
+            let cleaned = decoded.trim();
             let candidate_rel = resolve_relative_posix(&base_dir, cleaned);
             let file_path = asset_by_rel
                 .get(&candidate_rel.to_ascii_lowercase())
@@ -229,9 +248,15 @@ pub fn import_obsidian(
         prepared_pages.push(PreparedObsidianPage {
             md_rel: md_rel.clone(),
             base_dir,
+            icon: parsed.frontmatter.icon,
             blocks: parsed.blocks,
         });
     }
+
+    let md_icon_map: HashMap<String, Option<String>> = prepared_pages
+        .iter()
+        .map(|p| (p.md_rel.clone(), p.icon.clone()))
+        .collect();
 
     let mut rollback = ImportRollback::default();
     let write_result: CoreResult<ImportResult> = (|| {
@@ -264,12 +289,18 @@ pub fn import_obsidian(
                 node.title.clone()
             };
 
+            let page_icon = node
+                .md_rel
+                .as_ref()
+                .and_then(|m| md_icon_map.get(m))
+                .cloned()
+                .flatten();
             let page = store.create_page(CreatePageInput {
                 name: title,
                 group_id: target_group_id.clone(),
                 parent_id: parent_page_id.clone(),
                 sort_order: None,
-                icon: None,
+                icon: page_icon,
                 full_width: Some(store.config().appearance.default_full_width),
             })?;
             rollback.record_page(&page.id);

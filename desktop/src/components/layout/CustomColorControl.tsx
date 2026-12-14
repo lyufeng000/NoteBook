@@ -36,10 +36,8 @@ export function CustomColorControl({
 
   useEffect(() => {
     const next = extractHexFromCssColor(value)
-    if (next) {
-      setDraft(next)
-    }
-  }, [value])
+    setDraft(next ?? normalizeHexColor(defaultHex) ?? '#2563eb')
+  }, [value, defaultHex])
 
   useEffect(() => {
     setRecentColors(loadRecentColors(bucket))
@@ -88,9 +86,13 @@ export function CustomColorControl({
               }
             }}
             onBlur={(e) => {
-              if (!liveApply) return
               const hex = normalizeHexColor(e.target.value)
-              if (hex) setRecentColors(pushRecentColor(bucket, hex))
+              if (hex) {
+                setRecentColors(pushRecentColor(bucket, hex))
+                if (!liveApply && hex !== extractHexFromCssColor(value)) {
+                  onApply(hex)
+                }
+              }
             }}
             className="absolute inset-0 h-full w-full cursor-pointer opacity-0"
           />

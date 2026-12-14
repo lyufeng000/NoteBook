@@ -118,9 +118,11 @@
   body,
   #root {
     height: 100%;
+    max-width: 100vw;
     margin: 0;
     padding: 0;
     overflow: hidden;
+    overflow-x: hidden;
     background-color: var(--nb-bg);
     color: var(--nb-text);
     font-family: var(--nb-font-body);
@@ -223,10 +225,10 @@ html[data-nb-glass='off'] .nb-glass-active {
     0 14px 36px rgba(0, 0, 0, 0.45);
 }
 
-/* Reduced motion override from Settings */
-.nb-reduced-motion *,
-.nb-reduced-motion *::before,
-.nb-reduced-motion *::after {
+/* Reduced motion override from Settings (preserve [data-glass-hold] close timers for GlassPopup) */
+.nb-reduced-motion *:not([data-glass-hold]),
+.nb-reduced-motion *:not([data-glass-hold])::before,
+.nb-reduced-motion *:not([data-glass-hold])::after {
   animation-duration: 0.01ms !important;
   animation-iteration-count: 1 !important;
   transition-duration: 0.01ms !important;

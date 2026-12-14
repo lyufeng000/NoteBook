@@ -28,14 +28,20 @@ function CalloutNodeView({ node, updateAttributes, editor }: NodeViewProps) {
       setCoords(null)
       return
     }
-    const rect = triggerRef.current?.getBoundingClientRect()
-    if (rect) {
+    const updateCoords = () => {
+      const rect = triggerRef.current?.getBoundingClientRect()
+      if (!rect) return
       const w = 260
-      const h = 290
+      const h = popoverRef.current?.offsetHeight || 290
       const x = Math.max(12, Math.min(window.innerWidth - w - 12, rect.left))
-      const y = rect.bottom + 8 + h < window.innerHeight ? rect.bottom + 8 : Math.max(12, rect.top - h)
+      const y =
+        rect.bottom + 8 + h < window.innerHeight
+          ? rect.bottom + 8
+          : Math.max(12, rect.top - h - 8)
       setCoords({ x, y })
     }
+    updateCoords()
+    const raf = requestAnimationFrame(updateCoords)
     const handlePointerDown = (e: MouseEvent) => {
       const target = e.target as globalThis.Node
       if (
@@ -46,8 +52,20 @@ function CalloutNodeView({ node, updateAttributes, editor }: NodeViewProps) {
         setPickerOpen(false)
       }
     }
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setPickerOpen(false)
+    }
     document.addEventListener('mousedown', handlePointerDown)
-    return () => document.removeEventListener('mousedown', handlePointerDown)
+    window.addEventListener('keydown', handleKeyDown)
+    window.addEventListener('scroll', updateCoords, true)
+    window.addEventListener('resize', updateCoords)
+    return () => {
+      cancelAnimationFrame(raf)
+      document.removeEventListener('mousedown', handlePointerDown)
+      window.removeEventListener('keydown', handleKeyDown)
+      window.removeEventListener('scroll', updateCoords, true)
+      window.removeEventListener('resize', updateCoords)
+    }
   }, [pickerOpen])
 
   return (
@@ -78,7 +96,7 @@ function CalloutNodeView({ node, updateAttributes, editor }: NodeViewProps) {
           createPortal(
             <div
               ref={popoverRef}
-              style={{ position: 'fixed', left: `${coords.x}px`, top: `${coords.y}px`, zIndex: 70 }}
+              style={{ position: 'fixed', left: `${coords.x}px`, top: `${coords.y}px`, zIndex: 40 }}
               onMouseDown={(e) => e.stopPropagation()}
             >
               <FloatingGlassSurface
@@ -202,7 +220,7 @@ export const CalloutBlock = Node.create({
         if ($from.parentOffset !== 0) return false
         for (let d = $from.depth; d > 0; d--) {
           if ($from.node(d).type.name === 'callout') {
-            if ($from.index(d) === 0 && $from.parent.textContent.length === 0) {
+            if ($from.index(d) === 0 && $from.parent.content.size === 0) {
               return editor.commands.lift('callout')
             }
             break

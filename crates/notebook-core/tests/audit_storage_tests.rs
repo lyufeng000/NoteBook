@@ -814,3 +814,147 @@ fn repo_level_gc_helper_is_reachable_for_embedded_callers() {
     assert_eq!(gc.deleted_assets, 1);
     assert!(get_asset(conn, &meta.hash).is_err());
 }
+
+#[test]
+fn reopen_existing_nb_does_not_bump_data_version_and_rejects_foreign_sqlite() {
+    let dir = tempdir().unwrap();
+    let nb_path = dir.path().join("stable.nb");
+    {
+        let mut store = NotebookStore::open_file(&nb_path, None).unwrap();
+        let g = new_group(&mut store, "G");
+        new_page(&mut store, &g, "P", None);
+    }
+
+    let watcher = NotebookStore::open_file(&nb_path, None).unwrap();
+    let v_before = watcher.db().data_version().unwrap();
+    let second = NotebookStore::open_file(&nb_path, None).unwrap();
+    let v_after = watcher.db().data_version().unwrap();
+    assert_eq!(v_before, v_after, "reopening an up-to-date .nb must not run a write tx");
+    drop(second);
+
+    let foreign = dir.path().join("foreign.sqlite");
+    {
+        let conn = rusqlite::Connection::open(&foreign).unwrap();
+        conn.execute("CREATE TABLE unrelated (id INTEGER PRIMARY KEY)", [])
+            .unwrap();
+    }
+    let err = NotebookStore::open_file(&foreign, None).err().unwrap();
+    assert!(matches!(err, notebook_core::CoreError::Validation(_)));
+}
+
+#[test]
+fn extract_plain_text_preserves_inline_word_and_search_handles_nul_and_sigma() {
+    let content = r#"[{"type":"text","text":"bo"},{"type":"text","text":"ld","marks":[{"type":"bold"}]},{"type":"subpageLink","attrs":{"target_page_name":"AlphaChild"}}]"#;
+    let plain = notebook_core::extract_plain_text("paragraph", "{}", content);
+    assert!(plain.contains("bold"), "expected inline text concatenation: {plain}");
+    assert!(plain.contains("AlphaChild"), "expected subpage link name: {plain}");
+
+    let mut store = NotebookStore::open_in_memory().unwrap();
+    let g = new_group(&mut store, "Tech/Ops");
+    let p = new_page(&mut store, &g, "CI/CD", None);
+    store
+        .save_page_blocks(SavePageBlocksInput {
+            page_id: p.id.clone(),
+            expected_version: p.version,
+            source: SnapshotSource::Manual,
+            snapshot_note: None,
+            force_snapshot: None,
+            blocks: vec![BlockUpsertInput {
+                id: Some("bk_sigma".into()),
+                parent_block_id: None,
+                block_type: "paragraph".into(),
+                sort_order: 1000.0,
+                props_json: "{}".into(),
+                content_json: serde_json::json!([{"type":"text","text":"prefix lots of padding words before the actual end term λόγος and Σ"}]).to_string(),
+                plain_text: None,
+            }],
+        })
+        .unwrap();
+
+    // Slash in page/group name resolves via name and Group/Name.
+    assert_eq!(store.resolve_page("CI/CD").unwrap().id, p.id);
+    assert_eq!(store.resolve_page("Tech/Ops/CI/CD").unwrap().id, p.id);
+
+    // NUL byte doesn't error FTS5.
+    let nul_hits = store.search_global("padded\0term", SearchOptions::default()).unwrap();
+    assert!(nul_hits.is_empty());
+
+    // Multi-term query with Greek final sigma matches normal/capital sigma.
+    let hits = store.search_global("CI/CD Σ", SearchOptions::default()).unwrap();
+    assert!(hits.iter().any(|h| h.page_id == p.id));
+
+    // Greek final sigma matches normal/capital sigma in search_in_page.
+    let in_page = store.search_in_page(&p.id, "λόγοσ", false).unwrap();
+    assert_eq!(in_page.total_matches, 1);
+}
+
+#[test]
+fn rollback_protects_oldest_target_and_sort_only_update_keeps_plain_text() {
+    let mut store = NotebookStore::open_in_memory().unwrap();
+    let g = new_group(&mut store, "G");
+    let p = new_page(&mut store, &g, "P", None);
+    store
+        .save_page_blocks(SavePageBlocksInput {
+            page_id: p.id.clone(),
+            expected_version: 1,
+            source: SnapshotSource::Manual,
+            snapshot_note: None,
+            force_snapshot: None,
+            blocks: vec![BlockUpsertInput {
+                id: Some("bk_orig".into()),
+                parent_block_id: None,
+                block_type: "paragraph".into(),
+                sort_order: 1000.0,
+                props_json: "{}".into(),
+                content_json: r#"[{"type":"text","text":"v1"}]"#.into(),
+                plain_text: Some("custom_searchable_alias".into()),
+            }],
+        })
+        .unwrap();
+    let snap1 = store
+        .create_snapshot(&p.id, SnapshotSource::Manual, None)
+        .unwrap();
+    let snap2 = store
+        .create_snapshot(&p.id, SnapshotSource::Manual, None)
+        .unwrap();
+
+    // Roll back to oldest snapshot with max_keep = 2: both backup and snap1 survive.
+    let mut cfg = store.config().clone();
+    cfg.advanced.snapshot_max_per_page = 2;
+    store.set_config_in_memory(cfg);
+    let rb = store.rollback_snapshot(&p.id, &snap1.id).unwrap();
+    let snaps = store.list_snapshots(&p.id).unwrap();
+    let snap_ids: HashSet<String> = snaps.into_iter().map(|s| s.id).collect();
+    assert!(snap_ids.contains(&rb.backup_snapshot_id));
+    assert!(snap_ids.contains(&snap1.id));
+    let _ = snap2;
+
+    // Sort-only update preserves custom plain_text.
+    let mut blocks = store.get_page_blocks(&p.id).unwrap();
+    let ver = store.get_page(&p.id).unwrap().version;
+    let res = store
+        .update_block(notebook_core::UpdateBlockInput {
+            page_id: p.id.clone(),
+            block_id: blocks.remove(0).id,
+            expected_version: ver,
+            block_type: None,
+            sort_order: Some(2000.0),
+            props_json: None,
+            content_json: None,
+            plain_text: None,
+            source: SnapshotSource::Manual,
+            snapshot_note: None,
+        })
+        .unwrap();
+    assert_eq!(res.block.unwrap().plain_text, "custom_searchable_alias");
+
+    // Sort midpoint overflow & NaN config sanitize check.
+    let mid = notebook_core::id::midpoint_sort_order(Some(f64::MAX * 0.75), Some(f64::MAX));
+    assert!(mid.is_finite());
+    let mut bad_cfg = AppConfig::default();
+    bad_cfg.appearance.math_scale = f64::NAN;
+    bad_cfg.advanced.html_default_aspect_ratio = "invalid".into();
+    bad_cfg.sanitize();
+    assert!(bad_cfg.appearance.math_scale.is_finite());
+    assert_eq!(bad_cfg.advanced.html_default_aspect_ratio, "16:9");
+}

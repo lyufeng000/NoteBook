@@ -200,6 +200,8 @@ export interface TrashItem {
   parent_id: string | null
   deleted_at: number
   expires_at: number
+  child_page_count?: number
+  icon?: string | null
 }
 
 export interface AssetUploadResult {
@@ -330,9 +332,13 @@ export interface AdvancedConfig {
   manual_snapshot_interval_sec: number
   trash_retention_days: number
   html_default_aspect_ratio: string
+  html_default_width_pct: number
+  html_default_height_mode: HtmlHeightMode
+  html_default_viewport_height_pct: number
   html_allow_external_cdn: boolean
   cli_prewrite_snapshot: boolean
   hot_reload_enabled: boolean
+  auto_gc_on_empty_trash: boolean
 }
 
 export interface BlockColorsConfig {
@@ -404,9 +410,13 @@ export const DEFAULT_APP_CONFIG: AppConfig = {
     manual_snapshot_interval_sec: 600,
     trash_retention_days: 30,
     html_default_aspect_ratio: '16:9',
+    html_default_width_pct: 100,
+    html_default_height_mode: 'aspect_ratio',
+    html_default_viewport_height_pct: 65,
     html_allow_external_cdn: false,
     cli_prewrite_snapshot: true,
     hot_reload_enabled: true,
+    auto_gc_on_empty_trash: true,
   },
 }
 
@@ -419,7 +429,7 @@ export type NotifyVariant = 'info' | 'success' | 'warning' | 'error'
 export interface NoteEditorHandle {
   expandAll: () => void
   collapseAll: () => void
-  expandPathToBlock: (blockId: string) => Promise<void> | void
+  expandPathToBlock: (blockId: string, knownAncestors?: string[]) => Promise<void> | void
   scrollToBlock: (
     blockId: string,
     options?: { highlight?: boolean; query?: string; matchIndexInBlock?: number }
@@ -429,6 +439,10 @@ export interface NoteEditorHandle {
   focusOrAppendTrailingParagraph: () => void
   /** Flush every pending editor save. Resolves true only when the document is clean on disk. */
   flushSave: () => Promise<boolean>
+  /** Discard local conflicting edits and reload latest disk blocks into editor without polluting undo. */
+  reloadFromDisk: (blocks?: Block[], version?: number) => void
+  /** Force overwrite remote version with current local editor content. */
+  forceOverwrite: (latestVersion: number) => Promise<boolean>
 }
 
 export interface NoteEditorProps {
@@ -442,6 +456,8 @@ export interface NoteEditorProps {
   onSaveBlocks: (pageId: string, blocks: Block[], expectedVersion: number) => Promise<SaveBlocksResult>
   /** Called after a successful save is acknowledged for the page still owned by this editor. */
   onSaved?: (pageId: string, version: number) => void
+  /** Called when editor enters or leaves external conflict state. */
+  onConflictChange?: (inConflict: boolean) => void
   onLoadChildBlocks: (parentBlockId: string) => Promise<Block[]>
   onUploadAsset: (file: File) => Promise<AssetUploadResult>
   onGenerateHtmlTemplate: (req: HtmlTemplateRequest) => Promise<string>
