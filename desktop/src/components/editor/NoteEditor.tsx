@@ -68,6 +68,7 @@ import {
   refreshSmoothCaret,
   smoothCaretRuntimeConfig,
 } from './extensions/smoothCaret'
+import { BlockGapClickExtension } from './extensions/blockGapClick'
 import {
   FindHighlightExtension,
   setFindHighlightState,
@@ -261,6 +262,7 @@ export const NoteEditor = forwardRef<NoteEditorHandle, NoteEditorProps>(function
         includeChildren: true,
       }),
       SmoothCaretExtension,
+      BlockGapClickExtension,
       FindHighlightExtension,
     ],
     content: initialDoc,
