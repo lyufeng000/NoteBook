@@ -13,6 +13,7 @@ use rusqlite::{params, Connection};
 use serde_json::Value;
 
 use crate::error::CoreResult;
+use crate::models::{Block, Page};
 
 /// Extract searchable plain text from `content_json` and `props_json`.
 pub fn extract_plain_text(block_type: &str, props_json: &str, content_json: &str) -> String {
@@ -200,6 +201,93 @@ pub fn is_block_collapsed(props_json: &str) -> bool {
         .ok()
         .and_then(|v| v.get("collapsed").and_then(Value::as_bool))
         .unwrap_or(false)
+}
+
+/// Extract a normalized lowercase hash from an explicit `nb-asset://` URL
+/// (e.g. `nb-asset://<64-hex>` or `nb-asset://localhost/<64-hex>?v=1`).
+pub fn extract_nb_asset_url_hash(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let prefix = trimmed.get(..11)?;
+    if !prefix.eq_ignore_ascii_case("nb-asset://") {
+        return None;
+    }
+    let rest = &trimmed[11..];
+    let clean = rest
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(rest)
+        .trim_matches('/');
+    if clean.is_empty() {
+        return None;
+    }
+    // Support both `nb-asset://<hash>` and `nb-asset://localhost/<hash>`.
+    let candidate = clean.rsplit('/').next().unwrap_or(clean).trim();
+    if candidate.is_empty() {
+        return None;
+    }
+    Some(candidate.to_ascii_lowercase())
+}
+
+/// Extract explicit asset hash references from a single block (`block_type == "image"` only).
+/// Never scans arbitrary text/paragraph/code content.
+pub fn collect_explicit_block_asset_hashes(
+    block_type: &str,
+    props_json: &str,
+    out: &mut HashSet<String>,
+) {
+    if block_type != "image" {
+        return;
+    }
+    let Ok(props) = serde_json::from_str::<Value>(props_json) else {
+        return;
+    };
+    let Some(obj) = props.as_object() else {
+        return;
+    };
+    for key in ["asset_hash", "assetHash"] {
+        if let Some(raw) = obj.get(key).and_then(Value::as_str) {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                if let Some(h) = extract_nb_asset_url_hash(trimmed) {
+                    out.insert(h);
+                } else {
+                    out.insert(trimmed.to_ascii_lowercase());
+                }
+            }
+        }
+    }
+    for key in ["src", "url"] {
+        if let Some(raw) = obj.get(key).and_then(Value::as_str) {
+            if let Some(h) = extract_nb_asset_url_hash(raw) {
+                out.insert(h);
+            }
+        }
+    }
+}
+
+/// Collect explicitly referenced asset hashes for export (`.nb`, Markdown, HTML).
+///
+/// Unlike GC's conservative text-wide `extract_sha256_hashes`, export only reads structured
+/// media references:
+/// - `block_type == "image"`: `props_json.asset_hash`, `props_json.assetHash`, or `nb-asset://`
+///   URLs in `props_json.src` / `props_json.url`
+/// - `page.icon`: explicit `nb-asset://` URLs (regular emoji and HTTP(S) icons are ignored)
+pub fn collect_explicit_asset_hashes_for_export(
+    pages: &[Page],
+    blocks: &[Block],
+) -> HashSet<String> {
+    let mut hashes = HashSet::new();
+    for page in pages {
+        if let Some(ref icon) = page.icon {
+            if let Some(h) = extract_nb_asset_url_hash(icon) {
+                hashes.insert(h);
+            }
+        }
+    }
+    for block in blocks {
+        collect_explicit_block_asset_hashes(&block.block_type, &block.props_json, &mut hashes);
+    }
+    hashes
 }
 
 /// Extract all 64-character hex substrings (SHA-256 hashes) from arbitrary text/JSON.

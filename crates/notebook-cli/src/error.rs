@@ -61,7 +61,7 @@ impl CliError {
                 | CoreError::SnapshotNotFound { .. } => EXIT_NOT_FOUND,
                 CoreError::AmbiguousPage { .. } => EXIT_AMBIGUOUS,
                 CoreError::VersionConflict { .. } => EXIT_VERSION_CONFLICT,
-                CoreError::Validation(_) => EXIT_VALIDATION,
+                CoreError::Validation(_) | CoreError::FileConflict { .. } => EXIT_VALIDATION,
                 CoreError::Config(_) => EXIT_CONFIG,
                 _ => EXIT_GENERAL,
             },
@@ -119,6 +119,17 @@ impl CliError {
                     "Error [VERSION_CONFLICT]: page '{}' expected version {}, actual version {}. Re-read the page and retry.",
                     page_id, expected_version, actual_version
                 )
+            }
+            CliError::Core(CoreError::FileConflict { message, conflicts }) => {
+                let mut out = format!("Error [FILE_CONFLICT]: {message}");
+                if !conflicts.is_empty() {
+                    out.push('\n');
+                    for c in conflicts {
+                        out.push_str(&format!("  - {c}\n"));
+                    }
+                    out = out.trim_end().to_string();
+                }
+                out
             }
             _ => {
                 let payload = self.to_payload();

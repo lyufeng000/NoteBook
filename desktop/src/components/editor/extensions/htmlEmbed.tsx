@@ -15,6 +15,7 @@ import {
   Trash2,
   Unlock,
 } from 'lucide-react'
+import { isTauriEnv, notebookApi } from '@/lib/ipc'
 import type {
   HtmlEmbedProps,
   HtmlEmbedViewMode,
@@ -96,6 +97,8 @@ function HtmlEmbedNodeView({ node, updateAttributes, editor, selected, deleteNod
   const [copied, setCopied] = useState(false)
   const [generating, setGenerating] = useState(false)
   const [autoHeightPx, setAutoHeightPx] = useState<number>(320)
+  const [previewUrl, setPreviewUrl] = useState<string | null>(null)
+  const [previewFallback, setPreviewFallback] = useState(false)
   const [dragPreview, setDragPreview] = useState<{
     widthPx: number
     heightPx: number
@@ -104,6 +107,7 @@ function HtmlEmbedNodeView({ node, updateAttributes, editor, selected, deleteNod
 
   const frameRef = useRef<HTMLDivElement>(null)
   const iframeRef = useRef<HTMLIFrameElement>(null)
+  const previewTokenRef = useRef<string | null>(null)
   const scopePopoverRef = useRef<HTMLDivElement>(null)
   const codeDraftRef = useRef(codeDraft)
   codeDraftRef.current = codeDraft
@@ -189,13 +193,23 @@ function HtmlEmbedNodeView({ node, updateAttributes, editor, selected, deleteNod
     return () => document.removeEventListener('mousedown', handleOutside)
   }, [scopeOpen])
 
-  const flushCodeDraft = useCallback(() => {
+  const flushCodeDraft = useCallback((): boolean => {
     const draft = codeDraftRef.current
     setDebouncedHtml(draft)
-    if (editor.isEditable && draft !== embedHtmlRef.current) {
+    if (editor.isEditable && !editor.isDestroyed && draft !== embedHtmlRef.current) {
       patchEmbedRef.current({ html: draft })
+      return true
     }
-  }, [editor.isEditable])
+    return false
+  }, [editor])
+
+  const hasPendingCodeDraft = useCallback((): boolean => {
+    return codeDraftRef.current !== embedHtmlRef.current
+  }, [])
+
+  useEffect(() => {
+    return ctx.registerDraftFlusher(flushCodeDraft, hasPendingCodeDraft)
+  }, [ctx.registerDraftFlusher, flushCodeDraft, hasPendingCodeDraft])
 
   const handleViewModeChange = (next: HtmlEmbedViewMode) => {
     const draft = codeDraftRef.current
@@ -430,7 +444,16 @@ function HtmlEmbedNodeView({ node, updateAttributes, editor, selected, deleteNod
   const iframeSandbox = allowCdn ? 'allow-scripts allow-forms allow-popups' : 'allow-scripts'
   const handleCodeKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
     e.stopPropagation()
-    if (!editor.isEditable || e.nativeEvent.isComposing) return
+    if (e.nativeEvent.isComposing || e.keyCode === 229) return
+
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
+      e.preventDefault()
+      flushCodeDraft()
+      ctx.triggerSave()
+      return
+    }
+
+    if (!editor.isEditable) return
 
     const el = e.currentTarget
     const tabSize = ctx.config.editor.tab_size
@@ -502,6 +525,99 @@ function HtmlEmbedNodeView({ node, updateAttributes, editor, selected, deleteNod
     () => buildSandboxedSrcdoc(debouncedHtml, ctx.resolvedTheme, allowCdn),
     [debouncedHtml, ctx.resolvedTheme, allowCdn]
   )
+
+  const tauriEnv = isTauriEnv()
+  const needsIframe = viewMode === 'preview' || viewMode === 'split'
+
+  // Register HTML embed preview on a dedicated Tauri protocol origin so sandboxed iframes
+  // do not inherit the main window's `script-src 'self'` CSP in production builds.
+  useEffect(() => {
+    if (!tauriEnv) return
+    if (!needsIframe) {
+      if (previewTokenRef.current) {
+        const oldToken = previewTokenRef.current
+        previewTokenRef.current = null
+        setPreviewUrl(null)
+        void notebookApi.unregisterHtmlEmbedPreview(oldToken)
+      }
+      return
+    }
+
+    let cancelled = false
+    setPreviewFallback(false)
+    void (async () => {
+      try {
+        const handle = await notebookApi.registerHtmlEmbedPreview(srcdoc, allowCdn)
+        if (cancelled) {
+          if (handle?.token) {
+            void notebookApi.unregisterHtmlEmbedPreview(handle.token)
+          }
+          return
+        }
+        if (handle) {
+          const prevToken = previewTokenRef.current
+          previewTokenRef.current = handle.token
+          setPreviewUrl(handle.url)
+          setPreviewFallback(false)
+          if (prevToken && prevToken !== handle.token) {
+            void notebookApi.unregisterHtmlEmbedPreview(prevToken)
+          }
+        } else {
+          setPreviewUrl(null)
+          setPreviewFallback(true)
+        }
+      } catch {
+        if (!cancelled) {
+          setPreviewUrl(null)
+          setPreviewFallback(true)
+        }
+      }
+    })()
+
+    return () => {
+      cancelled = true
+    }
+  }, [tauriEnv, needsIframe, srcdoc, allowCdn, reloadNonce])
+
+  useEffect(() => {
+    return () => {
+      if (previewTokenRef.current) {
+        const token = previewTokenRef.current
+        previewTokenRef.current = null
+        void notebookApi.unregisterHtmlEmbedPreview(token)
+      }
+    }
+  }, [])
+
+  const postThemeToIframe = useCallback(() => {
+    const win = iframeRef.current?.contentWindow
+    if (!win) return
+    const isDark = ctx.resolvedTheme === 'dark'
+    const textColor = isDark ? '#f1f5f9' : '#0f172a'
+    win.postMessage(
+      {
+        type: 'nb:theme',
+        theme: ctx.resolvedTheme,
+        tokens: {
+          '--nb-bg': isDark ? '#0f172a' : '#ffffff',
+          '--nb-surface': isDark ? '#161b22' : '#f8fafc',
+          '--nb-text': textColor,
+          '--nb-fg': textColor,
+          '--nb-muted': isDark ? '#94a3b8' : '#475569',
+          '--nb-border': isDark ? 'rgba(148, 163, 184, 0.24)' : 'rgba(148, 163, 184, 0.32)',
+          '--nb-accent': isDark ? '#60a5fa' : '#2563eb',
+        },
+      },
+      '*'
+    )
+  }, [ctx.resolvedTheme])
+
+  useEffect(() => {
+    if (!needsIframe) return
+    postThemeToIframe()
+  }, [needsIframe, postThemeToIframe])
+
+  const useProtocolSrc = tauriEnv && !previewFallback
 
   const scopeBadgeText = embed.lock_fixed_px
     ? `固定 ${embed.width_px ?? 640}×${embed.height_px ?? 360}px`
@@ -576,7 +692,13 @@ function HtmlEmbedNodeView({ node, updateAttributes, editor, selected, deleteNod
         value={embed.title ?? ''}
         disabled={!editor.isEditable}
         onValueChange={(v) => patchEmbed({ title: v })}
-        onKeyDown={(e) => e.stopPropagation()}
+        onKeyDown={(e) => {
+          e.stopPropagation()
+          if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
+            e.preventDefault()
+            ctx.triggerSave()
+          }
+        }}
         placeholder="组件标题…"
         className="w-full"
       />
@@ -722,7 +844,13 @@ function HtmlEmbedNodeView({ node, updateAttributes, editor, selected, deleteNod
             value={embed.title ?? ''}
             disabled={!editor.isEditable}
             onChange={(e) => patchEmbed({ title: e.target.value })}
-            onKeyDown={(e) => e.stopPropagation()}
+            onKeyDown={(e) => {
+              e.stopPropagation()
+              if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
+                e.preventDefault()
+                ctx.triggerSave()
+              }
+            }}
             placeholder="HTML 挂载标题…"
             className="min-w-[96px] flex-1 basis-28 bg-transparent text-xs font-semibold text-[var(--nb-text)] outline-none placeholder:text-[var(--nb-muted)]"
           />
@@ -855,16 +983,32 @@ function HtmlEmbedNodeView({ node, updateAttributes, editor, selected, deleteNod
           {/* Prevent iframe from swallowing pointermove while resizing */}
           {dragPreview && <div className="absolute inset-0 z-20 cursor-nwse-resize" />}
 
-          {viewMode === 'preview' && (
-            <iframe
-              key={reloadNonce}
-              ref={iframeRef}
-              title={embed.title || 'HTML 沙箱预览'}
-              sandbox={iframeSandbox}
-              srcDoc={srcdoc}
-              className="block h-full w-full border-0 bg-transparent"
-            />
-          )}
+          {viewMode === 'preview' &&
+            (useProtocolSrc ? (
+              previewUrl ? (
+                <iframe
+                  key={reloadNonce}
+                  ref={iframeRef}
+                  title={embed.title || 'HTML 沙箱预览'}
+                  sandbox={iframeSandbox}
+                  src={previewUrl}
+                  onLoad={postThemeToIframe}
+                  className="block h-full w-full border-0 bg-transparent"
+                />
+              ) : (
+                <div className="block h-full w-full bg-[var(--nb-surface)]" />
+              )
+            ) : (
+              <iframe
+                key={reloadNonce}
+                ref={iframeRef}
+                title={embed.title || 'HTML 沙箱预览'}
+                sandbox={iframeSandbox}
+                srcDoc={srcdoc}
+                onLoad={postThemeToIframe}
+                className="block h-full w-full border-0 bg-transparent"
+              />
+            ))}
 
           {viewMode === 'code' && (
             <textarea
@@ -892,14 +1036,31 @@ function HtmlEmbedNodeView({ node, updateAttributes, editor, selected, deleteNod
                 className="block h-full min-h-[360px] w-full resize-none bg-neutral-50 p-3 font-mono text-xs leading-relaxed text-neutral-900 outline-none dark:bg-neutral-950 dark:text-neutral-100"
               />
               <div className="relative h-full min-h-[360px] w-full">
-                <iframe
-                  key={reloadNonce}
-                  ref={iframeRef}
-                  title={embed.title || 'HTML 沙箱分屏预览'}
-                  sandbox={iframeSandbox}
-                  srcDoc={srcdoc}
-                  className="absolute inset-0 block h-full w-full border-0 bg-transparent"
-                />
+                {useProtocolSrc ? (
+                  previewUrl ? (
+                    <iframe
+                      key={reloadNonce}
+                      ref={iframeRef}
+                      title={embed.title || 'HTML 沙箱分屏预览'}
+                      sandbox={iframeSandbox}
+                      src={previewUrl}
+                      onLoad={postThemeToIframe}
+                      className="absolute inset-0 block h-full w-full border-0 bg-transparent"
+                    />
+                  ) : (
+                    <div className="absolute inset-0 block h-full w-full bg-[var(--nb-surface)]" />
+                  )
+                ) : (
+                  <iframe
+                    key={reloadNonce}
+                    ref={iframeRef}
+                    title={embed.title || 'HTML 沙箱分屏预览'}
+                    sandbox={iframeSandbox}
+                    srcDoc={srcdoc}
+                    onLoad={postThemeToIframe}
+                    className="absolute inset-0 block h-full w-full border-0 bg-transparent"
+                  />
+                )}
               </div>
             </div>
           )}

@@ -6,7 +6,7 @@ use serde_json::{json, Value};
 
 use crate::id::new_block_id;
 use crate::models::{Block, BlockUpsertInput};
-use crate::repo::{extract_plain_text, is_block_collapsed};
+use crate::repo::{extract_nb_asset_url_hash, extract_plain_text, is_block_collapsed};
 
 /// Callback used during Markdown import to resolve local image/attachment references
 /// (returning `(asset_hash, optional_caption)` or `None` if unresolved/external).
@@ -398,12 +398,14 @@ fn parse_lines_into_blocks(
                 json!({
                     "target_page_name": label,
                     "pending_wikilink": target,
+                    "pending_raw": trimmed,
                 })
                 .to_string()
             } else {
                 json!({
                     "target_page_name": label,
                     "pending_mdlink": target,
+                    "pending_raw": trimmed,
                 })
                 .to_string()
             };
@@ -2268,8 +2270,18 @@ fn render_block_md(
                 .get("asset_hash")
                 .or_else(|| props.get("assetHash"))
                 .and_then(Value::as_str)
-                .and_then(|h| asset_hrefs.get(h).cloned())
-                .or_else(|| props.get("src").and_then(Value::as_str).map(String::from))
+                .and_then(|h| {
+                    let key = extract_nb_asset_url_hash(h)
+                        .unwrap_or_else(|| h.trim().to_ascii_lowercase());
+                    asset_hrefs.get(&key).cloned()
+                })
+                .or_else(|| {
+                    props.get("src").and_then(Value::as_str).map(|s| {
+                        extract_nb_asset_url_hash(s)
+                            .and_then(|h| asset_hrefs.get(&h).cloned())
+                            .unwrap_or_else(|| s.to_string())
+                    })
+                })
                 .unwrap_or_default();
             let alt = escape_markdown_text(caption);
             let destination = format_markdown_destination(&href);

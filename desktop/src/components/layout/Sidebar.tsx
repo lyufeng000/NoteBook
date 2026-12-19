@@ -72,7 +72,7 @@ export interface SidebarProps {
   onToggleGroupCollapse: (id: string, collapsed: boolean) => Promise<void>
   onDeleteGroup: (id: string) => Promise<void>
   onCreatePage: (groupId: string, parentId?: string | null) => Promise<void>
-  onRenamePage: (id: string, name: string) => Promise<void>
+  onRenamePage: (id: string, name: string) => Promise<boolean | void>
   onDeletePage: (id: string) => Promise<void>
   onMovePage: (params: {
     id: string
@@ -183,7 +183,9 @@ export function Sidebar({
   groupsRef.current = groups
   const onToggleGroupCollapseRef = useRef(onToggleGroupCollapse)
   onToggleGroupCollapseRef.current = onToggleGroupCollapse
-  const cancelInputRef = useRef(false)
+  const cancelPageRenameRef = useRef(false)
+  const cancelGroupRenameRef = useRef(false)
+  const cancelNewGroupRef = useRef(false)
   const groupClickTimerRef = useRef<number | null>(null)
 
   useEffect(() => {
@@ -283,12 +285,31 @@ export function Sidebar({
     updateExpandedPages((prev) => ({ ...prev, [pageId]: !(prev[pageId] ?? true) }))
   }
 
+  const startPageRename = (page: PageTreeNode) => {
+    cancelPageRenameRef.current = false
+    setRenamingId(page.id)
+    setRenameDraft(page.name)
+  }
+
+  const startGroupRename = (group: Group) => {
+    cancelGroupRenameRef.current = false
+    setRenamingGroupId(group.id)
+    setGroupDraft(group.name)
+  }
+
+  const startCreatingGroup = () => {
+    cancelNewGroupRef.current = false
+    setNewGroupName('')
+    setCreatingGroup(true)
+  }
+
   const commitPageRename = async (id: string) => {
-    if (cancelInputRef.current) {
-      cancelInputRef.current = false
+    if (cancelPageRenameRef.current) {
+      cancelPageRenameRef.current = false
       setRenamingId(null)
       return
     }
+    cancelPageRenameRef.current = true
     const trimmed = renameDraft.trim()
     setRenamingId(null)
     if (trimmed) {
@@ -297,11 +318,12 @@ export function Sidebar({
   }
 
   const commitGroupRename = async (id: string) => {
-    if (cancelInputRef.current) {
-      cancelInputRef.current = false
+    if (cancelGroupRenameRef.current) {
+      cancelGroupRenameRef.current = false
       setRenamingGroupId(null)
       return
     }
+    cancelGroupRenameRef.current = true
     const trimmed = groupDraft.trim()
     setRenamingGroupId(null)
     if (trimmed) {
@@ -310,12 +332,13 @@ export function Sidebar({
   }
 
   const commitNewGroup = async () => {
-    if (cancelInputRef.current) {
-      cancelInputRef.current = false
+    if (cancelNewGroupRef.current) {
+      cancelNewGroupRef.current = false
       setCreatingGroup(false)
       setNewGroupName('')
       return
     }
+    cancelNewGroupRef.current = true
     const trimmed = newGroupName.trim()
     setCreatingGroup(false)
     setNewGroupName('')
@@ -440,11 +463,17 @@ export function Sidebar({
     return (
       <li
         key={node.id}
+        role="none"
         data-page-id={node.id}
         data-expanded={hasKids ? String(isExpanded) : undefined}
         className="select-none"
       >
         <div
+          role="treeitem"
+          tabIndex={isRenaming ? -1 : 0}
+          aria-current={isActive ? 'page' : undefined}
+          aria-selected={isActive}
+          aria-expanded={hasKids ? isExpanded : undefined}
           draggable={!isRenaming}
           onDragStart={(e) => handleDragStart(e, node.id)}
           onDragEnd={() => {
@@ -459,14 +488,26 @@ export function Sidebar({
           }}
           onDrop={(e) => handleDropOnPage(e, node)}
           onClick={() => onSelectPage(node.id)}
+          onKeyDown={(e) => {
+            if (isRenaming || e.target !== e.currentTarget) return
+            if (e.key === 'Enter' || e.key === ' ') {
+              e.preventDefault()
+              onSelectPage(node.id)
+            } else if (e.key === 'ArrowRight' && hasKids && !isExpanded) {
+              e.preventDefault()
+              toggleExpand(node.id)
+            } else if (e.key === 'ArrowLeft' && hasKids && isExpanded) {
+              e.preventDefault()
+              toggleExpand(node.id)
+            }
+          }}
           onDoubleClick={(e) => {
             e.stopPropagation()
-            setRenamingId(node.id)
-            setRenameDraft(node.name)
+            startPageRename(node)
           }}
           style={{ paddingLeft: `${8 + depth * 14}px` }}
           className={cn(
-            'group relative flex h-8 cursor-pointer items-center gap-1 rounded-xl border border-transparent pr-1.5 text-[13.5px] transition-all',
+            'group relative flex h-8 cursor-pointer items-center gap-1 rounded-xl border border-transparent pr-1.5 text-[13.5px] outline-none transition-all focus-visible:ring-2 focus-visible:ring-[var(--nb-accent)] focus-visible:ring-inset',
             isActive
               ? 'nb-glass-active font-medium text-[var(--nb-text)]'
               : 'text-[var(--nb-text-secondary)] hover:bg-black/[0.04] hover:text-[var(--nb-text)] dark:hover:bg-white/[0.07]',
@@ -483,15 +524,19 @@ export function Sidebar({
 
           <button
             type="button"
+            disabled={!hasKids}
+            tabIndex={hasKids ? 0 : -1}
+            aria-hidden={!hasKids ? true : undefined}
+            aria-expanded={hasKids ? isExpanded : undefined}
             onClick={(e) => {
               e.stopPropagation()
               if (hasKids) toggleExpand(node.id)
             }}
             className={cn(
-              'nb-glass-micro flex h-5 w-5 shrink-0 items-center justify-center rounded-md text-[var(--nb-muted)]',
+              'nb-glass-micro flex h-5 w-5 shrink-0 items-center justify-center rounded-md text-[var(--nb-muted)] outline-none focus-visible:ring-2 focus-visible:ring-[var(--nb-accent)]',
               !hasKids && 'pointer-events-none opacity-0'
             )}
-            aria-label={isExpanded ? '收起子页面' : '展开子页面'}
+            aria-label={hasKids ? (isExpanded ? '收起子页面' : '展开子页面') : undefined}
           >
             {isExpanded ? <ChevronDown className="size-3.5" /> : <ChevronRight className="size-3.5" />}
           </button>
@@ -508,7 +553,7 @@ export function Sidebar({
               value={renameDraft}
               onClick={(e) => e.stopPropagation()}
               onChange={(e) => setRenameDraft(e.target.value)}
-              onBlur={() => commitPageRename(node.id)}
+              onBlur={() => void commitPageRename(node.id)}
               onKeyDown={(e) => {
                 if (e.nativeEvent.isComposing || e.keyCode === 229) return
                 if (e.key === 'Enter') {
@@ -516,7 +561,7 @@ export function Sidebar({
                   void commitPageRename(node.id)
                 } else if (e.key === 'Escape') {
                   e.preventDefault()
-                  cancelInputRef.current = true
+                  cancelPageRenameRef.current = true
                   setRenamingId(null)
                 }
               }}
@@ -527,39 +572,41 @@ export function Sidebar({
           )}
 
           {!isRenaming && (
-            <div className="hidden shrink-0 items-center gap-0.5 group-hover:flex">
+            <div className="flex w-0 shrink-0 items-center gap-0.5 overflow-hidden opacity-0 pointer-events-none group-hover:w-auto group-hover:overflow-visible group-hover:opacity-100 group-hover:pointer-events-auto group-focus-within:w-auto group-focus-within:overflow-visible group-focus-within:opacity-100 group-focus-within:pointer-events-auto focus-within:w-auto focus-within:overflow-visible focus-within:opacity-100 focus-within:pointer-events-auto">
               <button
                 type="button"
                 title="新建子页面"
+                aria-label={`在「${node.name}」下新建子页面`}
                 onClick={(e) => {
                   e.stopPropagation()
                   updateExpandedPages((prev) => ({ ...prev, [node.id]: true }))
                   void onCreatePage(node.group_id, node.id)
                 }}
-                className="nb-glass-micro flex h-5 w-5 cursor-pointer items-center justify-center rounded-md text-[var(--nb-muted)] hover:text-[var(--nb-text)]"
+                className="nb-glass-micro flex h-5 w-5 cursor-pointer items-center justify-center rounded-md text-[var(--nb-muted)] outline-none hover:text-[var(--nb-text)] focus-visible:ring-2 focus-visible:ring-[var(--nb-accent)]"
               >
                 <Plus className="size-3.5" />
               </button>
               <button
                 type="button"
                 title="重命名"
+                aria-label={`重命名页面「${node.name}」`}
                 onClick={(e) => {
                   e.stopPropagation()
-                  setRenamingId(node.id)
-                  setRenameDraft(node.name)
+                  startPageRename(node)
                 }}
-                className="nb-glass-micro flex h-5 w-5 cursor-pointer items-center justify-center rounded-md text-[var(--nb-muted)] hover:text-[var(--nb-text)]"
+                className="nb-glass-micro flex h-5 w-5 cursor-pointer items-center justify-center rounded-md text-[var(--nb-muted)] outline-none hover:text-[var(--nb-text)] focus-visible:ring-2 focus-visible:ring-[var(--nb-accent)]"
               >
                 <Pencil className="size-3" />
               </button>
               <button
                 type="button"
                 title="移入回收站"
+                aria-label={`删除页面「${node.name}」`}
                 onClick={(e) => {
                   e.stopPropagation()
                   void onDeletePage(node.id)
                 }}
-                className="nb-glass-micro flex h-5 w-5 cursor-pointer items-center justify-center rounded-md text-[var(--nb-muted)] hover:border-red-400/35 hover:bg-red-500/15 hover:text-[var(--nb-danger)]"
+                className="nb-glass-micro flex h-5 w-5 cursor-pointer items-center justify-center rounded-md text-[var(--nb-muted)] outline-none hover:border-red-400/35 hover:bg-red-500/15 hover:text-[var(--nb-danger)] focus-visible:ring-2 focus-visible:ring-[var(--nb-accent)]"
               >
                 <Trash2 className="size-3" />
               </button>
@@ -568,7 +615,7 @@ export function Sidebar({
         </div>
 
         {hasKids && isExpanded && (
-          <ul className="mt-0.5 space-y-0.5">{node.children.map((c) => renderNode(c, depth + 1))}</ul>
+          <ul role="group" className="mt-0.5 space-y-0.5">{node.children.map((c) => renderNode(c, depth + 1))}</ul>
         )}
       </li>
     )
@@ -628,7 +675,7 @@ export function Sidebar({
             pull={true}
             title="新建分组"
             aria-label="新建分组"
-            onClick={() => setCreatingGroup(true)}
+            onClick={startCreatingGroup}
             className="aspect-square! h-8! w-8! min-w-8! shrink-0! p-0! [&_svg]:size-3.5!"
           >
             <FolderPlus className="size-3.5" />
@@ -679,7 +726,7 @@ export function Sidebar({
               placeholder="输入分组名称后回车…"
               value={newGroupName}
               onChange={(e) => setNewGroupName(e.target.value)}
-              onBlur={commitNewGroup}
+              onBlur={() => void commitNewGroup()}
               onKeyDown={(e) => {
                 if (e.nativeEvent.isComposing || e.keyCode === 229) return
                 if (e.key === 'Enter') {
@@ -687,7 +734,7 @@ export function Sidebar({
                   void commitNewGroup()
                 } else if (e.key === 'Escape') {
                   e.preventDefault()
-                  cancelInputRef.current = true
+                  cancelNewGroupRef.current = true
                   setCreatingGroup(false)
                   setNewGroupName('')
                 }
@@ -723,8 +770,9 @@ export function Sidebar({
                   <button
                     type="button"
                     onClick={() => void onToggleGroupCollapse(group.id, !group.collapsed)}
-                    className="nb-glass-micro flex h-5 w-5 shrink-0 cursor-pointer items-center justify-center rounded-md hover:text-[var(--nb-text)]"
-                    aria-label={group.collapsed ? '展开分组' : '折叠分组'}
+                    className="nb-glass-micro flex h-5 w-5 shrink-0 cursor-pointer items-center justify-center rounded-md outline-none hover:text-[var(--nb-text)] focus-visible:ring-2 focus-visible:ring-[var(--nb-accent)]"
+                    aria-expanded={!group.collapsed}
+                    aria-label={group.collapsed ? `展开分组「${group.name}」` : `折叠分组「${group.name}」`}
                   >
                     {group.collapsed ? (
                       <ChevronRight className="size-3.5" />
@@ -746,7 +794,7 @@ export function Sidebar({
                           void commitGroupRename(group.id)
                         } else if (e.key === 'Escape') {
                           e.preventDefault()
-                          cancelInputRef.current = true
+                          cancelGroupRenameRef.current = true
                           setRenamingGroupId(null)
                         }
                       }}
@@ -759,8 +807,7 @@ export function Sidebar({
                           window.clearTimeout(groupClickTimerRef.current)
                           groupClickTimerRef.current = null
                         }
-                        setRenamingGroupId(group.id)
-                        setGroupDraft(group.name)
+                        startGroupRename(group)
                       }}
                       className="min-w-0 flex-1 cursor-pointer truncate tracking-wide hover:text-[var(--nb-text)]"
                       onClick={() => {
@@ -780,23 +827,22 @@ export function Sidebar({
                   )}
 
                   {!isRenamingThisGroup && (
-                    <div className="hidden shrink-0 items-center gap-0.5 group-hover:flex">
+                    <div className="flex w-0 shrink-0 items-center gap-0.5 overflow-hidden opacity-0 pointer-events-none group-hover:w-auto group-hover:overflow-visible group-hover:opacity-100 group-hover:pointer-events-auto group-focus-within:w-auto group-focus-within:overflow-visible group-focus-within:opacity-100 group-focus-within:pointer-events-auto focus-within:w-auto focus-within:overflow-visible focus-within:opacity-100 focus-within:pointer-events-auto">
                       <button
                         type="button"
                         title="在分组内新建页面"
+                        aria-label={`在分组「${group.name}」内新建页面`}
                         onClick={() => void onCreatePage(group.id, null)}
-                        className="nb-glass-micro flex h-5 w-5 cursor-pointer items-center justify-center rounded-md hover:text-[var(--nb-text)]"
+                        className="nb-glass-micro flex h-5 w-5 cursor-pointer items-center justify-center rounded-md outline-none hover:text-[var(--nb-text)] focus-visible:ring-2 focus-visible:ring-[var(--nb-accent)]"
                       >
                         <FilePlus className="size-3.5" />
                       </button>
                       <button
                         type="button"
                         title="重命名分组"
-                        onClick={() => {
-                          setRenamingGroupId(group.id)
-                          setGroupDraft(group.name)
-                        }}
-                        className="nb-glass-micro flex h-5 w-5 cursor-pointer items-center justify-center rounded-md hover:text-[var(--nb-text)]"
+                        aria-label={`重命名分组「${group.name}」`}
+                        onClick={() => startGroupRename(group)}
+                        className="nb-glass-micro flex h-5 w-5 cursor-pointer items-center justify-center rounded-md outline-none hover:text-[var(--nb-text)] focus-visible:ring-2 focus-visible:ring-[var(--nb-accent)]"
                       >
                         <Pencil className="size-3" />
                       </button>
@@ -804,8 +850,9 @@ export function Sidebar({
                         <button
                           type="button"
                           title="删除分组（移入回收站）"
+                          aria-label={`删除分组「${group.name}」`}
                           onClick={() => void onDeleteGroup(group.id)}
-                          className="nb-glass-micro flex h-5 w-5 cursor-pointer items-center justify-center rounded-md hover:border-red-400/35 hover:bg-red-500/15 hover:text-[var(--nb-danger)]"
+                          className="nb-glass-micro flex h-5 w-5 cursor-pointer items-center justify-center rounded-md outline-none hover:border-red-400/35 hover:bg-red-500/15 hover:text-[var(--nb-danger)] focus-visible:ring-2 focus-visible:ring-[var(--nb-accent)]"
                         >
                           <Trash2 className="size-3" />
                         </button>
@@ -815,7 +862,7 @@ export function Sidebar({
                 </div>
 
                 {!group.collapsed && (
-                  <ul className="mt-0.5 space-y-0.5">
+                  <ul role="tree" aria-label={`${group.name} 页面列表`} className="mt-0.5 space-y-0.5">
                     {roots.length === 0 ? (
                       <li className="px-3 py-1.5">
                         <AdaptiveGlassButton

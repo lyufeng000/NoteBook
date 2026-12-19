@@ -9,6 +9,7 @@ pub mod paths;
 pub mod repo;
 pub mod schema;
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
@@ -18,19 +19,24 @@ pub use config::{
     save_config, AdvancedConfig, AppConfig, AppearanceConfig, BlockColorsConfig, CaretBlinkStyle,
     EditorConfig, LineHeightDensity, ParagraphDensity, ShortcutsConfig, ThemeMode,
 };
-pub use db::{CheckpointStats, NotebookDb};
+pub use db::{CheckpointStats, NotebookDb, ReadTransactionGuard};
 pub use error::{CoreError, CoreResult, ErrorPayload};
 pub use html_template::{
     generate_responsive_html_template, validate_aspect_ratio, HtmlHeightMode, HtmlTemplateOutput,
     HtmlTemplateRequest, HtmlWidthMode, HtmlWidthScope,
 };
+pub use io::export_markdown::check_markdown_export_conflicts;
+pub use io::import_notion::rewrite_markdown_links_against_store;
 pub use io::{
     HtmlExportOptions, ImportOptions, ImportResult, MarkdownExportOptions, StaticExportResult,
 };
 pub use models::*;
-pub use paths::PortablePaths;
+pub use paths::{
+    atomic_write_file, db_sidecar_path, paths_refer_to_same_target, validate_protected_output_file,
+    PortablePaths,
+};
 pub use repo::assets::sha256_hex;
-pub use repo::extract_plain_text;
+pub use repo::{collect_explicit_asset_hashes_for_export, extract_plain_text};
 
 /// High-level facade combining the SQLite `.nb` database, portable path layout,
 /// and `data/config.json` preferences.
@@ -116,6 +122,10 @@ impl NotebookStore {
 
     pub fn paths(&self) -> Option<&PortablePaths> {
         self.paths.as_ref()
+    }
+
+    pub fn config_path(&self) -> Option<&Path> {
+        self.config_path.as_deref()
     }
 
     pub fn db(&self) -> &NotebookDb {
@@ -367,6 +377,16 @@ impl NotebookStore {
         )
     }
 
+    /// Recursively load ALL descendant blocks of `parent_block_id` regardless of nested
+    /// `collapsed: true` flags (used for full subtree copy/duplication).
+    pub fn get_block_children_full(
+        &self,
+        page_id: &str,
+        parent_block_id: &str,
+    ) -> CoreResult<Vec<Block>> {
+        repo::blocks::get_block_children_full(self.db.conn(), page_id, parent_block_id)
+    }
+
     pub fn get_block_ancestor_ids(&self, page_id: &str, block_id: &str) -> CoreResult<Vec<String>> {
         repo::blocks::get_block_ancestor_ids(self.db.conn(), page_id, block_id)
     }
@@ -470,6 +490,21 @@ impl NotebookStore {
         repo::assets::gc_orphan_assets(self.db.conn_mut(), options)
     }
 
+    pub fn gc_orphan_assets_with_protection(
+        &mut self,
+        options: GcOptions,
+        min_age_ms: i64,
+        protected_hashes: &HashSet<String>,
+    ) -> CoreResult<GcResult> {
+        repo::assets::gc_orphan_assets_with_protection(
+            self.db.conn_mut(),
+            options,
+            min_age_ms,
+            protected_hashes,
+            None,
+        )
+    }
+
     // ---- Snapshots ----
 
     pub fn create_snapshot(
@@ -542,6 +577,21 @@ impl NotebookStore {
         repo::trash::empty_trash(self.db.conn_mut(), run_gc)
     }
 
+    pub fn empty_trash_with_protection(
+        &mut self,
+        run_gc_and_vacuum: Option<bool>,
+        min_age_ms: i64,
+        protected_hashes: &HashSet<String>,
+    ) -> CoreResult<EmptyTrashResult> {
+        let run_gc = run_gc_and_vacuum.unwrap_or(self.config.advanced.auto_gc_on_empty_trash);
+        repo::trash::empty_trash_with_protection(
+            self.db.conn_mut(),
+            run_gc,
+            min_age_ms,
+            protected_hashes,
+        )
+    }
+
     pub fn purge_expired_trash(
         &mut self,
         now_override: Option<i64>,
@@ -554,7 +604,12 @@ impl NotebookStore {
     // ---- Export (`VACUUM INTO`, Markdown, Offline Static HTML) ----
 
     pub fn export_full_notebook(&self, dest_path: impl AsRef<Path>) -> CoreResult<ExportResult> {
-        repo::export::export_full_notebook(self.db.conn(), self.db.path(), dest_path.as_ref())
+        repo::export::export_full_notebook_with_config(
+            self.db.conn(),
+            self.db.path(),
+            self.config_path.as_deref(),
+            dest_path.as_ref(),
+        )
     }
 
     pub fn export_subtree(
@@ -562,9 +617,10 @@ impl NotebookStore {
         root_page_identifier: &str,
         dest_path: impl AsRef<Path>,
     ) -> CoreResult<ExportResult> {
-        repo::export::export_subtree(
+        repo::export::export_subtree_with_config(
             self.db.conn(),
             self.db.path(),
+            self.config_path.as_deref(),
             root_page_identifier,
             dest_path.as_ref(),
         )
@@ -575,12 +631,21 @@ impl NotebookStore {
         page_identifier: &str,
         dest_path: impl AsRef<Path>,
     ) -> CoreResult<ExportResult> {
-        repo::export::export_single_page(
+        repo::export::export_single_page_with_config(
             self.db.conn(),
             self.db.path(),
+            self.config_path.as_deref(),
             page_identifier,
             dest_path.as_ref(),
         )
+    }
+
+    pub fn check_markdown_export_conflicts(
+        &self,
+        dest_dir: impl AsRef<Path>,
+        opts: &MarkdownExportOptions,
+    ) -> CoreResult<Vec<String>> {
+        io::export_markdown::check_markdown_export_conflicts(self, dest_dir.as_ref(), opts)
     }
 
     pub fn export_markdown(

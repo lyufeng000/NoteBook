@@ -18,7 +18,7 @@ use tauri_plugin_updater::UpdaterExt;
 
 use crate::fonts;
 use crate::protocol;
-use crate::AppState;
+use crate::{AppState, PendingUpdate};
 
 pub const UPDATE_ENDPOINT: &str =
     "https://github.com/lyufeng000/NoteBook/releases/latest/download/latest.json";
@@ -95,7 +95,8 @@ pub struct GlobalSearchHitDto {
 pub struct PageFindMatchDto {
     pub block_id: String,
     pub ancestor_block_ids: Vec<String>,
-    pub plain_text: String,
+    pub inside_collapsed: bool,
+    pub snippet: String,
     pub match_start: usize,
     pub match_end: usize,
     pub match_index_in_block: usize,
@@ -165,6 +166,10 @@ pub struct ExportRequestDto {
     #[serde(default)]
     pub include_children: Option<bool>,
     pub output_path: Option<String>,
+    #[serde(default)]
+    pub overwrite: Option<bool>,
+    #[serde(default)]
+    pub single_page_filename: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -183,6 +188,20 @@ pub struct TransferResultDto {
     pub output_path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub imported_pages: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub warnings: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HtmlEmbedPreviewDto {
+    pub token: String,
+    pub url: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DownloadedUpdateDto {
+    pub version: String,
+    pub size_bytes: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -240,6 +259,8 @@ struct UpdatePageParams {
     #[serde(default, deserialize_with = "deserialize_double_option")]
     icon: Option<Option<String>>,
     full_width: Option<bool>,
+    #[serde(default)]
+    expected_version: Option<i64>,
 }
 
 // ============================================================================
@@ -247,8 +268,19 @@ struct UpdatePageParams {
 // ============================================================================
 
 fn map_err(err: CoreError) -> String {
-    let payload = err.to_payload();
-    format!("[{}] {}", payload.code, payload.message)
+    match err {
+        CoreError::FileConflict { message, conflicts } => {
+            if conflicts.is_empty() || message.contains(&conflicts[0]) {
+                format!("[FILE_CONFLICT] {message}")
+            } else {
+                format!("[FILE_CONFLICT] {message}: {}", conflicts.join(", "))
+            }
+        }
+        other => {
+            let payload = other.to_payload();
+            format!("[{}] {}", payload.code, payload.message)
+        }
+    }
 }
 
 async fn run_store<T: Send + 'static>(
@@ -268,23 +300,6 @@ async fn run_store<T: Send + 'static>(
     })
     .await
     .map_err(|e| format!("[INTERNAL_ERROR] Worker task panicked: {e}"))?
-}
-
-fn same_canonical_or_parent_path(a: &Path, b: &Path) -> bool {
-    if let (Ok(ca), Ok(cb)) = (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
-        return ca == cb;
-    }
-    if let (Some(ap), Some(af), Ok(cb)) = (a.parent(), a.file_name(), std::fs::canonicalize(b)) {
-        let ap_resolved = if ap.as_os_str().is_empty() {
-            Path::new(".")
-        } else {
-            ap
-        };
-        if let Ok(cap) = std::fs::canonicalize(ap_resolved) {
-            return cap.join(af) == cb;
-        }
-    }
-    false
 }
 
 fn core_block_to_dto(block: &CoreBlock, loaded_children: Option<Vec<BlockDto>>) -> BlockDto {
@@ -390,6 +405,10 @@ fn is_lazy_unloaded_placeholder(block: &BlockDto) -> bool {
     let Some(obj) = block.props.as_object() else {
         return false;
     };
+    let preserve = obj
+        .get("preserve_unloaded_children")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let collapsed = obj
         .get("collapsed")
         .and_then(Value::as_bool)
@@ -399,11 +418,12 @@ fn is_lazy_unloaded_placeholder(block: &BlockDto) -> bool {
         .and_then(Value::as_bool)
         .unwrap_or(false)
         || block.children_count.unwrap_or(0) > 0;
-    collapsed && has_children
+    preserve || (collapsed && has_children)
 }
 
 /// Flatten nested frontend `BlockDto[]` into `Vec<BlockUpsertInput>` while preserving any
-/// lazily-unloaded child subtrees of collapsed blocks that were never expanded in the editor.
+/// lazily-unloaded child subtrees of collapsed container blocks (`toggle`, `toggle_heading`,
+/// `callout`, `quote`) that were never expanded in the editor.
 pub(crate) fn flatten_blocks_with_lazy_preserve(
     incoming: &[BlockDto],
     existing_flat: &[CoreBlock],
@@ -426,12 +446,16 @@ pub(crate) fn flatten_blocks_with_lazy_preserve(
     fn append_existing_subtree(
         parent_id: &str,
         existing_by_parent: &HashMap<String, Vec<&CoreBlock>>,
+        visited: &mut HashSet<String>,
         out: &mut Vec<BlockUpsertInput>,
     ) {
         let Some(children) = existing_by_parent.get(parent_id) else {
             return;
         };
         for child in children {
+            if !visited.insert(child.id.clone()) {
+                continue;
+            }
             out.push(BlockUpsertInput {
                 id: Some(child.id.clone()),
                 parent_block_id: Some(parent_id.to_string()),
@@ -445,7 +469,7 @@ pub(crate) fn flatten_blocks_with_lazy_preserve(
                     Some(child.plain_text.clone())
                 },
             });
-            append_existing_subtree(&child.id, existing_by_parent, out);
+            append_existing_subtree(&child.id, existing_by_parent, visited, out);
         }
     }
 
@@ -453,6 +477,7 @@ pub(crate) fn flatten_blocks_with_lazy_preserve(
         nodes: &[BlockDto],
         parent_id: Option<&str>,
         existing_by_parent: &HashMap<String, Vec<&CoreBlock>>,
+        visited_preserved: &mut HashSet<String>,
         out: &mut Vec<BlockUpsertInput>,
     ) {
         for (idx, node) in nodes.iter().enumerate() {
@@ -467,6 +492,7 @@ pub(crate) fn flatten_blocks_with_lazy_preserve(
                 ((idx + 1) as f64) * 1000.0
             };
 
+            let lazy_placeholder = is_lazy_unloaded_placeholder(node);
             let mut props_val = node.props.clone();
             if !props_val.is_object() {
                 props_val = Value::Object(Map::new());
@@ -477,10 +503,13 @@ pub(crate) fn flatten_blocks_with_lazy_preserve(
                 obj.remove("has_children");
                 if node.children.is_some() {
                     // Caller explicitly supplied authoritative children (including empty `[]`);
-                    // never resurrect deleted disk children under a newly emptied collapsed toggle.
+                    // never resurrect deleted disk children under a newly emptied collapsed block.
                     obj.insert("preserve_unloaded_children".to_string(), Value::Bool(false));
                     obj.insert("has_children".to_string(), Value::Bool(false));
                     obj.remove("children_count");
+                } else if lazy_placeholder {
+                    // Forward explicit preserve hint to Core (Core strips it before persisting).
+                    obj.insert("preserve_unloaded_children".to_string(), Value::Bool(true));
                 }
             }
 
@@ -506,23 +535,32 @@ pub(crate) fn flatten_blocks_with_lazy_preserve(
 
             if let Some(ref kids) = node.children {
                 if !kids.is_empty() {
-                    flatten_level(kids, block_id.as_deref(), existing_by_parent, out);
+                    flatten_level(
+                        kids,
+                        block_id.as_deref(),
+                        existing_by_parent,
+                        visited_preserved,
+                        out,
+                    );
                 }
-            } else if is_lazy_unloaded_placeholder(node) {
+            } else if lazy_placeholder {
                 if let Some(ref bid) = block_id {
-                    append_existing_subtree(bid, existing_by_parent, out);
+                    append_existing_subtree(bid, existing_by_parent, visited_preserved, out);
                 }
             }
         }
     }
 
     let mut out = Vec::new();
-    flatten_level(incoming, None, &existing_by_parent, &mut out);
+    let mut visited_preserved = HashSet::new();
+    flatten_level(
+        incoming,
+        None,
+        &existing_by_parent,
+        &mut visited_preserved,
+        &mut out,
+    );
     out
-}
-
-fn char_index_to_utf16(text: &str, char_idx: usize) -> usize {
-    text.chars().take(char_idx).map(char::len_utf16).sum()
 }
 
 fn build_page_detail(
@@ -653,8 +691,19 @@ fn apply_update_page(store: &mut NotebookStore, params: UpdatePageParams) -> Res
         || params.full_width.is_some()
         || params.sort_order.is_some();
     if !need_move && !need_meta {
-        // Preserve the historical command contract: an empty patch is a pure read (no version bump).
-        return store.get_page(&params.id).map_err(map_err);
+        // Preserve the historical command contract: an empty patch is a pure read (no version bump),
+        // while still enforcing `expected_version` when the caller explicitly passes one.
+        let page = store.get_page(&params.id).map_err(map_err)?;
+        if let Some(expected) = params.expected_version {
+            if page.version != expected {
+                return Err(map_err(CoreError::VersionConflict {
+                    page_id: page.id,
+                    expected_version: expected,
+                    actual_version: page.version,
+                }));
+            }
+        }
+        return Ok(page);
     }
     let move_input = if need_move {
         // Read-only lookup for filling target defaults (current group / parent).
@@ -680,7 +729,7 @@ fn apply_update_page(store: &mut NotebookStore, params: UpdatePageParams) -> Res
         icon: params.icon.clone(),
         full_width: params.full_width,
         sort_order: if need_move { None } else { params.sort_order },
-        expected_version: None,
+        expected_version: params.expected_version,
     };
 
     // One core transaction validates every metadata and move constraint before writing, so a
@@ -754,17 +803,33 @@ pub async fn delete_page(state: State<'_, AppState>, id: String) -> Result<(), S
 // Block & Lazy Loading Commands
 // ============================================================================
 
+fn execute_get_child_blocks(
+    store: &NotebookStore,
+    page_id: &str,
+    parent_block_id: &str,
+    recursive_all: Option<bool>,
+) -> Result<Vec<BlockDto>, String> {
+    let flat = if recursive_all == Some(true) {
+        store
+            .get_block_children_full(page_id, parent_block_id)
+            .map_err(map_err)?
+    } else {
+        store
+            .get_block_children(page_id, parent_block_id, true)
+            .map_err(map_err)?
+    };
+    Ok(build_block_tree(flat, Some(parent_block_id)))
+}
+
 #[tauri::command(rename_all = "snake_case")]
 pub async fn get_child_blocks(
     state: State<'_, AppState>,
     page_id: String,
     parent_block_id: String,
+    recursive_all: Option<bool>,
 ) -> Result<Vec<BlockDto>, String> {
     run_store(&state, move |_state, store| {
-        let flat = store
-            .get_block_children(&page_id, &parent_block_id, true)
-            .map_err(map_err)?;
-        Ok(build_block_tree(flat, Some(&parent_block_id)))
+        execute_get_child_blocks(store, &page_id, &parent_block_id, recursive_all)
     })
     .await
 }
@@ -801,6 +866,17 @@ pub async fn save_page_blocks(
             .map_err(map_err)?;
 
         state.record_page_state(&result.page_id, result.new_version, result.updated_at);
+
+        let mut committed_hashes =
+            notebook_core::collect_explicit_asset_hashes_for_export(&[], &result.blocks);
+        for blk in &result.blocks {
+            notebook_core::repo::extract_sha256_hashes(&blk.props_json, &mut committed_hashes);
+            notebook_core::repo::extract_sha256_hashes(&blk.content_json, &mut committed_hashes);
+        }
+        if !committed_hashes.is_empty() {
+            let hashes: Vec<String> = committed_hashes.into_iter().collect();
+            state.clear_pending_assets_in(&hashes);
+        }
 
         Ok(SaveBlocksResultDto {
             page_id: result.page_id,
@@ -849,6 +925,29 @@ pub async fn search_global(
     .await
 }
 
+fn execute_search_in_page(
+    store: &NotebookStore,
+    page_id: &str,
+    query: &str,
+) -> Result<Vec<PageFindMatchDto>, String> {
+    let res = store.search_in_page(page_id, query, false).map_err(map_err)?;
+    Ok(res
+        .matches
+        .into_iter()
+        .enumerate()
+        .map(|(global_index, m)| PageFindMatchDto {
+            block_id: m.block_id,
+            ancestor_block_ids: m.ancestor_block_ids,
+            inside_collapsed: m.inside_collapsed,
+            snippet: m.snippet,
+            match_start: m.utf16_start,
+            match_end: m.utf16_end,
+            match_index_in_block: m.match_index_in_block,
+            global_index,
+        })
+        .collect())
+}
+
 #[tauri::command(rename_all = "snake_case")]
 pub async fn search_in_page(
     state: State<'_, AppState>,
@@ -856,27 +955,7 @@ pub async fn search_in_page(
     query: String,
 ) -> Result<Vec<PageFindMatchDto>, String> {
     run_store(&state, move |_state, store| {
-        let res = store
-            .search_in_page(&page_id, &query, false)
-            .map_err(map_err)?;
-        Ok(res
-            .matches
-            .into_iter()
-            .enumerate()
-            .map(|(global_index, m)| {
-                let match_start = char_index_to_utf16(&m.plain_text, m.char_start);
-                let match_end = char_index_to_utf16(&m.plain_text, m.char_end);
-                PageFindMatchDto {
-                    block_id: m.block_id,
-                    ancestor_block_ids: m.ancestor_block_ids,
-                    plain_text: m.plain_text,
-                    match_start,
-                    match_end,
-                    match_index_in_block: m.match_index_in_block,
-                    global_index,
-                }
-            })
-            .collect())
+        execute_search_in_page(store, &page_id, &query)
     })
     .await
 }
@@ -885,31 +964,104 @@ pub async fn search_in_page(
 // Assets, Snapshots & Trash Commands
 // ============================================================================
 
-#[tauri::command(rename_all = "snake_case")]
-pub async fn upload_asset(
-    state: State<'_, AppState>,
-    filename: String,
-    mime: String,
+#[derive(Debug, Clone, Deserialize)]
+struct UploadAssetJsonParams {
+    #[serde(default)]
+    filename: Option<String>,
+    #[serde(default)]
+    mime: Option<String>,
     bytes: Vec<u8>,
-) -> Result<AssetUploadResultDto, String> {
-    if bytes.len() > notebook_core::repo::assets::MAX_ASSET_BYTES {
+}
+
+fn check_asset_size_limit(len: usize) -> Result<(), String> {
+    if len > notebook_core::repo::assets::MAX_ASSET_BYTES {
         return Err(format!(
             "[VALIDATION_ERROR] 附件大小超过 {} MiB 上限",
             notebook_core::repo::assets::MAX_ASSET_BYTES / (1024 * 1024)
         ));
     }
-    run_store(&state, move |_state, store| {
-        let meta = store
-            .put_asset(&bytes, &mime, Some(&filename))
-            .map_err(map_err)?;
-        let url = protocol::asset_url(&meta.hash);
-        Ok(AssetUploadResultDto {
-            hash: meta.hash,
-            mime: meta.mime,
-            filename: meta.filename,
-            size_bytes: meta.size_bytes,
-            url,
-        })
+    Ok(())
+}
+
+fn decode_upload_filename(raw: Option<&str>) -> String {
+    let Some(raw) = raw else {
+        return "image.png".to_string();
+    };
+    let decoded = notebook_core::io::percent_decode_path(raw);
+    let trimmed = decoded.trim();
+    if trimmed.is_empty() {
+        "image.png".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn decode_upload_mime(raw: Option<&str>) -> String {
+    match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(m) => m.to_string(),
+        None => "application/octet-stream".to_string(),
+    }
+}
+
+fn parse_upload_asset_payload(
+    body: &InvokeBody,
+    headers: &tauri::http::HeaderMap,
+) -> Result<(String, String, Vec<u8>), String> {
+    match body {
+        InvokeBody::Raw(bytes) => {
+            check_asset_size_limit(bytes.len())?;
+            let filename_header = headers
+                .get("x-nb-filename")
+                .and_then(|v| v.to_str().ok());
+            let mime_header = headers.get("x-nb-mime").and_then(|v| v.to_str().ok());
+            let filename = decode_upload_filename(filename_header);
+            let mime = decode_upload_mime(mime_header);
+            Ok((filename, mime, bytes.clone()))
+        }
+        InvokeBody::Json(val) => {
+            let params: UploadAssetJsonParams = serde_json::from_value(val.clone())
+                .map_err(|e| format!("[VALIDATION_ERROR] Invalid upload_asset payload: {e}"))?;
+            check_asset_size_limit(params.bytes.len())?;
+            let filename = match params.filename.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(f) => f.to_string(),
+                None => "image.png".to_string(),
+            };
+            let mime = decode_upload_mime(params.mime.as_deref());
+            Ok((filename, mime, params.bytes))
+        }
+    }
+}
+
+fn store_uploaded_asset(
+    state: &AppState,
+    store: &mut NotebookStore,
+    filename: &str,
+    mime: &str,
+    bytes: &[u8],
+) -> Result<AssetUploadResultDto, String> {
+    check_asset_size_limit(bytes.len())?;
+    let meta = store
+        .put_asset(bytes, mime, Some(filename))
+        .map_err(map_err)?;
+    state.record_pending_asset(&meta.hash);
+    let url = protocol::asset_url(&meta.hash);
+    Ok(AssetUploadResultDto {
+        hash: meta.hash,
+        mime: meta.mime,
+        filename: meta.filename,
+        size_bytes: meta.size_bytes,
+        url,
+    })
+}
+
+#[tauri::command]
+pub async fn upload_asset(
+    state: State<'_, AppState>,
+    request: Request<'_>,
+) -> Result<AssetUploadResultDto, String> {
+    let (filename, mime, bytes) = parse_upload_asset_payload(request.body(), request.headers())?;
+    run_store(&state, move |state, store| {
+        store_uploaded_asset(state, store, &filename, &mime, &bytes)
     })
     .await
 }
@@ -1059,7 +1211,10 @@ pub async fn purge_trash_item(
 #[tauri::command]
 pub async fn empty_trash(state: State<'_, AppState>) -> Result<EmptyTrashDto, String> {
     run_store(&state, |state, store| {
-        let res = store.empty_trash(None).map_err(map_err)?;
+        let protected = state.active_pending_assets();
+        let res = store
+            .empty_trash_with_protection(None, 60_000, &protected)
+            .map_err(map_err)?;
         state.sync_watcher_baseline(store);
         Ok(EmptyTrashDto {
             purged_count: res.purged_groups + res.purged_pages,
@@ -1095,6 +1250,39 @@ pub async fn reload_config(app: AppHandle, state: State<'_, AppState>) -> Result
     Ok(cfg)
 }
 
+fn deep_merge_json_value(base: &mut Value, patch: &Value) {
+    match (base, patch) {
+        (Value::Object(base_map), Value::Object(patch_map)) => {
+            for (key, patch_val) in patch_map {
+                match base_map.get_mut(key) {
+                    Some(existing) if existing.is_object() && patch_val.is_object() => {
+                        deep_merge_json_value(existing, patch_val);
+                    }
+                    _ => {
+                        base_map.insert(key.clone(), patch_val.clone());
+                    }
+                }
+            }
+        }
+        (target, source) => {
+            *target = source.clone();
+        }
+    }
+}
+
+fn apply_patch_config(store: &mut NotebookStore, patch: &Value) -> Result<AppConfig, String> {
+    if !patch.is_object() {
+        return Err("[VALIDATION_ERROR] patch_config 需要 JSON 对象".to_string());
+    }
+    let latest = store.reload_config().map_err(map_err)?;
+    let mut merged_val = serde_json::to_value(&latest)
+        .map_err(|e| format!("[CONFIG_ERROR] 序列化当前配置失败: {e}"))?;
+    deep_merge_json_value(&mut merged_val, patch);
+    let merged: AppConfig = serde_json::from_value(merged_val)
+        .map_err(|e| format!("[CONFIG_ERROR] 配置补丁格式无效: {e}"))?;
+    store.save_config(merged).map_err(map_err)
+}
+
 #[tauri::command(rename_all = "snake_case")]
 pub async fn update_config(
     app: AppHandle,
@@ -1103,6 +1291,22 @@ pub async fn update_config(
 ) -> Result<AppConfig, String> {
     let saved = run_store(&state, move |state, store| {
         let saved = store.save_config(config).map_err(map_err)?;
+        state.set_hot_reload_enabled(saved.advanced.hot_reload_enabled);
+        Ok(saved)
+    })
+    .await?;
+    let _ = crate::apply_window_theme(&app, saved.appearance.theme);
+    Ok(saved)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn patch_config(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    patch: Value,
+) -> Result<AppConfig, String> {
+    let saved = run_store(&state, move |state, store| {
+        let saved = apply_patch_config(store, &patch)?;
         state.set_hot_reload_enabled(saved.advanced.hot_reload_enabled);
         Ok(saved)
     })
@@ -1178,6 +1382,25 @@ pub async fn generate_html_template(
         Ok(output.html)
     })
     .await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn register_html_embed_preview(
+    state: State<'_, AppState>,
+    html: String,
+    allow_external_cdn: bool,
+) -> Result<HtmlEmbedPreviewDto, String> {
+    let (token, url) = state.embed_previews.register(html, allow_external_cdn);
+    Ok(HtmlEmbedPreviewDto { token, url })
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn unregister_html_embed_preview(
+    state: State<'_, AppState>,
+    token: String,
+) -> Result<(), String> {
+    state.embed_previews.unregister(&token);
+    Ok(())
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -1257,13 +1480,32 @@ pub async fn pick_save_path(
     .map_err(|e| format!("[DIALOG_ERROR] {e}"))?
 }
 
-fn execute_export_notebook(
+fn parse_export_scope(req: &ExportRequestDto) -> Result<(Option<String>, bool), String> {
+    let root_id = match req.root_page_id.as_deref() {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err("[VALIDATION_ERROR] 目标页面不能为空".to_string());
+            }
+            Some(trimmed.to_string())
+        }
+        None => None,
+    };
+
+    let include_children = req.include_children.unwrap_or(true);
+    if root_id.is_none() && !include_children {
+        return Err("[VALIDATION_ERROR] 单页导出需要指定目标页面".to_string());
+    }
+
+    Ok((root_id, include_children))
+}
+
+fn validate_export_destination(
     store: &NotebookStore,
-    req: &ExportRequestDto,
-) -> Result<TransferResultDto, String> {
-    let dest_raw = req
-        .output_path
-        .as_deref()
+    format: &str,
+    output_path: Option<&str>,
+) -> Result<PathBuf, String> {
+    let dest_raw = output_path
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| "[VALIDATION_ERROR] 请先选择导出路径".to_string())?;
@@ -1271,27 +1513,52 @@ fn execute_export_notebook(
         return Err("[VALIDATION_ERROR] 导出路径包含非法字符".to_string());
     }
     let dest = PathBuf::from(dest_raw);
-    if let Some(current_db) = store.db().path() {
-        if same_canonical_or_parent_path(&dest, current_db) {
-            return Err("[VALIDATION_ERROR] 导出路径不能覆盖当前正在使用的笔记库文件".to_string());
-        }
-    }
-    if req.format == "markdown" {
+    if format == "markdown" {
         if dest.exists() && !dest.is_dir() {
             return Err("[VALIDATION_ERROR] Markdown 导出目标必须是目录路径".to_string());
         }
-    } else if dest.is_dir() {
-        return Err("[VALIDATION_ERROR] 该导出格式需要文件路径，不能选择文件夹".to_string());
+        if !dest.is_dir() {
+            notebook_core::validate_protected_output_file(
+                &dest,
+                store.db().path(),
+                store.config_path(),
+            )
+            .map_err(map_err)?;
+        }
+    } else {
+        notebook_core::validate_protected_output_file(
+            &dest,
+            store.db().path(),
+            store.config_path(),
+        )
+        .map_err(map_err)?;
     }
+    Ok(dest)
+}
 
-    let root_id = req
-        .root_page_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
+fn execute_check_markdown_export_conflicts(
+    store: &NotebookStore,
+    req: &ExportRequestDto,
+) -> Result<Vec<String>, String> {
+    let dest = validate_export_destination(store, "markdown", req.output_path.as_deref())?;
+    let (root_id, include_children) = parse_export_scope(req)?;
+    let opts = MarkdownExportOptions {
+        root_page_identifier: root_id,
+        include_children,
+        overwrite: req.overwrite.unwrap_or(false),
+        single_page_filename: req.single_page_filename.clone(),
+    };
+    store
+        .check_markdown_export_conflicts(&dest, &opts)
+        .map_err(map_err)
+}
 
-    let include_children = req.include_children.unwrap_or(true);
+fn execute_export_notebook(
+    store: &NotebookStore,
+    req: &ExportRequestDto,
+) -> Result<TransferResultDto, String> {
+    let dest = validate_export_destination(store, &req.format, req.output_path.as_deref())?;
+    let (root_id, include_children) = parse_export_scope(req)?;
 
     match req.format.as_str() {
         "nb_full" => {
@@ -1304,6 +1571,7 @@ fn execute_export_notebook(
                 ),
                 output_path: Some(res.output_path),
                 imported_pages: None,
+                warnings: None,
             })
         }
         "nb_subtree" => {
@@ -1328,6 +1596,7 @@ fn execute_export_notebook(
                 ),
                 output_path: Some(res.output_path),
                 imported_pages: None,
+                warnings: None,
             })
         }
         "markdown" => {
@@ -1338,6 +1607,8 @@ fn execute_export_notebook(
                     &MarkdownExportOptions {
                         root_page_identifier: root_id,
                         include_children,
+                        overwrite: req.overwrite.unwrap_or(false),
+                        single_page_filename: req.single_page_filename.clone(),
                     },
                 )
                 .map_err(map_err)?;
@@ -1354,6 +1625,7 @@ fn execute_export_notebook(
                 ),
                 output_path: Some(res.output_path),
                 imported_pages: None,
+                warnings: None,
             })
         }
         "html" => {
@@ -1386,6 +1658,7 @@ fn execute_export_notebook(
                 ),
                 output_path: Some(res.output_path),
                 imported_pages: None,
+                warnings: None,
             })
         }
         other => Err(format!("[VALIDATION_ERROR] 不支持的导出格式: {other}")),
@@ -1402,7 +1675,7 @@ fn execute_import_notebook(
     }
     let source_path = Path::new(source);
     if let Some(current_db) = store.db().path() {
-        if same_canonical_or_parent_path(source_path, current_db) {
+        if notebook_core::paths_refer_to_same_target(source_path, current_db) {
             return Err("[VALIDATION_ERROR] 不能将当前打开的笔记库导入自身".to_string());
         }
     }
@@ -1441,6 +1714,11 @@ fn execute_import_notebook(
     } else {
         format!("（含 {} 条提示）", res.warnings.len())
     };
+    let warnings = if res.warnings.is_empty() {
+        None
+    } else {
+        Some(res.warnings)
+    };
 
     Ok(TransferResultDto {
         ok: true,
@@ -1450,7 +1728,19 @@ fn execute_import_notebook(
         ),
         output_path: None,
         imported_pages: Some(res.imported_pages),
+        warnings,
     })
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn check_markdown_export_conflicts(
+    state: State<'_, AppState>,
+    req: ExportRequestDto,
+) -> Result<Vec<String>, String> {
+    run_store(&state, move |_state, store| {
+        execute_check_markdown_export_conflicts(store, &req)
+    })
+    .await
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -1567,28 +1857,33 @@ fn emit_update_progress(
 
 struct UpdateInstallGuard {
     flag: Arc<std::sync::atomic::AtomicBool>,
+    armed: bool,
+}
+
+impl UpdateInstallGuard {
+    fn new(flag: Arc<std::sync::atomic::AtomicBool>) -> Self {
+        Self { flag, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
 }
 
 impl Drop for UpdateInstallGuard {
     fn drop(&mut self) {
-        self.flag.store(false, Ordering::Release);
+        if self.armed {
+            self.flag.store(false, Ordering::Release);
+        }
     }
 }
 
-#[tauri::command]
-pub async fn install_update(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
-    if state
-        .update_installing
-        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-        .is_err()
-    {
-        return Err("[UPDATE_BUSY] 已有更新任务正在进行中，请稍候".to_string());
-    }
-    let _guard = UpdateInstallGuard {
-        flag: Arc::clone(&state.update_installing),
-    };
-
-    emit_update_progress(&app, 0, None, "checking", Some("正在检查最新更新…".into()));
+async fn check_and_download_update(
+    app: &AppHandle,
+    state: &AppState,
+    emit_installing_on_finish: bool,
+) -> Result<(tauri_plugin_updater::Update, Vec<u8>, u64), String> {
+    emit_update_progress(app, 0, None, "checking", Some("正在检查最新更新…".into()));
 
     #[allow(unused_mut)]
     let mut updater_builder = app.updater_builder();
@@ -1599,7 +1894,7 @@ pub async fn install_update(app: AppHandle, state: State<'_, AppState>) -> Resul
     }
     let updater = updater_builder.build().map_err(|err| {
         let msg = format!("[UPDATE_ERROR] 无法初始化更新器: {err}");
-        emit_update_progress(&app, 0, None, "error", Some(msg.clone()));
+        emit_update_progress(app, 0, None, "error", Some(msg.clone()));
         msg
     })?;
 
@@ -1608,12 +1903,12 @@ pub async fn install_update(app: AppHandle, state: State<'_, AppState>) -> Resul
         .await
         .map_err(|err| {
             let msg = format!("[UPDATE_ERROR] 检查更新失败: {err}");
-            emit_update_progress(&app, 0, None, "error", Some(msg.clone()));
+            emit_update_progress(app, 0, None, "error", Some(msg.clone()));
             msg
         })?
         .ok_or_else(|| {
             let msg = "[NO_UPDATE] 当前已是最新版本".to_string();
-            emit_update_progress(&app, 0, None, "idle", Some(msg.clone()));
+            emit_update_progress(app, 0, None, "idle", Some(msg.clone()));
             msg
         })?;
 
@@ -1646,26 +1941,46 @@ pub async fn install_update(app: AppHandle, state: State<'_, AppState>) -> Resul
                 let done = dl_finish.load(Ordering::Relaxed);
                 let cached = tot_finish.load(Ordering::Relaxed);
                 let total = (cached > 0).then_some(cached).or(Some(done));
-                emit_update_progress(
-                    &app_finish,
-                    done,
-                    total,
-                    "installing",
-                    Some("下载并验签完成，正在安全落盘数据库并启动更新安装…".into()),
-                );
+                if emit_installing_on_finish {
+                    emit_update_progress(
+                        &app_finish,
+                        done,
+                        total,
+                        "installing",
+                        Some("下载并验签完成，正在安全落盘数据库并启动更新安装…".into()),
+                    );
+                } else {
+                    emit_update_progress(
+                        &app_finish,
+                        done,
+                        total,
+                        "downloading",
+                        Some("下载完成，正在校验更新包签名…".into()),
+                    );
+                }
             },
         )
         .await
         .map_err(|err| {
             let msg = format!("[UPDATE_ERROR] 下载或校验更新包失败: {err}");
-            emit_update_progress(&app, 0, None, "error", Some(msg.clone()));
+            emit_update_progress(app, 0, None, "error", Some(msg.clone()));
             msg
         })?;
 
     let final_done = downloaded_acc.load(Ordering::Relaxed).max(bytes.len() as u64);
+    Ok((update, bytes, final_done))
+}
+
+async fn install_update_package(
+    app: &AppHandle,
+    state: &AppState,
+    update: tauri_plugin_updater::Update,
+    bytes: Vec<u8>,
+    final_done: u64,
+) -> Result<(), String> {
     let final_total = Some(final_done);
     emit_update_progress(
-        &app,
+        app,
         final_done,
         final_total,
         "installing",
@@ -1677,7 +1992,7 @@ pub async fn install_update(app: AppHandle, state: State<'_, AppState>) -> Resul
     state.shutdown();
 
     emit_update_progress(
-        &app,
+        app,
         final_done,
         final_total,
         "restarting",
@@ -1700,13 +2015,116 @@ pub async fn install_update(app: AppHandle, state: State<'_, AppState>) -> Resul
             crate::watcher::DbWatcher::start(app_for_recovery, store, enabled)
         });
         let msg = format_install_failure(&err, &recovery);
-        emit_update_progress(&app, final_done, final_total, "error", Some(msg.clone()));
+        emit_update_progress(app, final_done, final_total, "error", Some(msg.clone()));
         return Err(msg);
     }
 
     // On Windows NSIS passive install, `update.install` exits the process automatically.
     // On other platforms (or if `install` returns cleanly), trigger a clean restart.
     app.restart();
+}
+
+/// Phase 1 of the two-phase update handshake: check, download, and verify the update package,
+/// keeping SQLite open so the renderer can flush any edits made during download before calling
+/// `apply_downloaded_update` (or `cancel_downloaded_update` if flushing fails).
+#[tauri::command]
+pub async fn download_update(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<DownloadedUpdateDto, String> {
+    if state
+        .update_installing
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return Err("[UPDATE_BUSY] 已有更新任务正在进行中，请稍候".to_string());
+    }
+    let mut guard = UpdateInstallGuard::new(Arc::clone(&state.update_installing));
+
+    let (update, bytes, final_done) = check_and_download_update(&app, state.inner(), false).await?;
+    let version = update.version.clone();
+    let size_bytes = bytes.len() as u64;
+
+    {
+        let mut pending = state
+            .pending_update
+            .lock()
+            .map_err(|_| "[UPDATE_ERROR] 更新状态锁异常".to_string())?;
+        *pending = Some(PendingUpdate { update, bytes });
+    }
+    // Keep `update_installing` locked until `apply_downloaded_update` or `cancel_downloaded_update`.
+    guard.disarm();
+
+    emit_update_progress(
+        &app,
+        final_done,
+        Some(final_done),
+        "ready",
+        Some("更新包已下载并校验完成，等待最终保存后安装…".into()),
+    );
+
+    Ok(DownloadedUpdateDto {
+        version,
+        size_bytes,
+    })
+}
+
+/// Phase 2 of the two-phase update handshake: take the verified pending package, shut down
+/// SQLite/watcher cleanly, launch the installer, and restart (recovering live session on error).
+#[tauri::command]
+pub async fn apply_downloaded_update(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let pending = {
+        let mut guard = state
+            .pending_update
+            .lock()
+            .map_err(|_| "[UPDATE_ERROR] 更新状态锁异常".to_string())?;
+        guard.take()
+    };
+    let Some(pending) = pending else {
+        return Err("[UPDATE_ERROR] 没有待安装的已下载更新包，请先重新下载".to_string());
+    };
+    let _guard = UpdateInstallGuard::new(Arc::clone(&state.update_installing));
+    let final_done = pending.bytes.len() as u64;
+    install_update_package(&app, state.inner(), pending.update, pending.bytes, final_done).await
+}
+
+/// Abort a downloaded update before installation (e.g. when the renderer's pre-install final save
+/// fails), dropping the cached package and releasing `update_installing`.
+#[tauri::command]
+pub async fn cancel_downloaded_update(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let had_pending = {
+        let mut guard = state
+            .pending_update
+            .lock()
+            .map_err(|_| "[UPDATE_ERROR] 更新状态锁异常".to_string())?;
+        guard.take().is_some()
+    };
+    if had_pending {
+        state.update_installing.store(false, Ordering::Release);
+        emit_update_progress(&app, 0, None, "idle", Some("已取消待安装的更新".into()));
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn install_update(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    if state
+        .update_installing
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return Err("[UPDATE_BUSY] 已有更新任务正在进行中，请稍候".to_string());
+    }
+    let _guard = UpdateInstallGuard::new(Arc::clone(&state.update_installing));
+
+    let (update, bytes, final_done) = check_and_download_update(&app, state.inner(), true).await?;
+    install_update_package(&app, state.inner(), update, bytes, final_done).await
 }
 
 /// Build the user-visible failure message for a failed install attempt, including whether the
@@ -1807,18 +2225,212 @@ mod tests {
         let flattened = flatten_blocks_with_lazy_preserve(&incoming, &existing_flat);
         assert_eq!(flattened.len(), 2);
         assert_eq!(flattened[0].id.as_deref(), Some("blk_toggle"));
+        assert!(
+            flattened[0]
+                .props_json
+                .contains("\"preserve_unloaded_children\":true"),
+            "lazy placeholder must pass preserve_unloaded_children: true to Core"
+        );
         assert_eq!(flattened[1].id.as_deref(), Some("blk_hidden_child"));
         assert_eq!(flattened[1].parent_block_id.as_deref(), Some("blk_toggle"));
     }
 
     #[test]
-    fn utf16_index_handles_cjk_and_astral_emoji() {
-        let s = "A😀中B";
-        // 'A' (1 utf16), '😀' (2 utf16), '中' (1 utf16), 'B' (1 utf16)
-        assert_eq!(char_index_to_utf16(s, 0), 0);
-        assert_eq!(char_index_to_utf16(s, 1), 1);
-        assert_eq!(char_index_to_utf16(s, 2), 3);
-        assert_eq!(char_index_to_utf16(s, 3), 4);
+    fn lazy_placeholder_preserves_collapsed_callout_quote_and_explicit_preserve_flag() {
+        let mut store = NotebookStore::open_in_memory().unwrap();
+        let g = store
+            .create_group(CreateGroupInput {
+                name: "G".into(),
+                sort_order: None,
+            })
+            .unwrap();
+        let p = mk_page(&mut store, &g.id, "Containers");
+        store
+            .save_page_blocks(SavePageBlocksInput {
+                page_id: p.id.clone(),
+                expected_version: p.version,
+                source: SnapshotSource::Manual,
+                snapshot_note: None,
+                force_snapshot: None,
+                blocks: vec![
+                    BlockUpsertInput {
+                        id: Some("bk_callout".into()),
+                        parent_block_id: None,
+                        block_type: "callout".into(),
+                        sort_order: 1000.0,
+                        props_json: r#"{"collapsed":true,"icon":"💡"}"#.into(),
+                        content_json: r#"[{"type":"text","text":"Collapsed callout"}]"#.into(),
+                        plain_text: None,
+                    },
+                    BlockUpsertInput {
+                        id: Some("bk_callout_child".into()),
+                        parent_block_id: Some("bk_callout".into()),
+                        block_type: "paragraph".into(),
+                        sort_order: 1000.0,
+                        props_json: "{}".into(),
+                        content_json: r#"[{"type":"text","text":"Callout inner text"}]"#.into(),
+                        plain_text: None,
+                    },
+                    BlockUpsertInput {
+                        id: Some("bk_quote".into()),
+                        parent_block_id: None,
+                        block_type: "quote".into(),
+                        sort_order: 2000.0,
+                        props_json: r#"{"collapsed":true}"#.into(),
+                        content_json: r#"[{"type":"text","text":"Collapsed quote"}]"#.into(),
+                        plain_text: None,
+                    },
+                    BlockUpsertInput {
+                        id: Some("bk_quote_child".into()),
+                        parent_block_id: Some("bk_quote".into()),
+                        block_type: "paragraph".into(),
+                        sort_order: 1000.0,
+                        props_json: "{}".into(),
+                        content_json: r#"[{"type":"text","text":"Quote inner text"}]"#.into(),
+                        plain_text: None,
+                    },
+                ],
+            })
+            .unwrap();
+
+        let existing = store.get_page_blocks(&p.id).unwrap();
+        let incoming = vec![
+            BlockDto {
+                id: "bk_callout".into(),
+                page_id: p.id.clone(),
+                parent_block_id: None,
+                block_type: "callout".into(),
+                sort_order: 1000.0,
+                props: serde_json::json!({ "collapsed": true, "icon": "💡" }),
+                content: serde_json::json!([{"type": "text", "text": "Collapsed callout"}]),
+                plain_text: "Collapsed callout".into(),
+                updated_at: 2,
+                children: None,
+                children_count: Some(1),
+            },
+            BlockDto {
+                id: "bk_quote".into(),
+                page_id: p.id.clone(),
+                parent_block_id: None,
+                block_type: "quote".into(),
+                sort_order: 2000.0,
+                props: serde_json::json!({ "preserve_unloaded_children": true }),
+                content: serde_json::json!([{"type": "text", "text": "Collapsed quote"}]),
+                plain_text: "Collapsed quote".into(),
+                updated_at: 2,
+                children: None,
+                children_count: None,
+            },
+        ];
+
+        assert!(is_lazy_unloaded_placeholder(&incoming[0]));
+        assert!(is_lazy_unloaded_placeholder(&incoming[1]));
+
+        let flattened = flatten_blocks_with_lazy_preserve(&incoming, &existing);
+        assert_eq!(flattened.len(), 4);
+        assert!(flattened[0]
+            .props_json
+            .contains("\"preserve_unloaded_children\":true"));
+        assert!(flattened[2]
+            .props_json
+            .contains("\"preserve_unloaded_children\":true"));
+
+        let ver = store.get_page(&p.id).unwrap().version;
+        let saved = store
+            .save_page_blocks(SavePageBlocksInput {
+                page_id: p.id.clone(),
+                expected_version: ver,
+                source: SnapshotSource::Manual,
+                snapshot_note: None,
+                force_snapshot: None,
+                blocks: flattened,
+            })
+            .unwrap();
+        assert_eq!(saved.saved_count, 4);
+        assert!(saved
+            .blocks
+            .iter()
+            .any(|b| b.id == "bk_callout_child" && b.parent_block_id.as_deref() == Some("bk_callout")));
+        assert!(saved
+            .blocks
+            .iter()
+            .any(|b| b.id == "bk_quote_child" && b.parent_block_id.as_deref() == Some("bk_quote")));
+        // Core strips transient `preserve_unloaded_children` before persisting to SQLite.
+        assert!(saved
+            .blocks
+            .iter()
+            .all(|b| !b.props_json.contains("preserve_unloaded_children")));
+    }
+
+    #[test]
+    fn search_in_page_dto_exposes_inside_collapsed_snippet_and_utf16_offsets() {
+        let mut store = NotebookStore::open_in_memory().unwrap();
+        let g = store
+            .create_group(CreateGroupInput {
+                name: "G".into(),
+                sort_order: None,
+            })
+            .unwrap();
+        let p = mk_page(&mut store, &g.id, "Find");
+        store
+            .save_page_blocks(SavePageBlocksInput {
+                page_id: p.id.clone(),
+                expected_version: p.version,
+                source: SnapshotSource::Manual,
+                snapshot_note: None,
+                force_snapshot: None,
+                blocks: vec![
+                    BlockUpsertInput {
+                        id: Some("bk_top".into()),
+                        parent_block_id: None,
+                        block_type: "paragraph".into(),
+                        sort_order: 1000.0,
+                        props_json: "{}".into(),
+                        content_json: r#"[{"type":"text","text":"A😀中B"}]"#.into(),
+                        plain_text: None,
+                    },
+                    BlockUpsertInput {
+                        id: Some("bk_col".into()),
+                        parent_block_id: None,
+                        block_type: "toggle".into(),
+                        sort_order: 2000.0,
+                        props_json: r#"{"collapsed":true}"#.into(),
+                        content_json: r#"[{"type":"text","text":"Folded parent"}]"#.into(),
+                        plain_text: None,
+                    },
+                    BlockUpsertInput {
+                        id: Some("bk_inner".into()),
+                        parent_block_id: Some("bk_col".into()),
+                        block_type: "paragraph".into(),
+                        sort_order: 1000.0,
+                        props_json: "{}".into(),
+                        content_json: r#"[{"type":"text","text":"隐藏的中B内容"}]"#.into(),
+                        plain_text: None,
+                    },
+                ],
+            })
+            .unwrap();
+
+        let matches = execute_search_in_page(&store, &p.id, "中B").unwrap();
+        assert_eq!(matches.len(), 2);
+
+        // 'A' (1 utf16) + '😀' (2 utf16) => '中' starts at UTF-16 offset 3, '中B' ends at 5
+        assert_eq!(matches[0].block_id, "bk_top");
+        assert!(!matches[0].inside_collapsed);
+        assert!(matches[0].ancestor_block_ids.is_empty());
+        assert_eq!(matches[0].match_start, 3);
+        assert_eq!(matches[0].match_end, 5);
+        assert!(matches[0].snippet.contains("中B"));
+        assert_eq!(matches[0].global_index, 0);
+
+        // Second hit is inside the collapsed toggle
+        assert_eq!(matches[1].block_id, "bk_inner");
+        assert!(matches[1].inside_collapsed);
+        assert_eq!(matches[1].ancestor_block_ids, vec!["bk_col".to_string()]);
+        assert_eq!(matches[1].match_start, 3);
+        assert_eq!(matches[1].match_end, 5);
+        assert!(matches[1].snippet.contains("中B"));
+        assert_eq!(matches[1].global_index, 1);
     }
 
     #[test]
@@ -1846,6 +2458,8 @@ mod tests {
                 root_page_id: None,
                 include_children: None,
                 output_path: Some(md_dir.to_string_lossy().to_string()),
+                overwrite: None,
+                single_page_filename: None,
             },
         )
         .unwrap();
@@ -1861,6 +2475,8 @@ mod tests {
                 root_page_id: None,
                 include_children: None,
                 output_path: Some(html_file.to_string_lossy().to_string()),
+                overwrite: None,
+                single_page_filename: None,
             },
         )
         .unwrap();
@@ -1876,6 +2492,8 @@ mod tests {
                 root_page_id: None,
                 include_children: None,
                 output_path: Some(nb_file.to_string_lossy().to_string()),
+                overwrite: None,
+                single_page_filename: None,
             },
         )
         .unwrap();
@@ -1942,6 +2560,8 @@ mod tests {
                 root_page_id: Some(parent_page.id.clone()),
                 include_children: Some(false),
                 output_path: Some(single_html.to_string_lossy().to_string()),
+                overwrite: None,
+                single_page_filename: None,
             },
         )
         .unwrap();
@@ -1961,6 +2581,8 @@ mod tests {
                 root_page_id: Some(parent_page.id.clone()),
                 include_children: Some(false),
                 output_path: Some(single_md_dir.to_string_lossy().to_string()),
+                overwrite: None,
+                single_page_filename: None,
             },
         )
         .unwrap();
@@ -1975,12 +2597,127 @@ mod tests {
                 root_page_id: Some(parent_page.id),
                 include_children: Some(false),
                 output_path: Some(single_nb.to_string_lossy().to_string()),
+                overwrite: None,
+                single_page_filename: None,
             },
         )
         .unwrap();
         assert!(s_nb_res.ok);
         assert!(s_nb_res.message.contains("单页 .nb 文件"));
         assert!(s_nb_res.message.contains("1 页"));
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn markdown_export_checks_conflicts_custom_filename_overwrite_and_rejects_blank_or_protected_targets() {
+        use notebook_core::PortablePaths;
+
+        let dir = std::env::temp_dir().join(format!(
+            "nb_cmd_md_conflicts_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let paths = PortablePaths::from_base_dir(dir.join("app"));
+        let mut store = NotebookStore::open_portable(paths.clone()).unwrap();
+        let _ = store.ensure_default_workspace().unwrap();
+        let page = store.list_pages(false).unwrap()[0].clone();
+
+        // Blank root_page_id must error instead of silently exporting the entire notebook.
+        let blank_err = execute_export_notebook(
+            &store,
+            &ExportRequestDto {
+                format: "markdown".to_string(),
+                root_page_id: Some("   ".to_string()),
+                include_children: Some(true),
+                output_path: Some(dir.join("never").to_string_lossy().to_string()),
+                overwrite: None,
+                single_page_filename: None,
+            },
+        )
+        .unwrap_err();
+        assert!(blank_err.contains("[VALIDATION_ERROR]"));
+        assert!(blank_err.contains("目标页面不能为空"));
+
+        // include_children=false without root_page_id must error.
+        let scope_err = execute_export_notebook(
+            &store,
+            &ExportRequestDto {
+                format: "markdown".to_string(),
+                root_page_id: None,
+                include_children: Some(false),
+                output_path: Some(dir.join("never2").to_string_lossy().to_string()),
+                overwrite: None,
+                single_page_filename: None,
+            },
+        )
+        .unwrap_err();
+        assert!(scope_err.contains("[VALIDATION_ERROR]"));
+
+        // Protected runtime files (db, -wal sidecar, config.json) must be rejected.
+        for protected in [
+            paths.db_file(),
+            notebook_core::db_sidecar_path(&paths.db_file(), "-wal"),
+            paths.config_file(),
+        ] {
+            let err = execute_export_notebook(
+                &store,
+                &ExportRequestDto {
+                    format: "html".to_string(),
+                    root_page_id: None,
+                    include_children: None,
+                    output_path: Some(protected.to_string_lossy().to_string()),
+                    overwrite: None,
+                    single_page_filename: None,
+                },
+            )
+            .unwrap_err();
+            assert!(
+                err.contains("[VALIDATION_ERROR]"),
+                "protected path {} must fail validation: {err}",
+                protected.display()
+            );
+        }
+
+        // Single-page Markdown export with custom `single_page_filename`
+        let out_dir = dir.join("single_custom");
+        let base_req = ExportRequestDto {
+            format: "markdown".to_string(),
+            root_page_id: Some(page.id.clone()),
+            include_children: Some(false),
+            output_path: Some(out_dir.to_string_lossy().to_string()),
+            overwrite: Some(false),
+            single_page_filename: Some("custom_note".to_string()),
+        };
+
+        // Pre-flight finds zero conflicts before first export.
+        let before_conflicts = execute_check_markdown_export_conflicts(&store, &base_req).unwrap();
+        assert!(before_conflicts.is_empty());
+
+        let first = execute_export_notebook(&store, &base_req).unwrap();
+        assert!(first.ok);
+        assert!(out_dir.join("custom_note.md").is_file());
+
+        // Pre-flight now detects the existing file; export without overwrite fails with [FILE_CONFLICT].
+        let conflicts = execute_check_markdown_export_conflicts(&store, &base_req).unwrap();
+        assert_eq!(conflicts, vec!["custom_note.md".to_string()]);
+
+        let conflict_err = execute_export_notebook(&store, &base_req).unwrap_err();
+        assert!(
+            conflict_err.starts_with("[FILE_CONFLICT]"),
+            "expected [FILE_CONFLICT] prefix, got: {conflict_err}"
+        );
+        assert!(conflict_err.contains("custom_note.md"));
+
+        // Re-exporting with overwrite=true succeeds.
+        let mut overwrite_req = base_req;
+        overwrite_req.overwrite = Some(true);
+        let second = execute_export_notebook(&store, &overwrite_req).unwrap();
+        assert!(second.ok);
 
         drop(store);
         let _ = std::fs::remove_dir_all(&dir);
@@ -2066,6 +2803,7 @@ mod tests {
                 sort_order: Some(250.0),
                 icon: Some(Some("🔥".into())),
                 full_width: Some(true),
+                expected_version: None,
             },
         )
         .unwrap_err();
@@ -2083,6 +2821,7 @@ mod tests {
                 sort_order: Some(30.0),
                 icon: None,
                 full_width: None,
+                expected_version: None,
             },
         )
         .unwrap_err();
@@ -2100,6 +2839,7 @@ mod tests {
                 sort_order: Some(250.0),
                 icon: Some(Some("🔥".into())),
                 full_width: Some(true),
+                expected_version: Some(before.version),
             },
         )
         .unwrap();
@@ -2110,6 +2850,27 @@ mod tests {
         assert_eq!(updated.group_id, gb.id);
         assert_eq!(updated.parent_id.as_deref(), Some(parent_b.id.as_str()));
         assert_eq!(updated.sort_order, 250.0);
+        assert_eq!(store.get_page(&page.id).unwrap(), updated);
+
+        // Stale expected_version must fail with VERSION_CONFLICT and leave page untouched.
+        let conflict = apply_update_page(
+            &mut store,
+            UpdatePageParams {
+                id: page.id.clone(),
+                name: Some("Stale write".into()),
+                group_id: None,
+                parent_id: None,
+                sort_order: None,
+                icon: None,
+                full_width: None,
+                expected_version: Some(before.version),
+            },
+        )
+        .unwrap_err();
+        assert!(
+            conflict.contains("[VERSION_CONFLICT]"),
+            "expected VERSION_CONFLICT, got: {conflict}"
+        );
         assert_eq!(store.get_page(&page.id).unwrap(), updated);
 
         // Metadata only: placement stays untouched, version bumps once.
@@ -2123,6 +2884,7 @@ mod tests {
                 sort_order: Some(777.0),
                 icon: Some(None),
                 full_width: None,
+                expected_version: Some(updated.version),
             },
         )
         .unwrap();
@@ -2145,6 +2907,7 @@ mod tests {
                 sort_order: Some(111.0),
                 icon: None,
                 full_width: None,
+                expected_version: None,
             },
         )
         .unwrap();
@@ -2165,6 +2928,7 @@ mod tests {
                 sort_order: None,
                 icon: None,
                 full_width: None,
+                expected_version: None,
             },
         )
         .unwrap();
@@ -2253,5 +3017,256 @@ mod tests {
             })
             .unwrap();
         assert_eq!(saved.saved_count, 1, "cleared child must not be resurrected");
+    }
+
+    #[test]
+    fn patch_config_merges_incrementally_and_preserves_cli_disk_edits() {
+        use notebook_core::PortablePaths;
+
+        let dir = std::env::temp_dir().join(format!(
+            "nb_patch_cfg_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let paths = PortablePaths::from_base_dir(&dir);
+        let mut desktop_store = NotebookStore::open_portable(paths.clone()).unwrap();
+
+        // Simulate external CLI `nb config set` mutating `config.json` on disk.
+        let mut cli_store = NotebookStore::open_portable(paths.clone()).unwrap();
+        let _ = cli_store
+            .patch_config("advanced.snapshot_max_per_page", serde_json::json!(42))
+            .unwrap();
+        let _ = cli_store
+            .patch_config("editor.tab_size", serde_json::json!(4))
+            .unwrap();
+        drop(cli_store);
+
+        // Desktop still holds stale in-memory config, then applies a partial patch for theme only.
+        assert_ne!(desktop_store.config().advanced.snapshot_max_per_page, 42);
+        let saved = apply_patch_config(
+            &mut desktop_store,
+            &serde_json::json!({
+                "appearance": { "theme": "dark" }
+            }),
+        )
+        .unwrap();
+
+        assert_eq!(saved.appearance.theme, ThemeMode::Dark);
+        assert_eq!(
+            saved.advanced.snapshot_max_per_page, 42,
+            "CLI-edited snapshot_max_per_page must survive desktop incremental patch"
+        );
+        assert_eq!(
+            saved.editor.tab_size, 4,
+            "CLI-edited editor.tab_size must survive desktop incremental patch"
+        );
+
+        // Non-object patches are rejected.
+        let err = apply_patch_config(&mut desktop_store, &serde_json::json!("bad")).unwrap_err();
+        assert!(err.contains("[VALIDATION_ERROR]"));
+
+        drop(desktop_store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn upload_asset_parses_raw_and_json_enforces_size_limit_and_protects_pending_assets_from_gc() {
+        use notebook_core::PortablePaths;
+        use tauri::http::{HeaderMap, HeaderValue};
+
+        // 1. Raw binary upload decodes percent-encoded UTF-8 filename and MIME header
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-nb-filename",
+            HeaderValue::from_static("%E4%B8%AD%E6%96%87%20%E6%88%AA%E5%9B%BE.png"),
+        );
+        headers.insert("x-nb-mime", HeaderValue::from_static("image/png"));
+        let raw_body = InvokeBody::Raw(b"\x89PNG\r\n\x1a\nhello".to_vec());
+        let (fname, mime, bytes) = parse_upload_asset_payload(&raw_body, &headers).unwrap();
+        assert_eq!(fname, "中文 截图.png");
+        assert_eq!(mime, "image/png");
+        assert_eq!(bytes, b"\x89PNG\r\n\x1a\nhello");
+
+        // Missing headers fall back to safe defaults
+        let empty_headers = HeaderMap::new();
+        let (def_name, def_mime, _) =
+            parse_upload_asset_payload(&InvokeBody::Raw(vec![1, 2, 3]), &empty_headers).unwrap();
+        assert_eq!(def_name, "image.png");
+        assert_eq!(def_mime, "application/octet-stream");
+
+        // JSON fallback remains compatible
+        let json_body = InvokeBody::Json(serde_json::json!({
+            "filename": "legacy.jpg",
+            "mime": "image/jpeg",
+            "bytes": [10, 20, 30]
+        }));
+        let (jname, jmime, jbytes) =
+            parse_upload_asset_payload(&json_body, &empty_headers).unwrap();
+        assert_eq!(jname, "legacy.jpg");
+        assert_eq!(jmime, "image/jpeg");
+        assert_eq!(jbytes, vec![10, 20, 30]);
+
+        // Oversized asset rejected before hitting SQLite
+        let over_err =
+            check_asset_size_limit(notebook_core::repo::assets::MAX_ASSET_BYTES + 1).unwrap_err();
+        assert!(over_err.contains("[VALIDATION_ERROR]"));
+
+        // 2. Pending asset protection prevents empty_trash GC from pruning uncommitted uploads
+        let dir = std::env::temp_dir().join(format!(
+            "nb_pending_asset_gc_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let paths = PortablePaths::from_base_dir(&dir);
+        let store = NotebookStore::open_portable(paths.clone()).unwrap();
+        let state = AppState::new(paths, store);
+
+        let uploaded = {
+            let mut guard = state.store.lock().unwrap();
+            let s = guard.as_mut().unwrap();
+            let res =
+                store_uploaded_asset(&state, s, "draft.png", "image/png", b"pending-image-bytes")
+                    .unwrap();
+            // Backdate `created_at` far past 60s min_age_ms so ONLY `pending_assets` protects it.
+            s.db()
+                .conn()
+                .execute(
+                    "UPDATE asset_blobs SET created_at = 0 WHERE hash = ?1",
+                    [&res.hash],
+                )
+                .unwrap();
+            res
+        };
+
+        assert!(state.active_pending_assets().contains(&uploaded.hash));
+
+        // Empty trash with protection must keep the pending asset alive.
+        {
+            let mut guard = state.store.lock().unwrap();
+            let s = guard.as_mut().unwrap();
+            let protected = state.active_pending_assets();
+            let _ = s
+                .empty_trash_with_protection(Some(true), 60_000, &protected)
+                .unwrap();
+            assert!(
+                s.get_asset_meta(&uploaded.hash).is_ok(),
+                "pending uploaded asset must survive empty_trash GC"
+            );
+        }
+
+        // Once cleared from pending_assets (and unreferenced + aged > 60s), GC reclaims it.
+        state.clear_pending_assets_in(std::slice::from_ref(&uploaded.hash));
+        assert!(!state.active_pending_assets().contains(&uploaded.hash));
+        {
+            let mut guard = state.store.lock().unwrap();
+            let s = guard.as_mut().unwrap();
+            let protected = state.active_pending_assets();
+            let res = s
+                .empty_trash_with_protection(Some(true), 60_000, &protected)
+                .unwrap();
+            assert_eq!(res.gc.unwrap().deleted_assets, 1);
+            assert!(s.get_asset_meta(&uploaded.hash).is_err());
+        }
+
+        state.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn new_ipc_dtos_serialize_with_expected_snake_case_fields() {
+        let embed = HtmlEmbedPreviewDto {
+            token: "0123456789abcdef0123456789abcdef".into(),
+            url: "http://nb-embed.localhost/0123456789abcdef0123456789abcdef".into(),
+        };
+        let ej = serde_json::to_value(&embed).unwrap();
+        assert_eq!(ej["token"], embed.token);
+        assert_eq!(ej["url"], embed.url);
+
+        let dl = DownloadedUpdateDto {
+            version: "0.2.0".into(),
+            size_bytes: 12_345_678,
+        };
+        let dj = serde_json::to_value(&dl).unwrap();
+        assert_eq!(dj["version"], "0.2.0");
+        assert_eq!(dj["size_bytes"], 12_345_678);
+
+        let tr = TransferResultDto {
+            ok: true,
+            message: "ok".into(),
+            output_path: None,
+            imported_pages: Some(2),
+            warnings: Some(vec!["missing asset".into()]),
+        };
+        let tj = serde_json::to_value(&tr).unwrap();
+        assert_eq!(tj["warnings"], serde_json::json!(["missing asset"]));
+    }
+
+    #[test]
+    fn get_child_blocks_supports_recursive_all_across_nested_collapsed_blocks() {
+        let mut store = NotebookStore::open_in_memory().unwrap();
+        let g = store
+            .create_group(CreateGroupInput {
+                name: "G".into(),
+                sort_order: None,
+            })
+            .unwrap();
+        let p = mk_page(&mut store, &g.id, "Nested");
+        store
+            .save_page_blocks(SavePageBlocksInput {
+                page_id: p.id.clone(),
+                expected_version: p.version,
+                source: SnapshotSource::Manual,
+                snapshot_note: None,
+                force_snapshot: None,
+                blocks: vec![
+                    BlockUpsertInput {
+                        id: Some("bk_outer".into()),
+                        parent_block_id: None,
+                        block_type: "toggle".into(),
+                        sort_order: 1000.0,
+                        props_json: r#"{"collapsed":true}"#.into(),
+                        content_json: r#"[{"type":"text","text":"Outer"}]"#.into(),
+                        plain_text: None,
+                    },
+                    BlockUpsertInput {
+                        id: Some("bk_inner".into()),
+                        parent_block_id: Some("bk_outer".into()),
+                        block_type: "toggle".into(),
+                        sort_order: 1000.0,
+                        props_json: r#"{"collapsed":true}"#.into(),
+                        content_json: r#"[{"type":"text","text":"Inner"}]"#.into(),
+                        plain_text: None,
+                    },
+                    BlockUpsertInput {
+                        id: Some("bk_leaf".into()),
+                        parent_block_id: Some("bk_inner".into()),
+                        block_type: "paragraph".into(),
+                        sort_order: 1000.0,
+                        props_json: "{}".into(),
+                        content_json: r#"[{"type":"text","text":"Leaf"}]"#.into(),
+                        plain_text: None,
+                    },
+                ],
+            })
+            .unwrap();
+
+        let lazy = execute_get_child_blocks(&store, &p.id, "bk_outer", None).unwrap();
+        assert_eq!(lazy.len(), 1);
+        assert_eq!(lazy[0].id, "bk_inner");
+        assert!(lazy[0].children.is_none());
+        assert_eq!(lazy[0].children_count, Some(1));
+
+        let full = execute_get_child_blocks(&store, &p.id, "bk_outer", Some(true)).unwrap();
+        assert_eq!(full.len(), 1);
+        assert_eq!(full[0].id, "bk_inner");
+        let inner_kids = full[0].children.as_ref().expect("recursive_all must include nested collapsed children");
+        assert_eq!(inner_kids.len(), 1);
+        assert_eq!(inner_kids[0].id, "bk_leaf");
     }
 }

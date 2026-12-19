@@ -623,6 +623,7 @@ fn export_markdown_and_standalone_offline_html_preserve_all_blocks_assets_and_em
             &MarkdownExportOptions {
                 root_page_identifier: Some("信号与系统".into()),
                 include_children: true,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -705,6 +706,7 @@ fn export_markdown_and_standalone_offline_html_preserve_all_blocks_assets_and_em
             &MarkdownExportOptions {
                 root_page_identifier: Some("信号与系统".into()),
                 include_children: false,
+                ..Default::default()
             },
         )
         .unwrap();

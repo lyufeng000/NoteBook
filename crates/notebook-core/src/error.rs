@@ -48,6 +48,12 @@ pub enum CoreError {
     #[error("Validation error: {0}")]
     Validation(String),
 
+    #[error("{message}")]
+    FileConflict {
+        message: String,
+        conflicts: Vec<String>,
+    },
+
     #[error("Config error: {0}")]
     Config(String),
 
@@ -75,6 +81,7 @@ impl CoreError {
             CoreError::SnapshotNotFound { .. } => "SNAPSHOT_NOT_FOUND",
             CoreError::VersionConflict { .. } => "VERSION_CONFLICT",
             CoreError::Validation(_) => "VALIDATION_ERROR",
+            CoreError::FileConflict { .. } => "FILE_CONFLICT",
             CoreError::Config(_) => "CONFIG_ERROR",
             CoreError::Compression(_) => "COMPRESSION_ERROR",
             CoreError::Database(_) => "DATABASE_ERROR",
@@ -103,6 +110,9 @@ impl CoreError {
             CoreError::BlockNotFound { id } => Some(serde_json::json!({ "id": id })),
             CoreError::AssetNotFound { hash } => Some(serde_json::json!({ "hash": hash })),
             CoreError::SnapshotNotFound { id } => Some(serde_json::json!({ "id": id })),
+            CoreError::FileConflict { conflicts, .. } => {
+                Some(serde_json::json!({ "conflicts": conflicts }))
+            }
             _ => None,
         };
 

@@ -399,7 +399,63 @@
   flex: 1;
 }
 
-.nb-callout-content > * + * {
+.nb-callout-header-row {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  min-width: 0;
+}
+
+.nb-callout-toggle-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 1.4rem;
+  height: 1.4rem;
+  flex-shrink: 0;
+  border: 0;
+  border-radius: 9999px;
+  background: transparent;
+  color: var(--nb-muted);
+  cursor: pointer;
+  transition: background-color 0.14s ease, color 0.14s ease;
+}
+
+.nb-callout-toggle-btn:hover {
+  background: rgba(15, 23, 42, 0.07);
+  color: var(--nb-text);
+}
+
+.dark .nb-callout-toggle-btn:hover {
+  background: rgba(255, 255, 255, 0.1);
+}
+
+.nb-callout-toggle-btn.is-open svg {
+  transform: rotate(90deg);
+}
+
+.nb-callout-collapsed-badge {
+  flex-shrink: 0;
+  padding: 0.12rem 0.52rem;
+  border-radius: 9999px;
+  color: var(--nb-text-secondary);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.4;
+  cursor: pointer;
+}
+
+.nb-callout-collapsed-badge:hover {
+  color: var(--nb-accent);
+}
+
+.nb-callout.is-collapsed .nb-callout-content > :not(:first-child),
+.nb-callout.is-collapsed .nb-callout-content > [data-node-view-content-react] > :not(:first-child) {
+  display: none !important;
+}
+
+.nb-callout-content > * + *,
+.nb-callout-content > [data-node-view-content-react] > * + * {
   margin-top: 0.45rem;
 }
 
@@ -535,11 +591,18 @@
 .nb-inline-math {
   position: relative;
   display: inline-block;
+  max-width: 100%;
   vertical-align: baseline;
   border-radius: 4px;
   padding: 0 0.16em;
   cursor: pointer;
   transition: background-color 0.15s ease;
+}
+
+.nb-inline-math .katex {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 .nb-inline-math:hover,
@@ -564,10 +627,14 @@
 
 .nb-math-block {
   position: relative;
+  width: 100%;
   max-width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
   margin: 0.85rem 0;
   border-radius: 12px;
   border: 1px solid transparent;
+  overflow: hidden;
   cursor: default;
   transition: border-color 0.15s ease, background-color 0.15s ease;
 }
@@ -616,14 +683,21 @@ html:not([data-nb-math-bg-custom='on']) .nb-math-block[data-bg-color='default'].
 
 .nb-math-block-display {
   position: relative;
+  width: 100%;
   max-width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
   padding: 0.75rem 1.25rem;
   cursor: pointer;
   overflow-x: auto;
 }
 
 .nb-math-katex-wrap {
+  width: 100%;
   max-width: 100%;
+  min-width: 0;
+  overflow-x: auto;
+  overflow-y: hidden;
 }
 
 .nb-math-katex-wrap .katex-display {
@@ -631,6 +705,37 @@ html:not([data-nb-math-bg-custom='on']) .nb-math-block[data-bg-color='default'].
   overflow-x: auto;
   overflow-y: hidden;
   margin: 0.25rem 0;
+}
+
+.nb-math-katex-wrap .katex-display > .katex {
+  white-space: normal;
+  max-width: 100%;
+}
+
+.nb-math-katex-wrap .katex-display > .katex > .katex-html {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  line-height: 1.6;
+}
+
+.nb-math-katex-wrap .katex-display .katex-html > .base {
+  display: inline-block;
+  max-width: 100%;
+  margin-top: 0.12em;
+  margin-bottom: 0.12em;
+}
+
+.nb-math-editor-textarea {
+  display: block;
+  box-sizing: border-box;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  overflow-x: hidden;
 }
 
 .nb-math-block-empty {
@@ -802,6 +907,7 @@ html[data-nb-glass='off'] .nb-code-block-header {
 /* Simple Tables (supporting LaTeX & full inline rich text) */
 .nb-prosemirror .tableWrapper {
   margin: 0.9rem 0;
+  max-width: 100%;
   overflow-x: auto;
   border-radius: 10px;
 }
@@ -811,19 +917,20 @@ html[data-nb-glass='off'] .nb-code-block-header {
   table-layout: fixed;
   width: 100%;
   margin: 0;
-  overflow: hidden;
 }
 
 .nb-prosemirror th,
 .nb-prosemirror td {
   position: relative;
   min-width: 72px;
-  overflow: hidden;
   border: 1px solid var(--nb-border);
   padding: 0.5rem 0.75rem;
   vertical-align: top;
   text-align: left;
   box-sizing: border-box;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 .nb-prosemirror th {
@@ -834,6 +941,39 @@ html[data-nb-glass='off'] .nb-code-block-header {
 .nb-prosemirror td > p,
 .nb-prosemirror th > p {
   margin: 0;
+  min-width: 0;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.nb-prosemirror td code,
+.nb-prosemirror th code {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.nb-prosemirror td a,
+.nb-prosemirror th a {
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.nb-prosemirror td .nb-inline-math,
+.nb-prosemirror th .nb-inline-math,
+.nb-prosemirror td .katex,
+.nb-prosemirror th .katex {
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.nb-prosemirror td img,
+.nb-prosemirror th img {
+  max-width: 100%;
+  height: auto;
 }
 
 .nb-prosemirror .selectedCell::after {

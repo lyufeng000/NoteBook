@@ -141,20 +141,19 @@ pub fn resolve_group(store: &NotebookStore, identifier: &str) -> CliResult<Group
     }
 }
 
-/// Resolve target group for `nb page create`:
-/// - When `--group` is omitted, uses the first active group (or creates `"默认笔记本"` on an empty DB).
-/// - When `--group` is specified, matches existing group by id/name, or creates a new group if a non-`grp_` name was given.
-pub fn resolve_or_create_group(
+/// Resolve target group for `nb page create`, also reporting whether a brand-new group was created
+/// (so callers can roll back on failure without leaving an empty orphan group behind).
+pub fn resolve_or_create_group_tracked(
     store: &mut NotebookStore,
     group_arg: Option<&str>,
-) -> CliResult<Group> {
+) -> CliResult<(Group, bool)> {
     if let Some(raw) = group_arg {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
             return Err(CliError::Validation("Group name cannot be empty".into()));
         }
         match resolve_group(store, trimmed) {
-            Ok(g) => return Ok(g),
+            Ok(g) => return Ok((g, false)),
             Err(CliError::Core(CoreError::GroupNotFound { .. })) => {
                 if trimmed.starts_with("gp_") || trimmed.starts_with("grp_") {
                     return Err(CoreError::GroupNotFound {
@@ -166,7 +165,7 @@ pub fn resolve_or_create_group(
                     name: trimmed.to_string(),
                     sort_order: None,
                 })?;
-                return Ok(created);
+                return Ok((created, true));
             }
             Err(other) => return Err(other),
         }
@@ -174,12 +173,15 @@ pub fn resolve_or_create_group(
 
     let groups = store.list_groups(false)?;
     if let Some(first) = groups.into_iter().next() {
-        Ok(first)
+        Ok((first, false))
     } else {
-        Ok(store.create_group(CreateGroupInput {
-            name: "默认笔记本".to_string(),
-            sort_order: Some(1000.0),
-        })?)
+        Ok((
+            store.create_group(CreateGroupInput {
+                name: "默认笔记本".to_string(),
+                sort_order: Some(1000.0),
+            })?,
+            true,
+        ))
     }
 }
 

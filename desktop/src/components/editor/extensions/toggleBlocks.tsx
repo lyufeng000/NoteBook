@@ -285,9 +285,42 @@ export function findParentToggleFromSummary(doc: ProseMirrorNode, summaryPos: nu
 
 const inFlightToggleLoads = new WeakMap<Editor, Map<string, Promise<boolean>>>()
 
+const COLLAPSIBLE_NODE_TYPES = new Set(['toggleHeading', 'toggleBlock', 'callout'])
+
+function isToggleContainer(typeName: string): boolean {
+  return typeName === 'toggleHeading' || typeName === 'toggleBlock'
+}
+
+function isExpandableContainer(typeName: string): boolean {
+  return (
+    typeName === 'toggleHeading' ||
+    typeName === 'toggleBlock' ||
+    typeName === 'callout' ||
+    typeName === 'blockquote'
+  )
+}
+
 /**
- * Toggle expand/collapse on a collapsible block (`toggleHeading` or `toggleBlock`).
- * Handles lazy-loading child blocks via `onLoadChildBlocks` when `childrenLoaded === false`.
+ * Returns true if at least one collapsible block (`toggleHeading`, `toggleBlock`,
+ * or `callout`) in the document is currently collapsed.
+ */
+export function hasCollapsedCollapsibles(doc: ProseMirrorNode): boolean {
+  let found = false
+  doc.descendants((node) => {
+    if (found) return false
+    if (COLLAPSIBLE_NODE_TYPES.has(node.type.name) && Boolean(node.attrs.collapsed)) {
+      found = true
+      return false
+    }
+    return true
+  })
+  return found
+}
+
+/**
+ * Toggle expand/collapse on a collapsible block (`toggleHeading`, `toggleBlock`, `callout`,
+ * or `blockquote`). Handles lazy-loading child blocks via `onLoadChildBlocks` when
+ * `childrenLoaded === false`.
  */
 export async function setCollapsibleState(
   editor: Editor,
@@ -299,24 +332,41 @@ export async function setCollapsibleState(
   const target = findBlockNodePos(editor.state.doc, blockId)
   if (!target) return false
   const { pos, node } = target
-  if (node.type.name !== 'toggleHeading' && node.type.name !== 'toggleBlock') return false
+  if (!isExpandableContainer(node.type.name)) return false
 
+  const isToggle = isToggleContainer(node.type.name)
+  const isCallout = node.type.name === 'callout'
   const currentlyCollapsed = Boolean(node.attrs.collapsed)
   const childrenLoaded = node.attrs.childrenLoaded !== false
 
-  // Collapsing: update parent & body attrs atomically (ToggleBody NodeView unmounts DOM!)
+  // Collapsing: update container attrs atomically
   if (nextCollapsed) {
     if (currentlyCollapsed) return true
-    const summarySize = node.child(0).nodeSize
-    const bodyPos = pos + 1 + summarySize
-    const bodyNode = node.child(1)
     const tr = editor.state.tr
-    tr.setNodeMarkup(pos, undefined, { ...node.attrs, collapsed: true })
-    tr.setNodeMarkup(bodyPos, undefined, { ...bodyNode.attrs, collapsed: true })
-    // Move cursor out if selection was inside the body being collapsed
-    const { from } = editor.state.selection
-    if (from > bodyPos && from < pos + node.nodeSize) {
-      tr.setSelection(TextSelection.near(tr.doc.resolve(pos + 1 + summarySize - 1), -1))
+    if (isToggle) {
+      const summarySize = node.child(0).nodeSize
+      const bodyPos = pos + 1 + summarySize
+      const bodyNode = node.child(1)
+      tr.setNodeMarkup(pos, undefined, { ...node.attrs, collapsed: true })
+      tr.setNodeMarkup(bodyPos, undefined, { ...bodyNode.attrs, collapsed: true })
+      // Move cursor out if selection was inside the body being collapsed
+      const { from } = editor.state.selection
+      if (from > bodyPos && from < pos + node.nodeSize) {
+        tr.setSelection(TextSelection.near(tr.doc.resolve(pos + 1 + summarySize - 1), -1))
+      }
+    } else {
+      tr.setNodeMarkup(pos, undefined, {
+        ...node.attrs,
+        collapsed: true,
+        ...(isCallout ? { collapsible: true } : {}),
+      })
+      if (node.childCount > 0) {
+        const firstChildEnd = pos + 1 + node.child(0).nodeSize - 1
+        const { from } = editor.state.selection
+        if (from > firstChildEnd && from < pos + node.nodeSize) {
+          tr.setSelection(TextSelection.near(tr.doc.resolve(firstChildEnd), -1))
+        }
+      }
     }
     tr.setMeta('nbToggleOperation', true)
     editor.view.dispatch(tr)
@@ -345,6 +395,7 @@ export async function setCollapsibleState(
         const fresh = findBlockNodePos(editor.state.doc, blockId)
         if (!fresh) return false
         const freshNode = fresh.node
+        if (!isExpandableContainer(freshNode.type.name)) return false
         if (freshNode.attrs.childrenLoaded !== false) {
           // Already hydrated by an earlier operation
           return !freshNode.attrs.collapsed
@@ -352,53 +403,86 @@ export async function setCollapsibleState(
             : setCollapsibleState(editor, blockId, false, ctx)
         }
         const freshPos = fresh.pos
-        const summaryNode = freshNode.child(0)
-        const bodyNode = freshNode.child(1)
-        const summaryPos = freshPos + 1
-        const bodyPos = summaryPos + summaryNode.nodeSize
 
-        const childJsonNodes =
-          loadedBlocks.length > 0 ? blocksToTipTapNodes(loadedBlocks) : [createEmptyParagraphJson()]
-        const pmChildren: ProseMirrorNode[] = []
-        for (const jsonNode of childJsonNodes) {
-          try {
-            pmChildren.push(editor.schema.nodeFromJSON(jsonNode))
-          } catch {
-            pmChildren.push(editor.schema.nodeFromJSON(createEmptyParagraphJson()))
+        if (isToggleContainer(freshNode.type.name)) {
+          const summaryNode = freshNode.child(0)
+          const bodyNode = freshNode.child(1)
+          const summaryPos = freshPos + 1
+          const bodyPos = summaryPos + summaryNode.nodeSize
+
+          const childJsonNodes =
+            loadedBlocks.length > 0 ? blocksToTipTapNodes(loadedBlocks) : [createEmptyParagraphJson()]
+          const pmChildren: ProseMirrorNode[] = []
+          for (const jsonNode of childJsonNodes) {
+            try {
+              pmChildren.push(editor.schema.nodeFromJSON(jsonNode))
+            } catch {
+              pmChildren.push(editor.schema.nodeFromJSON(createEmptyParagraphJson()))
+            }
           }
+
+          const newBody = editor.schema.nodes.toggleBody.create(
+            { ...bodyNode.attrs, collapsed: false },
+            pmChildren
+          )
+
+          const prevSel = editor.state.selection
+          const selInSummary =
+            prevSel.from >= summaryPos && prevSel.to <= summaryPos + summaryNode.nodeSize
+
+          // Mutate parent attrs, summary attrs, and replace ONLY toggleBody so ToggleSummary NodeView & cursor stay intact!
+          const tr = editor.state.tr
+          tr.setNodeMarkup(freshPos, undefined, {
+            ...freshNode.attrs,
+            collapsed: false,
+            childrenLoaded: true,
+            hasChildren: loadedBlocks.length > 0,
+            childrenCount: loadedBlocks.length,
+          })
+          tr.setNodeMarkup(summaryPos, undefined, {
+            ...summaryNode.attrs,
+            collapsed: false,
+            childrenLoaded: true,
+            hiddenCount: loadedBlocks.length,
+          })
+          tr.replaceWith(bodyPos, bodyPos + bodyNode.nodeSize, newBody)
+          if (selInSummary) {
+            const maxPos = tr.doc.content.size
+            const sFrom = Math.max(0, Math.min(maxPos, prevSel.from))
+            const sTo = Math.max(0, Math.min(maxPos, prevSel.to))
+            tr.setSelection(TextSelection.create(tr.doc, sFrom, sTo))
+          }
+          tr.setMeta('addToHistory', false)
+          tr.setMeta('nbToggleOperation', true)
+          editor.view.dispatch(tr)
+          ctx.onToggleFoldPersist()
+          return true
         }
 
-        const newBody = editor.schema.nodes.toggleBody.create(
-          { ...bodyNode.attrs, collapsed: false },
-          pmChildren
-        )
-
-        const prevSel = editor.state.selection
-        const selInSummary =
-          prevSel.from >= summaryPos && prevSel.to <= summaryPos + summaryNode.nodeSize
-
-        // Mutate parent attrs, summary attrs, and replace ONLY toggleBody so ToggleSummary NodeView & cursor stay intact!
+        // Callout / Blockquote container lazy hydration: append loaded child blocks after existing header child
+        const pmChildren: ProseMirrorNode[] = []
+        if (loadedBlocks.length > 0) {
+          for (const jsonNode of blocksToTipTapNodes(loadedBlocks)) {
+            try {
+              pmChildren.push(editor.schema.nodeFromJSON(jsonNode))
+            } catch {
+              pmChildren.push(editor.schema.nodeFromJSON(createEmptyParagraphJson()))
+            }
+          }
+        }
         const tr = editor.state.tr
+        if (pmChildren.length > 0) {
+          const insertPos = freshPos + freshNode.nodeSize - 1
+          tr.insert(insertPos, pmChildren)
+        }
         tr.setNodeMarkup(freshPos, undefined, {
           ...freshNode.attrs,
           collapsed: false,
+          ...(freshNode.type.name === 'callout' ? { collapsible: true } : {}),
           childrenLoaded: true,
-          hasChildren: loadedBlocks.length > 0,
+          hasChildren: loadedBlocks.length > 0 || freshNode.childCount > 1,
           childrenCount: loadedBlocks.length,
         })
-        tr.setNodeMarkup(summaryPos, undefined, {
-          ...summaryNode.attrs,
-          collapsed: false,
-          childrenLoaded: true,
-          hiddenCount: loadedBlocks.length,
-        })
-        tr.replaceWith(bodyPos, bodyPos + bodyNode.nodeSize, newBody)
-        if (selInSummary) {
-          const maxPos = tr.doc.content.size
-          const sFrom = Math.max(0, Math.min(maxPos, prevSel.from))
-          const sTo = Math.max(0, Math.min(maxPos, prevSel.to))
-          tr.setSelection(TextSelection.create(tr.doc, sFrom, sTo))
-        }
         tr.setMeta('addToHistory', false)
         tr.setMeta('nbToggleOperation', true)
         editor.view.dispatch(tr)
@@ -419,17 +503,25 @@ export async function setCollapsibleState(
     return loadPromise
   }
 
-  // Already loaded: simply expand (ensure at least one empty paragraph inside body so user can type)
+  // Already loaded: simply expand
   if (!currentlyCollapsed) return true
-  const summaryNode = node.child(0)
-  const bodyNode = node.child(1)
-  const bodyPos = pos + 1 + summaryNode.nodeSize
   const tr = editor.state.tr
-  tr.setNodeMarkup(pos, undefined, { ...node.attrs, collapsed: false })
-  tr.setNodeMarkup(bodyPos, undefined, { ...bodyNode.attrs, collapsed: false })
-  if (bodyNode.childCount === 0) {
-    const emptyP = editor.schema.nodeFromJSON(createEmptyParagraphJson())
-    tr.insert(bodyPos + 1, emptyP)
+  if (isToggle) {
+    const summaryNode = node.child(0)
+    const bodyNode = node.child(1)
+    const bodyPos = pos + 1 + summaryNode.nodeSize
+    tr.setNodeMarkup(pos, undefined, { ...node.attrs, collapsed: false })
+    tr.setNodeMarkup(bodyPos, undefined, { ...bodyNode.attrs, collapsed: false })
+    if (bodyNode.childCount === 0) {
+      const emptyP = editor.schema.nodeFromJSON(createEmptyParagraphJson())
+      tr.insert(bodyPos + 1, emptyP)
+    }
+  } else {
+    tr.setNodeMarkup(pos, undefined, {
+      ...node.attrs,
+      collapsed: false,
+      ...(isCallout ? { collapsible: true } : {}),
+    })
   }
   tr.setMeta('nbToggleOperation', true)
   editor.view.dispatch(tr)
@@ -438,7 +530,7 @@ export async function setCollapsibleState(
 }
 
 /**
- * Expand all collapsed ancestor toggles leading to `blockId` (supports both in-memory
+ * Expand all collapsed ancestor toggles/callouts leading to `blockId` (supports both in-memory
  * collapsed nodes and lazy-unloaded nodes on disk!).
  */
 export async function expandPathToBlockInEditor(
@@ -465,7 +557,7 @@ export async function expandPathToBlockInEditor(
     const collapsedIds: string[] = []
     for (let d = 1; d <= $pos.depth; d++) {
       const anc = $pos.node(d)
-      if ((anc.type.name === 'toggleHeading' || anc.type.name === 'toggleBlock') && anc.attrs.collapsed) {
+      if (isExpandableContainer(anc.type.name) && anc.attrs.collapsed) {
         if (typeof anc.attrs.blockId === 'string') {
           collapsedIds.push(anc.attrs.blockId)
         }
@@ -476,10 +568,18 @@ export async function expandPathToBlockInEditor(
       for (const ancId of collapsedIds) {
         const hit = findBlockNodePos(tr.doc, ancId)
         if (!hit) continue
-        const sSize = hit.node.child(0).nodeSize
-        const bPos = hit.pos + 1 + sSize
-        tr.setNodeMarkup(hit.pos, undefined, { ...hit.node.attrs, collapsed: false })
-        tr.setNodeMarkup(bPos, undefined, { ...hit.node.child(1).attrs, collapsed: false })
+        if (isToggleContainer(hit.node.type.name)) {
+          const sSize = hit.node.child(0).nodeSize
+          const bPos = hit.pos + 1 + sSize
+          tr.setNodeMarkup(hit.pos, undefined, { ...hit.node.attrs, collapsed: false })
+          tr.setNodeMarkup(bPos, undefined, { ...hit.node.child(1).attrs, collapsed: false })
+        } else {
+          tr.setNodeMarkup(hit.pos, undefined, {
+            ...hit.node.attrs,
+            collapsed: false,
+            ...(hit.node.type.name === 'callout' ? { collapsible: true } : {}),
+          })
+        }
       }
       tr.setMeta('nbToggleOperation', true)
       editor.view.dispatch(tr)
@@ -491,13 +591,13 @@ export async function expandPathToBlockInEditor(
     return true
   }
 
-  // 3. Fallback BFS across lazy-unloaded collapsed toggles when ancestor chain wasn't provided
+  // 3. Fallback BFS across lazy-unloaded collapsed containers when ancestor chain wasn't provided
   const visited = new Set<string>()
   for (let pass = 0; pass < 8; pass++) {
     const unloadedIds: string[] = []
     editor.state.doc.descendants((node) => {
       if (
-        (node.type.name === 'toggleHeading' || node.type.name === 'toggleBlock') &&
+        isExpandableContainer(node.type.name) &&
         node.attrs.childrenLoaded === false &&
         typeof node.attrs.blockId === 'string' &&
         !visited.has(node.attrs.blockId)
@@ -523,14 +623,14 @@ export async function expandAllCollapsibles(
   editor: Editor,
   ctx: Pick<EditorContextValue, 'onLoadChildBlocks' | 'setBlockLoading' | 'onToggleFoldPersist' | 'onNotify'>
 ): Promise<void> {
-  // Loop until no unvisited collapsed or unloaded toggles remain (handles nested lazy loads safely)
+  // Loop until no unvisited collapsed or unloaded toggles/callouts remain (handles nested lazy loads safely)
   const visited = new Set<string>()
   for (let depth = 0; depth < 12; depth++) {
     if (editor.isDestroyed) break
     const collapsedIds: string[] = []
     editor.state.doc.descendants((node) => {
       if (
-        (node.type.name === 'toggleHeading' || node.type.name === 'toggleBlock') &&
+        COLLAPSIBLE_NODE_TYPES.has(node.type.name) &&
         (node.attrs.collapsed || node.attrs.childrenLoaded === false) &&
         typeof node.attrs.blockId === 'string' &&
         !visited.has(node.attrs.blockId)
@@ -551,12 +651,18 @@ export async function expandAllCollapsibles(
 export function collapseAllCollapsibles(editor: Editor, onPersist?: () => void): void {
   const tr = editor.state.tr
   let changed = false
-  const updates: Array<{ pos: number; bodyPos: number }> = []
+  const updates: Array<{ pos: number; bodyPos: number | null }> = []
 
   editor.state.doc.descendants((node, pos) => {
-    if ((node.type.name === 'toggleHeading' || node.type.name === 'toggleBlock') && !node.attrs.collapsed) {
+    if (isToggleContainer(node.type.name) && !node.attrs.collapsed) {
       const sSize = node.child(0).nodeSize
       updates.push({ pos, bodyPos: pos + 1 + sSize })
+    } else if (
+      node.type.name === 'callout' &&
+      !node.attrs.collapsed &&
+      Boolean(node.attrs.collapsible)
+    ) {
+      updates.push({ pos, bodyPos: null })
     }
     return true
   })
@@ -565,10 +671,16 @@ export function collapseAllCollapsibles(editor: Editor, onPersist?: () => void):
   for (let i = updates.length - 1; i >= 0; i--) {
     const { pos, bodyPos } = updates[i]
     const pNode = tr.doc.nodeAt(pos)
-    const bNode = tr.doc.nodeAt(bodyPos)
-    if (pNode && bNode) {
-      tr.setNodeMarkup(pos, undefined, { ...pNode.attrs, collapsed: true })
-      tr.setNodeMarkup(bodyPos, undefined, { ...bNode.attrs, collapsed: true })
+    if (!pNode) continue
+    if (bodyPos !== null) {
+      const bNode = tr.doc.nodeAt(bodyPos)
+      if (bNode) {
+        tr.setNodeMarkup(pos, undefined, { ...pNode.attrs, collapsed: true })
+        tr.setNodeMarkup(bodyPos, undefined, { ...bNode.attrs, collapsed: true })
+        changed = true
+      }
+    } else {
+      tr.setNodeMarkup(pos, undefined, { ...pNode.attrs, collapsed: true, collapsible: true })
       changed = true
     }
   }
@@ -1155,7 +1267,7 @@ export const ToggleHeading = Node.create({
             return true
           })
 
-          // Prevent cursor from ever getting trapped inside a collapsed toggleBody
+          // Prevent cursor from ever getting trapped inside a collapsed toggleBody or hidden callout children
           const $from = tr.selection.$from
           for (let d = $from.depth; d > 0; d--) {
             const n = $from.node(d)
@@ -1164,6 +1276,13 @@ export const ToggleHeading = Node.create({
               const parentNode = $from.node(d - 1)
               const summaryEnd = parentPos + 1 + parentNode.child(0).nodeSize - 1
               tr.setSelection(TextSelection.near(tr.doc.resolve(summaryEnd), -1))
+              modified = true
+              break
+            }
+            if (n.type.name === 'callout' && n.attrs.collapsed && $from.index(d) > 0 && n.childCount > 0) {
+              const calloutPos = $from.before(d)
+              const firstChildEnd = calloutPos + 1 + n.child(0).nodeSize - 1
+              tr.setSelection(TextSelection.near(tr.doc.resolve(firstChildEnd), -1))
               modified = true
               break
             }

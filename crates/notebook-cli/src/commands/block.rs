@@ -251,6 +251,12 @@ pub fn run_block(
                 })?;
                 next_content_json = Some(parsed.to_string());
             } else if let Some(plain_text) = text.as_deref() {
+                if effective_type == "table" {
+                    return Err(CliError::Validation(
+                        "Block type 'table' cannot be populated with --text; provide TipTap tableRow JSON via --content-json, a 2D 'table_data' array via --props-json, or import Markdown tables via `nb page create --markdown`."
+                            .into(),
+                    ));
+                }
                 if effective_type == "math_block" {
                     let base_props_str = next_props_json.as_deref().unwrap_or(&existing.props_json);
                     let mut obj = parse_props_object(Some(base_props_str))?;
@@ -423,6 +429,12 @@ fn build_insert_content_and_props(
     }
 
     if let Some(t) = text {
+        if block_type == "table" {
+            return Err(CliError::Validation(
+                "Block type 'table' cannot be populated with --text; provide TipTap tableRow JSON via --content-json, a 2D 'table_data' array via --props-json, or import Markdown tables via `nb page create --markdown`."
+                    .into(),
+            ));
+        }
         if block_type == "math_block" {
             props
                 .entry("latex".to_string())

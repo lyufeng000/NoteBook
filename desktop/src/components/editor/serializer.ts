@@ -306,26 +306,58 @@ export function blockToTipTapNode(block: Block): JSONContent {
         content: normalizeListContent(block),
       }
 
-    case 'quote':
+    case 'quote': {
+      const collapsed = Boolean(props.collapsed)
+      const hasExplicitChildrenArray = Array.isArray(block.children)
+      const diskChildrenCount =
+        block.children_count ?? (hasExplicitChildrenArray ? block.children!.length : 0)
+      const hasUnloadedChildren =
+        !hasExplicitChildrenArray && (Boolean(props.has_children) || diskChildrenCount > 0)
+      const childrenLoaded = !hasUnloadedChildren
+      const hasChildren =
+        hasUnloadedChildren || (hasExplicitChildrenArray && block.children!.length > 0)
+      const childrenCount = hasExplicitChildrenArray ? block.children!.length : diskChildrenCount
       return {
         type: 'blockquote',
         attrs: {
           blockId: id,
           bgColor: normalizeBgColor(props.bg_color),
+          collapsed,
+          hasChildren,
+          childrenLoaded,
+          childrenCount,
         },
         content: normalizeContainerChildren(block),
       }
+    }
 
-    case 'callout':
+    case 'callout': {
+      const collapsed = Boolean(props.collapsed)
+      const hasExplicitChildrenArray = Array.isArray(block.children)
+      const diskChildrenCount =
+        block.children_count ?? (hasExplicitChildrenArray ? block.children!.length : 0)
+      const hasUnloadedChildren =
+        !hasExplicitChildrenArray && (Boolean(props.has_children) || diskChildrenCount > 0)
+      const childrenLoaded = !hasUnloadedChildren
+      const hasChildren =
+        hasUnloadedChildren || (hasExplicitChildrenArray && block.children!.length > 0)
+      const childrenCount = hasExplicitChildrenArray ? block.children!.length : diskChildrenCount
+      const collapsible = typeof props.collapsed === 'boolean' || hasUnloadedChildren
       return {
         type: 'callout',
         attrs: {
           blockId: id,
           icon: typeof props.icon === 'string' && props.icon.length > 0 ? props.icon : '✦',
           bgColor: normalizeBgColor(props.bg_color ?? 'default'),
+          collapsed,
+          collapsible,
+          hasChildren,
+          childrenLoaded,
+          childrenCount,
         },
         content: normalizeContainerChildren(block),
       }
+    }
 
     case 'divider':
       return {
@@ -547,6 +579,9 @@ function serializeNodeToBlock(
 
       if (!childrenLoaded) {
         props.has_children = Boolean(node.attrs.hasChildren)
+        if (collapsed && Boolean(node.attrs.hasChildren)) {
+          props.preserve_unloaded_children = true
+        }
         return {
           id: blockId,
           page_id: pageId,
@@ -596,10 +631,13 @@ function serializeNodeToBlock(
     case 'blockquote':
     case 'callout': {
       const isCallout = node.type.name === 'callout'
+      const collapsed = Boolean(node.attrs.collapsed)
+      const childrenLoaded = node.attrs.childrenLoaded !== false
+      const hasUnloadedChildren = collapsed && Boolean(node.attrs.hasChildren) && !childrenLoaded
       const firstChild = node.childCount > 0 ? node.child(0) : null
       let inlineContent: JSONContent[] = []
       const extraChildren: Block[] = []
-      let plainParts: string[] = []
+      let plainText = ''
 
       if (
         firstChild &&
@@ -607,12 +645,11 @@ function serializeNodeToBlock(
         (firstChild.content.size > 0 || node.childCount === 1)
       ) {
         inlineContent = (firstChild.toJSON() as JSONContent).content ?? []
-        plainParts.push(extractInlinePlainText(firstChild))
+        plainText = extractInlinePlainText(firstChild)
         for (let i = 1; i < node.childCount; i++) {
           const b = serializeNodeToBlock(node.child(i), pageId, blockId, i * 1000, now)
           if (b) {
             extraChildren.push(b)
-            if (b.plain_text) plainParts.push(b.plain_text)
           }
         }
       } else {
@@ -620,7 +657,6 @@ function serializeNodeToBlock(
           const b = serializeNodeToBlock(node.child(i), pageId, blockId, (i + 1) * 1000, now)
           if (b) {
             extraChildren.push(b)
-            if (b.plain_text) plainParts.push(b.plain_text)
           }
         }
       }
@@ -631,6 +667,27 @@ function serializeNodeToBlock(
       if (isCallout) {
         props.icon = typeof node.attrs.icon === 'string' ? node.attrs.icon : '✦'
       }
+      if (collapsed) {
+        props.collapsed = true
+      }
+
+      if (hasUnloadedChildren && extraChildren.length === 0) {
+        props.has_children = true
+        props.preserve_unloaded_children = true
+        return {
+          id: blockId,
+          page_id: pageId,
+          parent_block_id: parentBlockId,
+          type: isCallout ? 'callout' : 'quote',
+          sort_order: sortOrder,
+          props,
+          content: inlineContent,
+          plain_text: plainText.trim(),
+          updated_at: now,
+          children: undefined,
+          children_count: Number(node.attrs.childrenCount ?? 0),
+        }
+      }
 
       return {
         id: blockId,
@@ -640,9 +697,9 @@ function serializeNodeToBlock(
         sort_order: sortOrder,
         props,
         content: inlineContent,
-        plain_text: plainParts.join('\n').trim(),
+        plain_text: plainText.trim(),
         updated_at: now,
-        children: extraChildren.length > 0 ? extraChildren : undefined,
+        children: extraChildren,
         children_count: extraChildren.length,
       }
     }
@@ -854,7 +911,7 @@ export function extractTocItemsFromDoc(doc: ProseMirrorNode): TocItem[] {
           walk(body, blockId ? [...ancestors, blockId] : ancestors)
         }
       } else if (name === 'callout' || name === 'blockquote') {
-        walk(child, ancestors)
+        walk(child, blockId && Boolean(child.attrs.collapsed) ? [...ancestors, blockId] : ancestors)
       }
     }
   }
@@ -891,7 +948,7 @@ export function extractTocItemsFromBlocks(blocks: Block[]): TocItem[] {
       } else if (b.type === 'toggle' && b.children?.length) {
         walk(b.children, [...ancestors, b.id])
       } else if (b.children?.length) {
-        walk(b.children, ancestors)
+        walk(b.children, Boolean(b.props.collapsed) ? [...ancestors, b.id] : ancestors)
       }
     }
   }

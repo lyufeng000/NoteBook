@@ -480,6 +480,11 @@ export function AdaptiveGlassSelect({
           onChange={(e) => onValueChange?.(e.target.value)}
           className="h-9 w-full rounded-xl border border-[var(--nb-border)] bg-[var(--nb-bg)] px-3 text-xs text-[var(--nb-text)] outline-none focus:border-[var(--nb-accent)]"
         >
+          {placeholder && !value && (
+            <option value="" disabled>
+              {placeholder}
+            </option>
+          )}
           {options.map((o) => (
             <option key={o.value} value={o.value} disabled={o.disabled}>
               {typeof o.label === 'string' ? o.label : o.value}

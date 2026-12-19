@@ -1,5 +1,4 @@
-use std::collections::{HashMap, HashSet};
-use std::fs;
+use std::collections::HashMap;
 use std::path::Path;
 
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
@@ -7,10 +6,15 @@ use base64::Engine;
 use serde_json::Value;
 
 use crate::config::normalize_hex_color;
+use crate::db::ReadTransactionGuard;
 use crate::error::{CoreError, CoreResult};
 use crate::io::{HtmlExportOptions, StaticExportResult};
 use crate::models::{Block, Page, PageTreeNode};
-use crate::repo::{collect_descendant_page_ids, extract_sha256_hashes, is_block_collapsed};
+use crate::paths::{atomic_write_file, validate_protected_output_file};
+use crate::repo::{
+    collect_descendant_page_ids, collect_explicit_asset_hashes_for_export,
+    extract_nb_asset_url_hash, is_block_collapsed,
+};
 use crate::NotebookStore;
 
 /// Export a single page, a sub-page tree, or the entire notebook as a self-contained,
@@ -29,90 +33,91 @@ pub fn export_html(
     dest_path: &Path,
     opts: &HtmlExportOptions,
 ) -> CoreResult<StaticExportResult> {
-    if dest_path.as_os_str().is_empty() {
-        return Err(CoreError::Validation(
-            "HTML export destination path cannot be empty".into(),
-        ));
+    // Validate destination and scope options BEFORE creating any directories or files.
+    validate_protected_output_file(dest_path, store.db().path(), store.config_path())?;
+    match opts.root_page_identifier.as_deref() {
+        Some(raw) if raw.trim().is_empty() => {
+            return Err(CoreError::Validation(
+                "root_page_identifier cannot be blank when specified".into(),
+            ));
+        }
+        None if !opts.include_children => {
+            return Err(CoreError::Validation(
+                "include_children=false requires a non-empty root_page_identifier".into(),
+            ));
+        }
+        _ => {}
     }
-    if dest_path.is_dir() {
-        return Err(CoreError::Validation(format!(
-            "HTML export destination must be a file path, not a directory: {}",
-            dest_path.display()
-        )));
-    }
-    if let Some(current_db) = store.db().path() {
-        if let Ok(c_db) = fs::canonicalize(current_db) {
-            if let Ok(c_dest) = fs::canonicalize(dest_path) {
-                if c_db == c_dest {
-                    return Err(CoreError::Validation(
-                        "Cannot overwrite the currently open notebook database with HTML export"
-                            .into(),
-                    ));
+
+    // Read page tree, blocks, and explicitly referenced assets under one consistent read transaction.
+    let (pages_with_depth, blocks_by_page, total_blocks, asset_data_uris) = {
+        let _read_tx = ReadTransactionGuard::begin(store.db().conn())?;
+
+        // Collect ordered `(page, depth)` list.
+        let pages_with_depth: Vec<(Page, usize)> = match opts.root_page_identifier.as_deref() {
+            Some(ident) => {
+                let root = store.resolve_page(ident.trim())?;
+                if opts.include_children {
+                    let desc_ids = collect_descendant_page_ids(store.db().conn(), &root.id, true)?;
+                    let mut sub_pages = vec![root.clone()];
+                    for id in desc_ids {
+                        sub_pages.push(store.get_page(&id)?);
+                    }
+                    flatten_subtree_with_depth(&root.id, &sub_pages)
+                } else {
+                    vec![(root, 0)]
                 }
             }
-        }
-    }
-    if let Some(parent) = dest_path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)?;
-        }
-    }
-
-    // Collect ordered `(page, depth)` list.
-    let pages_with_depth: Vec<(Page, usize)> = match opts.root_page_identifier.as_deref() {
-        Some(ident) if !ident.trim().is_empty() => {
-            let root = store.resolve_page(ident.trim())?;
-            if opts.include_children {
-                let desc_ids = collect_descendant_page_ids(store.db().conn(), &root.id, true)?;
-                let mut sub_pages = vec![root.clone()];
-                for id in desc_ids {
-                    sub_pages.push(store.get_page(&id)?);
+            None => {
+                let workspace = store.get_workspace_tree()?;
+                let mut out = Vec::new();
+                for gt in workspace.groups {
+                    flatten_tree_nodes(&gt.pages, 0, &mut out);
                 }
-                flatten_subtree_with_depth(&root.id, &sub_pages)
-            } else {
-                vec![(root, 0)]
+                out
             }
+        };
+
+        if pages_with_depth.is_empty() {
+            return Err(CoreError::Validation(
+                "No active pages available to export".into(),
+            ));
         }
-        _ => {
-            let workspace = store.get_workspace_tree()?;
-            let mut out = Vec::new();
-            for gt in workspace.groups {
-                flatten_tree_nodes(&gt.pages, 0, &mut out);
-            }
-            out
+
+        // Fetch blocks & ONLY explicitly referenced media assets (never arbitrary text SHA-256).
+        let mut blocks_by_page: HashMap<String, Vec<Block>> =
+            HashMap::with_capacity(pages_with_depth.len());
+        let mut all_pages: Vec<Page> = Vec::with_capacity(pages_with_depth.len());
+        let mut all_blocks: Vec<Block> = Vec::new();
+        let mut total_blocks = 0_usize;
+
+        for (page, _) in &pages_with_depth {
+            let blocks = store.get_page_blocks(&page.id)?;
+            total_blocks += blocks.len();
+            all_pages.push(page.clone());
+            all_blocks.extend(blocks.iter().cloned());
+            blocks_by_page.insert(page.id.clone(), blocks);
         }
-    };
 
-    if pages_with_depth.is_empty() {
-        return Err(CoreError::Validation(
-            "No active pages available to export".into(),
-        ));
-    }
+        let explicit_hashes = collect_explicit_asset_hashes_for_export(&all_pages, &all_blocks);
+        let mut sorted_hashes: Vec<String> = explicit_hashes.into_iter().collect();
+        sorted_hashes.sort();
 
-    // Fetch blocks & referenced assets.
-    let mut blocks_by_page: HashMap<String, Vec<Block>> =
-        HashMap::with_capacity(pages_with_depth.len());
-    let mut referenced_hashes: HashSet<String> = HashSet::new();
-    let mut total_blocks = 0_usize;
-
-    for (page, _) in &pages_with_depth {
-        let blocks = store.get_page_blocks(&page.id)?;
-        for b in &blocks {
-            extract_sha256_hashes(&b.props_json, &mut referenced_hashes);
-            extract_sha256_hashes(&b.content_json, &mut referenced_hashes);
-        }
-        total_blocks += blocks.len();
-        blocks_by_page.insert(page.id.clone(), blocks);
-    }
-
-    // Inline all referenced assets as `data:<mime>;base64,...`.
-    let mut asset_data_uris: HashMap<String, String> = HashMap::new();
-    for hash in referenced_hashes {
-        if let Ok(blob) = store.get_asset(&hash) {
+        // Inline all referenced assets as `data:<mime>;base64,...`, failing fast if any is missing.
+        let mut asset_data_uris: HashMap<String, String> = HashMap::new();
+        for hash in sorted_hashes {
+            let blob = store.get_asset(&hash).map_err(|err| match err {
+                CoreError::AssetNotFound { .. } => CoreError::Validation(format!(
+                    "Export aborted: referenced image asset '{hash}' is missing from asset_blobs"
+                )),
+                other => other,
+            })?;
             let b64 = BASE64_STANDARD.encode(&blob.data);
             asset_data_uris.insert(hash, format!("data:{};base64,{b64}", blob.meta.mime));
         }
-    }
+
+        (pages_with_depth, blocks_by_page, total_blocks, asset_data_uris)
+    };
 
     let page_names: HashMap<String, String> = pages_with_depth
         .iter()
@@ -258,7 +263,7 @@ pub fn export_html(
             .replace('&', "\\u0026"),
     );
 
-    fs::write(dest_path, html.as_bytes())?;
+    atomic_write_file(dest_path, html.as_bytes())?;
 
     Ok(StaticExportResult {
         format: "html".to_string(),
@@ -518,13 +523,19 @@ fn render_block_html(
                 .get("asset_hash")
                 .or_else(|| props.get("assetHash"))
                 .and_then(Value::as_str)
-                .and_then(|h| asset_data_uris.get(&h.trim().to_ascii_lowercase()).cloned())
+                .and_then(|h| {
+                    let key = extract_nb_asset_url_hash(h)
+                        .unwrap_or_else(|| h.trim().to_ascii_lowercase());
+                    asset_data_uris.get(&key).cloned()
+                })
                 .or_else(|| {
-                    props
-                        .get("src")
-                        .and_then(Value::as_str)
-                        .and_then(sanitize_image_src)
-                        .map(String::from)
+                    props.get("src").and_then(Value::as_str).and_then(|raw| {
+                        if let Some(h) = extract_nb_asset_url_hash(raw) {
+                            asset_data_uris.get(&h).cloned()
+                        } else {
+                            sanitize_image_src(raw).map(String::from)
+                        }
+                    })
                 })
                 .unwrap_or_default();
             let caption_html = if caption.trim().is_empty() {
@@ -1757,9 +1768,17 @@ blockquote.nb-quote.nb-bg-custom::before { background: color-mix(in srgb, var(--
   margin: 0.95rem 0; padding: 0.85rem 1rem; overflow-x: auto; text-align: center;
   font-family: var(--nb-font-math); font-size: 1.15rem; background: var(--nb-default-math-bg, var(--nb-surface));
   border-radius: 0.75rem; border: 1px solid var(--nb-default-math-border, var(--nb-border));
+  white-space: normal; overflow-wrap: anywhere; word-break: break-word;
 }
 .nb-math-block.nb-bg-custom { border-color: color-mix(in srgb, var(--nb-custom-bg) 30%, var(--nb-border)); }
-.nb-math-inline { font-family: var(--nb-font-math); font-size: 1.05em; padding: 0 0.14em; }
+.nb-math-inline { font-family: var(--nb-font-math); font-size: 1.05em; padding: 0 0.14em; overflow-wrap: anywhere; word-break: break-word; }
+.katex-display { max-width: 100%; overflow-x: auto; overflow-y: hidden; }
+.katex-display > .katex {
+  display: inline-block; max-width: 100%; white-space: normal;
+  overflow-wrap: anywhere; word-break: break-word;
+}
+.katex-display > .katex > .katex-html,
+.katex-display > .katex > .katex-html > .base { white-space: normal; }
 .nb-frac { display: inline-flex; flex-direction: column; align-items: center; vertical-align: middle; margin: 0 0.15em; font-size: 0.92em; }
 .nb-frac-num { border-bottom: 1px solid currentColor; padding: 0 0.2em; line-height: 1.15; }
 .nb-frac-den { padding: 0 0.2em; line-height: 1.15; }
@@ -1769,8 +1788,12 @@ blockquote.nb-quote.nb-bg-custom::before { background: color-mix(in srgb, var(--
 .nb-matrix td { padding: 0.1em 0.4em; text-align: center; }
 
 .nb-table-wrap { margin: 0.95rem 0; overflow-x: auto; }
-.nb-table { width: 100%; border-collapse: collapse; font-size: 0.94rem; }
-.nb-table th, .nb-table td { border: 1px solid var(--nb-border); padding: 0.5rem 0.7rem; text-align: left; }
+.nb-table { width: 100%; border-collapse: collapse; font-size: 0.94rem; table-layout: auto; }
+.nb-table th, .nb-table td {
+  border: 1px solid var(--nb-border); padding: 0.5rem 0.7rem; text-align: left;
+  vertical-align: top; white-space: normal;
+  overflow-wrap: anywhere; word-break: break-word;
+}
 .nb-table th { background: var(--nb-surface); font-weight: 600; }
 
 .nb-list { padding-left: 1.5rem; margin: 0.5rem 0; }

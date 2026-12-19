@@ -4,13 +4,19 @@
 
 !define MUI_DIRECTORYPAGE_TEXT_TOP "NoteBook 采用同目录自包含便携设计（笔记库 data/notebook.nb、配置与 WebView2 缓存均位于所选安装目录内，不写入 C 盘 AppData）。建议选择具备普通写权限的目录（如 D:\NoteBook），避开只读的 Program Files。"
 
-!macro NSIS_HOOK_PREINSTALL
-  ; Wait/stop any lingering nb.exe CLI process inside the target dir so upgrade never fails on locked binary
-  nsExec::ExecToStack 'taskkill /F /IM nb.exe'
+!macro NB_STOP_TARGET_CLI
+  ; Stop only nb.exe processes running from the exact target install directory ($INSTDIR\nb.exe),
+  ; leaving any unrelated nb.exe binaries in other directories untouched.
+  System::Call 'Kernel32::SetEnvironmentVariable(t "NB_TARGET_DIR", t "$INSTDIR")'
+  nsExec::ExecToStack 'powershell.exe -NoProfile -NonInteractive -WindowStyle Hidden -Command "$$dir = $$env:NB_TARGET_DIR; if (-not [string]::IsNullOrWhiteSpace($$dir)) { $$target = [System.IO.Path]::GetFullPath((Join-Path $$dir ''nb.exe'')); $$procs = @(Get-CimInstance Win32_Process -Filter \"Name=''nb.exe''\" -ErrorAction SilentlyContinue | Where-Object { $$_.ExecutablePath -and ([System.IO.Path]::GetFullPath($$_.ExecutablePath) -ieq $$target) }); foreach ($$p in $$procs) { try { $$proc = Get-Process -Id $$p.ProcessId -ErrorAction Stop; if (-not $$proc.HasExited) { $$null = $$proc.CloseMainWindow(); if (-not $$proc.WaitForExit(1500)) { Stop-Process -Id $$p.ProcessId -Force -ErrorAction SilentlyContinue } } } catch { Stop-Process -Id $$p.ProcessId -Force -ErrorAction SilentlyContinue } } }"'
   Pop $0
   Pop $1
+  System::Call 'Kernel32::SetEnvironmentVariable(t "NB_TARGET_DIR", i 0)'
+!macroend
 
+!macro NSIS_HOOK_PREINSTALL
   ; Guard against installing into read-only Program Files when running in user-writable portable mode
+  ; (checked BEFORE stopping any processes so an aborted install never touches running binaries)
   StrCpy $0 "$INSTDIR" 16
   ${If} $0 == "C:\Program Files"
     MessageBox MB_ICONEXCLAMATION|MB_OK "NoteBook 采用同目录自包含便携存储（data/ 与 cache/webview/ 均位于安装目录内）。请选择具备普通写权限的目录（如 D:\NoteBook），避免安装到只读的 Program Files。"
@@ -41,6 +47,9 @@
       Quit
     ${EndIf}
   ${EndIf}
+
+  ; Stop any lingering nb.exe inside $INSTDIR only so upgrade never fails on locked binary
+  !insertmacro NB_STOP_TARGET_CLI
 !macroend
 
 !macro NSIS_HOOK_POSTINSTALL
@@ -76,9 +85,7 @@
 
 !macro NSIS_HOOK_POSTUNINSTALL
   ; Clean up bundled CLI sidecar and WebView2 runtime cache on uninstall (user data/ directory is preserved)
-  nsExec::ExecToStack 'taskkill /F /IM nb.exe'
-  Pop $0
-  Pop $1
+  !insertmacro NB_STOP_TARGET_CLI
   Delete "$INSTDIR\nb.exe"
   RMDir /r "$INSTDIR\cache\webview"
   RMDir "$INSTDIR\cache"

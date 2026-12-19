@@ -89,7 +89,7 @@ function buildFindDecorations(
 
   doc.descendants((node, pos) => {
     if (!node.isTextblock) return true
-    const blockId = findEnclosingBlockId(doc, pos)
+    const ownerIds = collectEnclosingBlockIds(doc, pos)
     let lowerText = ''
     const unitMap: UnitMapEntry[] = []
 
@@ -131,13 +131,18 @@ function buildFindDecorations(
       const endMeta = unitMap[hit + qLower.length - 1]
       if (!startMeta || !endMeta) break
 
-      const currentIdxInBlock = matchCountByBlock.get(blockId) ?? 0
-      matchCountByBlock.set(blockId, currentIdxInBlock + 1)
-
-      const isActive =
-        activeMatch !== null &&
-        activeMatch.block_id === blockId &&
-        activeMatch.match_index_in_block === currentIdxInBlock
+      let isActive = false
+      for (const ownerId of ownerIds) {
+        const currentIdxInOwner = matchCountByBlock.get(ownerId) ?? 0
+        matchCountByBlock.set(ownerId, currentIdxInOwner + 1)
+        if (
+          activeMatch !== null &&
+          activeMatch.block_id === ownerId &&
+          activeMatch.match_index_in_block === currentIdxInOwner
+        ) {
+          isActive = true
+        }
+      }
       const cls = isActive ? 'nb-find-match nb-find-match-active' : 'nb-find-match'
 
       if (
@@ -162,19 +167,32 @@ function buildFindDecorations(
   return DecorationSet.create(doc, decos)
 }
 
-function findEnclosingBlockId(doc: ProseMirrorNode, pos: number): string {
-  const direct = doc.nodeAt(pos)
-  if (typeof direct?.attrs?.blockId === 'string' && direct.attrs.blockId) {
-    return direct.attrs.blockId
-  }
-  const $pos = doc.resolve(pos)
-  for (let d = $pos.depth; d >= 0; d--) {
-    const n = $pos.node(d)
-    if (typeof n.attrs?.blockId === 'string' && n.attrs.blockId) {
-      return n.attrs.blockId
+/**
+ * Collect all enclosing block IDs from innermost textblock outward up to (but not crossing)
+ * `toggleBody`, so matches inside `bulletList`, `orderedList`, `table`, `blockquote`, and
+ * `callout` match both their container block ID (how SQLite persists lists/tables/first-para)
+ * and their own block ID (how SQLite persists child paragraphs).
+ */
+function collectEnclosingBlockIds(doc: ProseMirrorNode, pos: number): string[] {
+  const ids: string[] = []
+  const pushUnique = (id: unknown) => {
+    if (typeof id === 'string' && id && !ids.includes(id)) {
+      ids.push(id)
     }
   }
-  return ''
+  const direct = doc.nodeAt(pos)
+  if (direct) {
+    pushUnique(direct.attrs?.blockId)
+  }
+  const $pos = doc.resolve(pos)
+  for (let d = $pos.depth; d >= 1; d--) {
+    const n = $pos.node(d)
+    if (n.type.name === 'toggleBody') {
+      break
+    }
+    pushUnique(n.attrs?.blockId)
+  }
+  return ids
 }
 
 export const FindHighlightExtension = Extension.create({

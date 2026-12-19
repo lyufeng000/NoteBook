@@ -659,6 +659,7 @@ fn markdown_roundtrip_nested_lists_escapes_fences_underline_embed_and_assets() {
             &MarkdownExportOptions {
                 root_page_identifier: Some("Round Trip".into()),
                 include_children: true,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -1289,4 +1290,761 @@ fn obsidian_roundtrip_merges_sibling_folder_notes_and_preserves_icon() {
     assert_eq!(math_page.icon.as_deref(), Some("📐"));
     let calc_page = pages.iter().find(|p| p.name == "Calculus").unwrap();
     assert_eq!(calc_page.parent_id.as_deref(), Some(math_page.id.as_str()));
+}
+
+#[test]
+fn protected_output_paths_block_db_sidecars_config_and_dirs() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("notebook.nb");
+    let cfg_path = dir.path().join("config.json");
+    fs::write(&cfg_path, "{}\n").unwrap();
+    let mut store = NotebookStore::open_file(&db_path, Some(cfg_path.clone())).unwrap();
+    let g = store
+        .create_group(CreateGroupInput {
+            name: "G".into(),
+            sort_order: None,
+        })
+        .unwrap();
+    let _p = store
+        .create_page(CreatePageInput {
+            name: "Page".into(),
+            group_id: g.id,
+            parent_id: None,
+            sort_order: None,
+            icon: None,
+            full_width: Some(false),
+        })
+        .unwrap();
+
+    let wal_path = notebook_core::db_sidecar_path(&db_path, "-wal");
+    let shm_path = notebook_core::db_sidecar_path(&db_path, "-shm");
+    let journal_path = notebook_core::db_sidecar_path(&db_path, "-journal");
+    let existing_dir = dir.path().join("some_dir");
+    fs::create_dir_all(&existing_dir).unwrap();
+
+    for protected in [&db_path, &wal_path, &shm_path, &journal_path, &cfg_path, &existing_dir] {
+        let err = notebook_core::validate_protected_output_file(
+            protected,
+            store.db().path(),
+            store.config_path(),
+        )
+        .unwrap_err();
+        assert!(matches!(err, CoreError::Validation(_)), "expected rejection for {:?}", protected);
+
+        let html_err = store
+            .export_html(protected, &HtmlExportOptions::default())
+            .unwrap_err();
+        assert!(matches!(html_err, CoreError::Validation(_)));
+
+        let nb_err = store.export_full_notebook(protected).unwrap_err();
+        assert!(matches!(nb_err, CoreError::Validation(_)));
+    }
+    assert_eq!(fs::read_to_string(&cfg_path).unwrap(), "{}\n");
+}
+
+#[test]
+fn export_rejects_blank_root_and_no_children_without_root_with_zero_output() {
+    let dir = tempdir().unwrap();
+    let mut store = NotebookStore::open_in_memory().unwrap();
+    let g = store
+        .create_group(CreateGroupInput {
+            name: "G".into(),
+            sort_order: None,
+        })
+        .unwrap();
+    let _p = store
+        .create_page(CreatePageInput {
+            name: "OnlyPage".into(),
+            group_id: g.id,
+            parent_id: None,
+            sort_order: None,
+            icon: None,
+            full_width: Some(false),
+        })
+        .unwrap();
+
+    // 1. Blank root_page_identifier
+    let md_blank_dir = dir.path().join("md_blank");
+    let err1 = store
+        .export_markdown(
+            &md_blank_dir,
+            &MarkdownExportOptions {
+                root_page_identifier: Some("   ".into()),
+                include_children: true,
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+    assert!(matches!(err1, CoreError::Validation(_)));
+    assert!(!md_blank_dir.exists());
+
+    let html_blank = dir.path().join("nested_blank/out.html");
+    let err2 = store
+        .export_html(
+            &html_blank,
+            &HtmlExportOptions {
+                root_page_identifier: Some(" \t ".into()),
+                include_children: true,
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+    assert!(matches!(err2, CoreError::Validation(_)));
+    assert!(!html_blank.exists());
+    assert!(!html_blank.parent().unwrap().exists());
+
+    // 2. include_children == false without root_page_identifier
+    let md_no_root = dir.path().join("md_no_root");
+    let err3 = store
+        .export_markdown(
+            &md_no_root,
+            &MarkdownExportOptions {
+                root_page_identifier: None,
+                include_children: false,
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+    assert!(matches!(err3, CoreError::Validation(_)));
+    assert!(!md_no_root.exists());
+
+    let html_no_root = dir.path().join("nested_no_root/out.html");
+    let err4 = store
+        .export_html(
+            &html_no_root,
+            &HtmlExportOptions {
+                root_page_identifier: None,
+                include_children: false,
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+    assert!(matches!(err4, CoreError::Validation(_)));
+    assert!(!html_no_root.exists());
+    assert!(!html_no_root.parent().unwrap().exists());
+}
+
+#[test]
+fn single_page_export_collects_only_explicit_media_not_plain_text_sha256() {
+    let dir = tempdir().unwrap();
+    let mut store = NotebookStore::open_in_memory().unwrap();
+    let g = store
+        .create_group(CreateGroupInput {
+            name: "G".into(),
+            sort_order: None,
+        })
+        .unwrap();
+    let page_a = store
+        .create_page(CreatePageInput {
+            name: "PageA".into(),
+            group_id: g.id.clone(),
+            parent_id: None,
+            sort_order: None,
+            icon: None,
+            full_width: Some(false),
+        })
+        .unwrap();
+    let page_b = store
+        .create_page(CreatePageInput {
+            name: "PageB".into(),
+            group_id: g.id,
+            parent_id: None,
+            sort_order: None,
+            icon: None,
+            full_width: Some(false),
+        })
+        .unwrap();
+
+    let png_bytes = b"\x89PNG\r\n\x1a\nSECRET_PAGE_A_IMAGE_PAYLOAD";
+    let asset_a = store
+        .put_asset(png_bytes, "image/png", Some("secret_a.png"))
+        .unwrap();
+
+    store
+        .save_page_blocks(SavePageBlocksInput {
+            page_id: page_a.id.clone(),
+            expected_version: page_a.version,
+            source: SnapshotSource::Manual,
+            snapshot_note: None,
+            force_snapshot: Some(false),
+            blocks: vec![make_block(
+                "bk_img_a",
+                None,
+                "image",
+                1000.0,
+                json!({ "asset_hash": asset_a.hash }),
+                json!([]),
+                "",
+            )],
+        })
+        .unwrap();
+
+    // Page B mentions Page A's exact SHA-256 in paragraph & code text ONLY (not an image block).
+    store
+        .save_page_blocks(SavePageBlocksInput {
+            page_id: page_b.id.clone(),
+            expected_version: page_b.version,
+            source: SnapshotSource::Manual,
+            snapshot_note: None,
+            force_snapshot: Some(false),
+            blocks: vec![
+                make_block(
+                    "bk_p_b",
+                    None,
+                    "paragraph",
+                    1000.0,
+                    json!({}),
+                    json!([{ "type": "text", "text": format!("sha256: {}", asset_a.hash) }]),
+                    &format!("sha256: {}", asset_a.hash),
+                ),
+                make_block(
+                    "bk_code_b",
+                    None,
+                    "code_block",
+                    2000.0,
+                    json!({ "language": "text" }),
+                    json!([{ "type": "text", "text": format!("nb-asset://{}", asset_a.hash) }]),
+                    &format!("nb-asset://{}", asset_a.hash),
+                ),
+            ],
+        })
+        .unwrap();
+
+    // Exporting Page B alone MUST have 0 assets across `.nb`, Markdown, and HTML.
+    let b_nb = dir.path().join("page_b.nb");
+    let b_nb_res = store.export_single_page(&page_b.id, &b_nb).unwrap();
+    assert_eq!(b_nb_res.asset_count, 0);
+    let b_nb_store = NotebookStore::open_file_read_only(&b_nb).unwrap();
+    assert!(b_nb_store.get_asset(&asset_a.hash).is_err());
+
+    let b_md_dir = dir.path().join("page_b_md");
+    let b_md_res = store
+        .export_markdown(
+            &b_md_dir,
+            &MarkdownExportOptions {
+                root_page_identifier: Some(page_b.id.clone()),
+                include_children: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(b_md_res.asset_count, 0);
+    assert!(!b_md_dir.join("assets").exists());
+
+    let b_html = dir.path().join("page_b.html");
+    let b_html_res = store
+        .export_html(
+            &b_html,
+            &HtmlExportOptions {
+                root_page_identifier: Some(page_b.id.clone()),
+                include_children: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(b_html_res.asset_count, 0);
+    assert!(!fs::read_to_string(&b_html).unwrap().contains("data:image/png;base64,"));
+
+    // Exporting Page A alone MUST preserve its image intact across all three formats.
+    let a_nb = dir.path().join("page_a.nb");
+    assert_eq!(store.export_single_page(&page_a.id, &a_nb).unwrap().asset_count, 1);
+    let a_md = dir.path().join("page_a_md");
+    assert_eq!(
+        store
+            .export_markdown(
+                &a_md,
+                &MarkdownExportOptions {
+                    root_page_identifier: Some(page_a.id.clone()),
+                    include_children: false,
+                    ..Default::default()
+                }
+            )
+            .unwrap()
+            .asset_count,
+        1
+    );
+    let a_html = dir.path().join("page_a.html");
+    assert_eq!(
+        store
+            .export_html(
+                &a_html,
+                &HtmlExportOptions {
+                    root_page_identifier: Some(page_a.id.clone()),
+                    include_children: false,
+                    ..Default::default()
+                }
+            )
+            .unwrap()
+            .asset_count,
+        1
+    );
+    assert!(fs::read_to_string(&a_html).unwrap().contains("data:image/png;base64,"));
+}
+
+#[test]
+fn markdown_export_resolves_file_dir_collisions_conflicts_overwrite_staging_and_custom_filename() {
+    let dir = tempdir().unwrap();
+    let mut store = NotebookStore::open_in_memory().unwrap();
+    let g = store
+        .create_group(CreateGroupInput {
+            name: "G".into(),
+            sort_order: None,
+        })
+        .unwrap();
+
+    // Sibling pages `Items` (leaf -> `Items.md`) and `Items.md` (parent needing child dir `Items.md/`).
+    let items_leaf = store
+        .create_page(CreatePageInput {
+            name: "Items".into(),
+            group_id: g.id.clone(),
+            parent_id: None,
+            sort_order: Some(1000.0),
+            icon: None,
+            full_width: Some(false),
+        })
+        .unwrap();
+    let items_dot_md = store
+        .create_page(CreatePageInput {
+            name: "Items.md".into(),
+            group_id: g.id.clone(),
+            parent_id: None,
+            sort_order: Some(2000.0),
+            icon: None,
+            full_width: Some(false),
+        })
+        .unwrap();
+    let child_page = store
+        .create_page(CreatePageInput {
+            name: "SubNote".into(),
+            group_id: g.id,
+            parent_id: Some(items_dot_md.id.clone()),
+            sort_order: Some(1000.0),
+            icon: None,
+            full_width: Some(false),
+        })
+        .unwrap();
+    let _ = child_page;
+
+    let tree_dir = dir.path().join("tree_export");
+    let res = store
+        .export_markdown(&tree_dir, &MarkdownExportOptions::default())
+        .unwrap();
+    assert_eq!(res.page_count, 3);
+    assert!(tree_dir.join("Items.md").is_file());
+    assert!(tree_dir.join("Items.md (2).md").is_file());
+    assert!(tree_dir.join("Items.md (2)/SubNote.md").is_file());
+
+    // Pre-flight conflict detection must list all colliding files without touching disk.
+    let conflicts = store
+        .check_markdown_export_conflicts(&tree_dir, &MarkdownExportOptions::default())
+        .unwrap();
+    assert_eq!(conflicts.len(), 3);
+    assert!(conflicts.contains(&"Items.md".to_string()));
+
+    // Mutate an existing file to verify overwrite=false rejects and keeps existing contents untouched.
+    fs::write(tree_dir.join("Items.md"), "USER_CUSTOM_CONTENT\n").unwrap();
+    let conflict_err = store
+        .export_markdown(&tree_dir, &MarkdownExportOptions::default())
+        .unwrap_err();
+    match conflict_err {
+        CoreError::FileConflict { conflicts: list, .. } => {
+            assert!(list.contains(&"Items.md".to_string()));
+        }
+        other => panic!("expected FileConflict, got {other:?}"),
+    }
+    assert_eq!(
+        fs::read_to_string(tree_dir.join("Items.md")).unwrap(),
+        "USER_CUSTOM_CONTENT\n"
+    );
+
+    // Passing `overwrite: true` replaces existing files cleanly.
+    let overwrite_res = store
+        .export_markdown(
+            &tree_dir,
+            &MarkdownExportOptions {
+                overwrite: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(overwrite_res.page_count, 3);
+    assert!(fs::read_to_string(tree_dir.join("Items.md"))
+        .unwrap()
+        .contains("# Items"));
+
+    // #31: Custom single-page filename (including duplicate `.md` stripping, UTF-8 non-ASCII safety,
+    // and fallback to page name when blank or invalid).
+    let single_dir = dir.path().join("single_custom");
+    let custom_res = store
+        .export_markdown(
+            &single_dir,
+            &MarkdownExportOptions {
+                root_page_identifier: Some(items_leaf.id.clone()),
+                include_children: false,
+                overwrite: false,
+                single_page_filename: Some("笔记a.md.MD".into()),
+            },
+        )
+        .unwrap();
+    assert_eq!(custom_res.page_count, 1);
+    assert!(single_dir.join("笔记a.md").is_file());
+
+    // Blank / punctuation-only custom filename falls back to sanitized page title.
+    let fallback_dir = dir.path().join("single_fallback");
+    store
+        .export_markdown(
+            &fallback_dir,
+            &MarkdownExportOptions {
+                root_page_identifier: Some(items_leaf.id.clone()),
+                include_children: false,
+                overwrite: false,
+                single_page_filename: Some("///".into()),
+            },
+        )
+        .unwrap();
+    assert!(fallback_dir.join("Items.md").is_file());
+
+    // Incompatible type collision (a directory named `Items.md` blocking file output) fails
+    // even with `overwrite: true` and leaves zero staging dirs behind.
+    let bad_dir = dir.path().join("type_conflict");
+    fs::create_dir_all(bad_dir.join("Items.md")).unwrap();
+    let type_err = store
+        .export_markdown(
+            &bad_dir,
+            &MarkdownExportOptions {
+                root_page_identifier: Some(items_leaf.id),
+                include_children: false,
+                overwrite: true,
+                single_page_filename: None,
+            },
+        )
+        .unwrap_err();
+    assert!(matches!(type_err, CoreError::FileConflict { .. }));
+    assert!(bad_dir.join("Items.md").is_dir());
+    let has_stage = fs::read_dir(dir.path())
+        .unwrap()
+        .filter_map(Result::ok)
+        .any(|e| e.file_name().to_string_lossy().starts_with(".nb-md-export-stage-"));
+    assert!(!has_stage, "no stray stage directory should remain after failed export");
+}
+
+#[test]
+fn export_aborts_on_missing_image_asset_blob_without_partial_output() {
+    let dir = tempdir().unwrap();
+    let mut store = NotebookStore::open_in_memory().unwrap();
+    let g = store
+        .create_group(CreateGroupInput {
+            name: "G".into(),
+            sort_order: None,
+        })
+        .unwrap();
+    let p = store
+        .create_page(CreatePageInput {
+            name: "BrokenImgPage".into(),
+            group_id: g.id,
+            parent_id: None,
+            sort_order: None,
+            icon: None,
+            full_width: Some(false),
+        })
+        .unwrap();
+
+    let asset = store
+        .put_asset(b"\x89PNG\r\n\x1a\nTEMP", "image/png", Some("temp.png"))
+        .unwrap();
+    store
+        .save_page_blocks(SavePageBlocksInput {
+            page_id: p.id.clone(),
+            expected_version: p.version,
+            source: SnapshotSource::Manual,
+            snapshot_note: None,
+            force_snapshot: Some(false),
+            blocks: vec![make_block(
+                "bk_img",
+                None,
+                "image",
+                1000.0,
+                json!({ "asset_hash": asset.hash }),
+                json!([]),
+                "",
+            )],
+        })
+        .unwrap();
+
+    // Simulate external corruption / missing blob in `asset_blobs`.
+    store
+        .db()
+        .conn()
+        .execute("DELETE FROM asset_blobs WHERE hash = ?1", [&asset.hash])
+        .unwrap();
+
+    let md_dir = dir.path().join("md_fail");
+    let err_md = store
+        .export_markdown(&md_dir, &MarkdownExportOptions::default())
+        .unwrap_err();
+    assert!(matches!(err_md, CoreError::Validation(_)));
+    assert!(!md_dir.exists());
+
+    let html_file = dir.path().join("fail.html");
+    let err_html = store
+        .export_html(&html_file, &HtmlExportOptions::default())
+        .unwrap_err();
+    assert!(matches!(err_html, CoreError::Validation(_)));
+    assert!(!html_file.exists());
+
+    let nb_file = dir.path().join("fail.nb");
+    let err_nb = store.export_single_page(&p.id, &nb_file).unwrap_err();
+    assert!(matches!(err_nb, CoreError::Validation(_)));
+    assert!(!nb_file.exists());
+}
+
+#[test]
+fn obsidian_and_notion_import_disambiguate_wikilinks_and_preserve_unresolved_links() {
+    let dir = tempdir().unwrap();
+
+    // --- Part 1: Obsidian vault ---
+    let vault = dir.path().join("vault");
+    fs::create_dir_all(vault.join("a")).unwrap();
+    fs::create_dir_all(vault.join("b")).unwrap();
+    fs::create_dir_all(vault.join("c")).unwrap();
+
+    fs::write(vault.join("a/Same.md"), "Same in A\n").unwrap();
+    fs::write(vault.join("a/other.md"), "Same dir case-insensitive: [[same]]\n").unwrap();
+    fs::write(vault.join("b/same.md"), "Same in B\n").unwrap();
+    fs::write(
+        vault.join("c/note.md"),
+        concat!(
+            "[[same]]\n\n",
+            "[[a/same]]\n\n",
+            "[[x/same]]\n\n",
+            "[[absent|My Alias]]\n\n",
+            "[[absent]]\n\n",
+            "Inline ambiguous [[same|PickOne]] and missing [[ghost|GhostAlias]] and [[plainmissing]].\n",
+        ),
+    )
+    .unwrap();
+
+    let mut store = NotebookStore::open_in_memory().unwrap();
+    let obs_res = store
+        .import_obsidian(&vault, &ImportOptions::default())
+        .unwrap();
+
+    let pages = store.list_pages(false).unwrap();
+    let find_by_parent_and_name = |parent_name: &str, name: &str| {
+        let parent = pages.iter().find(|p| p.name == parent_name).unwrap();
+        pages
+            .iter()
+            .find(|p| p.parent_id.as_deref() == Some(parent.id.as_str()) && p.name == name)
+            .unwrap()
+            .clone()
+    };
+    let a_same = find_by_parent_and_name("a", "Same");
+    let a_other = find_by_parent_and_name("a", "other");
+    let c_note = find_by_parent_and_name("c", "note");
+
+    // 1. Same-directory case-insensitive `[[same]]` in `a/other.md` MUST resolve to `a/Same.md`.
+    let a_other_blocks = store.get_page_blocks(&a_other.id).unwrap();
+    assert!(
+        a_other_blocks[0]
+            .content_json
+            .contains(&format!("nb-page://{}", a_same.id)),
+        "expected same-dir case-insensitive resolution: {}",
+        a_other_blocks[0].content_json
+    );
+
+    let c_blocks = store.get_page_blocks(&c_note.id).unwrap();
+    let joined_props: String = c_blocks.iter().map(|b| b.props_json.as_str()).collect::<Vec<_>>().join("\n");
+    let joined_content: String = c_blocks.iter().map(|b| b.content_json.as_str()).collect::<Vec<_>>().join("\n");
+
+    // Zero leaked `nb-wikilink://` placeholders anywhere!
+    assert!(!joined_content.contains("nb-wikilink://"), "leaked placeholder:\n{joined_content}");
+    assert!(!joined_props.contains("pending_wikilink"), "leaked pending prop:\n{joined_props}");
+
+    // Only `[[a/same]]` resolved as a `subpage_link` pointing to `a/Same`.
+    let subpage_links: Vec<_> = c_blocks.iter().filter(|b| b.block_type == "subpage_link").collect();
+    assert_eq!(subpage_links.len(), 1, "only [[a/same]] should bind as subpage_link: {subpage_links:?}");
+    let link_props: Value = serde_json::from_str(&subpage_links[0].props_json).unwrap();
+    assert_eq!(link_props["target_page_id"], json!(a_same.id));
+
+    // Bare ambiguous `[[same]]`, explicit dir miss `[[x/same]]`, and unresolved `[[absent|My Alias]]` / `[[absent]]`
+    // MUST degrade cleanly to `paragraph` preserving the original wikilink syntax.
+    let para_texts: Vec<&str> = c_blocks
+        .iter()
+        .filter(|b| b.block_type == "paragraph")
+        .map(|b| b.plain_text.as_str())
+        .collect();
+    assert!(para_texts.contains(&"[[same]]"), "got: {para_texts:?}");
+    assert!(para_texts.contains(&"[[x/same]]"), "got: {para_texts:?}");
+    assert!(para_texts.contains(&"[[absent|My Alias]]"), "got: {para_texts:?}");
+    assert!(para_texts.contains(&"[[absent]]"), "got: {para_texts:?}");
+
+    let inline_para = para_texts
+        .iter()
+        .find(|t| t.starts_with("Inline ambiguous"))
+        .unwrap();
+    assert!(inline_para.contains("[[same|PickOne]]"), "got: {inline_para}");
+    assert!(inline_para.contains("[[ghost|GhostAlias]]"), "got: {inline_para}");
+    assert!(inline_para.contains("[[plainmissing]]"), "got: {inline_para}");
+
+    // Warnings MUST record source file `c/note.md`, ambiguous link text, and BOTH candidate paths.
+    let ambig_warning = obs_res
+        .warnings
+        .iter()
+        .find(|w| w.contains("c/note.md") && w.contains("[[same]]") && w.contains("Ambiguous"))
+        .expect("missing ambiguity warning for [[same]]");
+    assert!(ambig_warning.contains("a/Same.md"), "warning: {ambig_warning}");
+    assert!(ambig_warning.contains("b/same.md"), "warning: {ambig_warning}");
+    assert!(obs_res.warnings.iter().any(|w| w.contains("[[absent|My Alias]]")));
+    assert!(obs_res.warnings.iter().any(|w| w.contains("[[x/same]]")));
+
+    // --- Part 2: Notion directory import ---
+    let notion_dir = dir.path().join("notion_dir");
+    fs::create_dir_all(notion_dir.join("a")).unwrap();
+    fs::create_dir_all(notion_dir.join("b")).unwrap();
+    fs::create_dir_all(notion_dir.join("c")).unwrap();
+    fs::write(notion_dir.join("a/Same aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.md"), "Notion A\n").unwrap();
+    fs::write(notion_dir.join("b/same bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.md"), "Notion B\n").unwrap();
+    fs::write(
+        notion_dir.join("c/Note cccccccccccccccccccccccccccccccc.md"),
+        "[[same]]\n\n[[absent|NotionAlias]]\n",
+    )
+    .unwrap();
+
+    let mut store2 = NotebookStore::open_in_memory().unwrap();
+    let notion_res = store2
+        .import_notion(&notion_dir, &ImportOptions::default())
+        .unwrap();
+    assert!(
+        notion_res
+            .warnings
+            .iter()
+            .any(|w| w.contains("[[same]]") && w.contains("Ambiguous")),
+        "warnings: {:?}",
+        notion_res.warnings
+    );
+    let n_pages = store2.list_pages(false).unwrap();
+    let n_note = n_pages.iter().find(|p| p.name == "Note").unwrap();
+    let n_blocks = store2.get_page_blocks(&n_note.id).unwrap();
+    assert!(n_blocks.iter().all(|b| b.block_type == "paragraph"));
+    assert!(n_blocks.iter().any(|b| b.plain_text == "[[same]]"));
+    assert!(n_blocks.iter().any(|b| b.plain_text == "[[absent|NotionAlias]]"));
+}
+
+#[test]
+fn live_wal_readonly_open_uses_consistent_snapshot_without_mutating_source() {
+    let dir = tempdir().unwrap();
+    let nb_path = dir.path().join("live_wal.nb");
+
+    // Open a live writer connection and leave uncheckpointed data in `-wal`.
+    let mut writer = NotebookStore::open_file(&nb_path, None).unwrap();
+    writer
+        .db()
+        .conn()
+        .execute_batch("PRAGMA wal_autocheckpoint = 0;")
+        .unwrap();
+    let g = writer
+        .create_group(CreateGroupInput {
+            name: "LiveGroup".into(),
+            sort_order: None,
+        })
+        .unwrap();
+    let p = writer
+        .create_page(CreatePageInput {
+            name: "LivePage".into(),
+            group_id: g.id,
+            parent_id: None,
+            sort_order: None,
+            icon: None,
+            full_width: Some(false),
+        })
+        .unwrap();
+    writer
+        .save_page_blocks(SavePageBlocksInput {
+            page_id: p.id.clone(),
+            expected_version: p.version,
+            source: SnapshotSource::Manual,
+            snapshot_note: None,
+            force_snapshot: Some(false),
+            blocks: vec![make_block(
+                "bk_live",
+                None,
+                "paragraph",
+                1000.0,
+                json!({}),
+                json!([{ "type": "text", "text": "uncheckpointed-wal-text" }]),
+                "uncheckpointed-wal-text",
+            )],
+        })
+        .unwrap();
+
+    let main_bytes_before = fs::read(&nb_path).unwrap();
+    let main_mtime_before = fs::metadata(&nb_path).unwrap().modified().unwrap();
+
+    // Read-only open on live WAL DB must see the uncheckpointed data consistently without modifying source `.nb`.
+    let ro = NotebookStore::open_file_read_only(&nb_path).unwrap();
+    let ro_blocks = ro.get_page_blocks(&p.id).unwrap();
+    assert_eq!(ro_blocks.len(), 1);
+    assert_eq!(ro_blocks[0].plain_text, "uncheckpointed-wal-text");
+
+    assert_eq!(fs::read(&nb_path).unwrap(), main_bytes_before);
+    assert_eq!(fs::metadata(&nb_path).unwrap().modified().unwrap(), main_mtime_before);
+    drop(ro);
+    drop(writer);
+}
+
+#[test]
+fn static_html_export_css_enables_table_and_katex_display_wrapping() {
+    let dir = tempdir().unwrap();
+    let mut store = NotebookStore::open_in_memory().unwrap();
+    let g = store
+        .create_group(CreateGroupInput {
+            name: "G".into(),
+            sort_order: None,
+        })
+        .unwrap();
+    let p = store
+        .create_page(CreatePageInput {
+            name: "WrapCheck".into(),
+            group_id: g.id,
+            parent_id: None,
+            sort_order: None,
+            icon: None,
+            full_width: Some(false),
+        })
+        .unwrap();
+    store
+        .save_page_blocks(SavePageBlocksInput {
+            page_id: p.id.clone(),
+            expected_version: p.version,
+            source: SnapshotSource::Manual,
+            snapshot_note: None,
+            force_snapshot: Some(false),
+            blocks: vec![make_block(
+                "bk_math",
+                None,
+                "math_block",
+                1000.0,
+                json!({ "latex": "a+b+c=d" }),
+                json!([]),
+                "a+b+c=d",
+            )],
+        })
+        .unwrap();
+
+    let out = dir.path().join("wrap.html");
+    store.export_html(&out, &HtmlExportOptions::default()).unwrap();
+    let html = fs::read_to_string(&out).unwrap();
+    assert!(
+        html.contains(".nb-table th, .nb-table td") && html.contains("overflow-wrap: anywhere;"),
+        "expected table cell wrap CSS"
+    );
+    assert!(
+        html.contains("word-break: break-word;"),
+        "expected table cell word-break CSS"
+    );
+    assert!(
+        html.contains(".katex-display > .katex {")
+            && html.contains("max-width: 100%; white-space: normal;"),
+        "expected katex-display wrap CSS"
+    );
 }

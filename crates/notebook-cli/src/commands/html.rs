@@ -2,9 +2,9 @@ use std::fs;
 use std::path::PathBuf;
 
 use notebook_core::{
-    generate_responsive_html_template, load_config, validate_aspect_ratio, BlockUpsertInput,
-    HtmlHeightMode, HtmlTemplateRequest, HtmlWidthMode, InsertBlockInput, SnapshotSource,
-    ThemeMode,
+    atomic_write_file, generate_responsive_html_template, load_config, validate_aspect_ratio,
+    validate_protected_output_file, BlockUpsertInput, HtmlHeightMode, HtmlTemplateRequest,
+    HtmlWidthMode, InsertBlockInput, SnapshotSource, ThemeMode,
 };
 use serde::Serialize;
 use serde_json::json;
@@ -96,12 +96,12 @@ pub fn run_html(
             let generated = generate_responsive_html_template(&req)?;
 
             if let Some(out_path) = out {
-                if let Some(parent) = out_path.parent() {
-                    if !parent.as_os_str().is_empty() {
-                        fs::create_dir_all(parent)?;
-                    }
-                }
-                fs::write(out_path, &generated.html)?;
+                validate_protected_output_file(
+                    out_path,
+                    Some(&resolved.db_file),
+                    Some(&resolved.config_file),
+                )?;
+                atomic_write_file(out_path, generated.html.as_bytes())?;
                 let summary = HtmlTemplateFileOutput {
                     written_to: out_path.display().to_string(),
                     bytes: generated.html.len(),

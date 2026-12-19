@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use notebook_core::{CoreError, NotebookStore};
@@ -7,6 +9,19 @@ use tauri::http::{
 
 /// Custom URI scheme registered with Tauri 2 for serving binary assets directly from SQLite `asset_blobs`.
 pub const ASSET_PROTOCOL: &str = "nb-asset";
+
+/// Custom URI scheme registered with Tauri 2 for serving isolated HTML embed previews
+/// with their own HTTP Content-Security-Policy header (independent of the main window's strict CSP).
+pub const EMBED_PROTOCOL: &str = "nb-embed";
+
+/// Maximum number of in-memory HTML embed preview documents retained simultaneously (LRU evicted).
+const MAX_EMBED_PREVIEW_ENTRIES: usize = 128;
+
+/// Independent HTTP CSP header for offline HTML embed previews (`allow_external_cdn == false`).
+pub const EMBED_CSP_OFFLINE: &str = "default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval' blob:; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; media-src data: blob:; connect-src 'none'; form-action 'none'; base-uri 'none'; frame-ancestors 'self' tauri://localhost http://tauri.localhost https://tauri.localhost http://localhost:1420 http://127.0.0.1:1420;";
+
+/// Independent HTTP CSP header for HTML embed previews with external CDN access enabled (`allow_external_cdn == true`).
+pub const EMBED_CSP_EXTERNAL_CDN: &str = "default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval' blob: https:; style-src 'unsafe-inline' https:; img-src data: blob: https: http:; font-src data: https:; media-src data: blob: https:; connect-src https:; form-action 'none'; base-uri 'none'; frame-ancestors 'self' tauri://localhost http://tauri.localhost https://tauri.localhost http://localhost:1420 http://127.0.0.1:1420;";
 
 /// Non-executable fallback used for every non-image, active, unknown, or malformed MIME type.
 const DOWNLOAD_CONTENT_TYPE: &str = "application/octet-stream";
@@ -445,6 +460,205 @@ pub fn handle_asset_request(
     }
 }
 
+/// Build a platform-appropriate isolated preview URL pointing to our `nb-embed` custom protocol.
+pub fn embed_url(token: &str) -> String {
+    #[cfg(target_os = "windows")]
+    {
+        format!("http://{EMBED_PROTOCOL}.localhost/{token}")
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        format!("{EMBED_PROTOCOL}://localhost/{token}")
+    }
+}
+
+/// Extract a valid 16..=64 ASCII hex token from `nb-embed://localhost/<token>`,
+/// `http://nb-embed.localhost/<token>`, or `nb-embed://<token>`.
+pub fn extract_embed_token(uri: &Uri) -> Option<String> {
+    let raw_path = uri.path().trim_matches('/');
+    let candidate = if !raw_path.is_empty() {
+        if raw_path.contains('/') {
+            return None;
+        }
+        raw_path
+    } else {
+        match uri.host() {
+            Some(h)
+                if !h.eq_ignore_ascii_case("localhost")
+                    && !h.eq_ignore_ascii_case("nb-embed.localhost") =>
+            {
+                h
+            }
+            _ => return None,
+        }
+    };
+    let token = candidate.trim();
+    if !(16..=64).contains(&token.len()) {
+        return None;
+    }
+    if !token.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    Some(token.to_ascii_lowercase())
+}
+
+#[derive(Debug, Clone)]
+pub struct HtmlEmbedPreviewEntry {
+    pub html: String,
+    pub allow_external_cdn: bool,
+    last_access_seq: u64,
+}
+
+/// Thread-safe in-memory registry backing the `nb-embed` isolated HTML preview protocol.
+/// Caps retained documents at 128 entries using LRU eviction.
+#[derive(Debug, Default)]
+pub struct HtmlEmbedPreviewStore {
+    entries: Mutex<HashMap<String, HtmlEmbedPreviewEntry>>,
+    seq: AtomicU64,
+}
+
+impl HtmlEmbedPreviewStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn next_seq(&self) -> u64 {
+        self.seq.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    fn generate_token(&self) -> String {
+        let seq = self.next_seq();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let seed = format!(
+            "{}-{}-{}-{}-{seq}-{now}-{}",
+            notebook_core::id::new_short_id("e1"),
+            notebook_core::id::new_short_id("e2"),
+            notebook_core::id::new_short_id("e3"),
+            notebook_core::id::new_short_id("e4"),
+            std::process::id(),
+        );
+        let digest = notebook_core::sha256_hex(seed.as_bytes());
+        digest[..32].to_string()
+    }
+
+    /// Register an HTML preview document and return `(token, platform_embed_url)`.
+    pub fn register(&self, html: String, allow_external_cdn: bool) -> (String, String) {
+        let mut token = self.generate_token();
+        let access_seq = self.next_seq();
+        if let Ok(mut map) = self.entries.lock() {
+            while map.contains_key(&token) {
+                token = self.generate_token();
+            }
+            while map.len() >= MAX_EMBED_PREVIEW_ENTRIES {
+                let oldest_key = map
+                    .iter()
+                    .min_by_key(|(_, entry)| entry.last_access_seq)
+                    .map(|(k, _)| k.clone());
+                if let Some(key) = oldest_key {
+                    map.remove(&key);
+                } else {
+                    break;
+                }
+            }
+            map.insert(
+                token.clone(),
+                HtmlEmbedPreviewEntry {
+                    html,
+                    allow_external_cdn,
+                    last_access_seq: access_seq,
+                },
+            );
+        }
+        let url = embed_url(&token);
+        (token, url)
+    }
+
+    /// Remove a previously registered HTML preview document by token.
+    pub fn unregister(&self, token: &str) {
+        let normalized = token.trim().to_ascii_lowercase();
+        if normalized.is_empty() {
+            return;
+        }
+        if let Ok(mut map) = self.entries.lock() {
+            map.remove(&normalized);
+        }
+    }
+
+    /// Read a registered HTML preview document by token and refresh its LRU recency.
+    pub fn get(&self, token: &str) -> Option<HtmlEmbedPreviewEntry> {
+        let normalized = token.trim().to_ascii_lowercase();
+        if normalized.is_empty() {
+            return None;
+        }
+        let access_seq = self.next_seq();
+        let mut map = self.entries.lock().ok()?;
+        let entry = map.get_mut(&normalized)?;
+        entry.last_access_seq = access_seq;
+        Some(entry.clone())
+    }
+
+    #[cfg(test)]
+    pub fn len(&self) -> usize {
+        self.entries.lock().map(|m| m.len()).unwrap_or(0)
+    }
+
+    #[cfg(test)]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+/// Handle `nb-embed` custom protocol requests, serving each registered HTML document with its
+/// own independent HTTP `Content-Security-Policy` header so iframe scripts and ResizeObserver
+/// auto-height work in production bundles while the main window keeps strict `script-src 'self'`.
+pub fn handle_embed_request(
+    store: &HtmlEmbedPreviewStore,
+    request: Request<Vec<u8>>,
+) -> Response<Vec<u8>> {
+    if *request.method() != Method::GET {
+        return plain_response(StatusCode::METHOD_NOT_ALLOWED, b"Method Not Allowed", None);
+    }
+
+    let Some(token) = extract_embed_token(request.uri()) else {
+        return plain_response(StatusCode::NOT_FOUND, b"Preview not found", None);
+    };
+
+    let Some(entry) = store.get(&token) else {
+        return plain_response(StatusCode::NOT_FOUND, b"Preview not found", None);
+    };
+
+    let csp = if entry.allow_external_cdn {
+        EMBED_CSP_EXTERNAL_CDN
+    } else {
+        EMBED_CSP_OFFLINE
+    };
+
+    let mut resp = Response::new(entry.html.into_bytes());
+    *resp.status_mut() = StatusCode::OK;
+    let headers = resp.headers_mut();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/html; charset=utf-8"),
+    );
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert(
+        HeaderName::from_static("x-content-type-options"),
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        HeaderName::from_static("referrer-policy"),
+        HeaderValue::from_static("no-referrer"),
+    );
+    headers.insert(
+        HeaderName::from_static("content-security-policy"),
+        HeaderValue::from_static(csp),
+    );
+    resp
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -728,5 +942,128 @@ mod tests {
                 .is_none(),
             "disallowed Origin must not receive ACAO"
         );
+    }
+
+    #[test]
+    fn embed_protocol_serves_independent_csp_and_enforces_method_and_token_validation() {
+        let store = HtmlEmbedPreviewStore::new();
+        let offline_html = "<!doctype html><script>parent.postMessage('hi','*')</script>";
+        let (offline_tok, offline_url) = store.register(offline_html.to_string(), false);
+        assert_eq!(offline_tok.len(), 32);
+        assert!(offline_tok.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert!(offline_url.contains(&offline_tok));
+
+        // Offline preview response headers + strict offline CSP (no external https: in script/connect)
+        let req_offline = Request::builder()
+            .method(Method::GET)
+            .uri(format!("http://nb-embed.localhost/{offline_tok}"))
+            .body(Vec::new())
+            .unwrap();
+        let resp_offline = handle_embed_request(&store, req_offline);
+        assert_eq!(resp_offline.status(), StatusCode::OK);
+        assert_eq!(
+            resp_offline.headers().get(header::CONTENT_TYPE).unwrap(),
+            "text/html; charset=utf-8"
+        );
+        assert_eq!(
+            resp_offline.headers().get(header::CACHE_CONTROL).unwrap(),
+            "no-store"
+        );
+        assert_eq!(
+            resp_offline.headers().get("x-content-type-options").unwrap(),
+            "nosniff"
+        );
+        assert_eq!(
+            resp_offline.headers().get("referrer-policy").unwrap(),
+            "no-referrer"
+        );
+        let offline_csp = resp_offline
+            .headers()
+            .get("content-security-policy")
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert_eq!(offline_csp, EMBED_CSP_OFFLINE);
+        assert!(offline_csp.contains("script-src 'unsafe-inline' 'unsafe-eval' blob:;"));
+        assert!(offline_csp.contains("connect-src 'none';"));
+        assert_eq!(resp_offline.body().as_slice(), offline_html.as_bytes());
+
+        // External CDN preview permits https: scripts/styles/connect
+        let cdn_html = "<!doctype html><script src=\"https://cdn.example/lib.js\"></script>";
+        let (cdn_tok, _) = store.register(cdn_html.to_string(), true);
+        let req_cdn = Request::builder()
+            .method(Method::GET)
+            .uri(format!("nb-embed://localhost/{cdn_tok}"))
+            .body(Vec::new())
+            .unwrap();
+        let resp_cdn = handle_embed_request(&store, req_cdn);
+        assert_eq!(resp_cdn.status(), StatusCode::OK);
+        let cdn_csp = resp_cdn
+            .headers()
+            .get("content-security-policy")
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert_eq!(cdn_csp, EMBED_CSP_EXTERNAL_CDN);
+        assert!(cdn_csp.contains("script-src 'unsafe-inline' 'unsafe-eval' blob: https:;"));
+        assert!(cdn_csp.contains("connect-src https:;"));
+        assert_eq!(resp_cdn.body().as_slice(), cdn_html.as_bytes());
+
+        // Non-GET methods are rejected with 405
+        for method in [Method::POST, Method::HEAD, Method::PUT, Method::OPTIONS] {
+            let req = Request::builder()
+                .method(method.clone())
+                .uri(format!("http://nb-embed.localhost/{offline_tok}"))
+                .body(Vec::new())
+                .unwrap();
+            let resp = handle_embed_request(&store, req);
+            assert_eq!(
+                resp.status(),
+                StatusCode::METHOD_NOT_ALLOWED,
+                "method {method} must be rejected"
+            );
+        }
+
+        // Unregistered, missing, or malformed tokens return 404 plain text
+        store.unregister(&offline_tok);
+        for bad_uri in [
+            format!("http://nb-embed.localhost/{offline_tok}"),
+            "http://nb-embed.localhost/0123456789abcdef0123456789abcdef".to_string(),
+            "http://nb-embed.localhost/short".to_string(),
+            "http://nb-embed.localhost/not-valid-hex-token-1234".to_string(),
+            format!("http://nb-embed.localhost/{cdn_tok}/extra"),
+        ] {
+            let req = Request::builder()
+                .method(Method::GET)
+                .uri(bad_uri.as_str())
+                .body(Vec::new())
+                .unwrap();
+            let resp = handle_embed_request(&store, req);
+            assert_eq!(resp.status(), StatusCode::NOT_FOUND, "uri {bad_uri}");
+            assert_eq!(
+                resp.headers().get(header::CONTENT_TYPE).unwrap(),
+                "text/plain; charset=utf-8"
+            );
+        }
+    }
+
+    #[test]
+    fn embed_preview_store_caps_entries_at_128_with_lru_eviction() {
+        let store = HtmlEmbedPreviewStore::new();
+        let (first_tok, _) = store.register("<p>0</p>".to_string(), false);
+        let (second_tok, _) = store.register("<p>1</p>".to_string(), false);
+        for i in 2..MAX_EMBED_PREVIEW_ENTRIES {
+            let _ = store.register(format!("<p>{i}</p>"), false);
+        }
+        assert_eq!(store.len(), MAX_EMBED_PREVIEW_ENTRIES);
+
+        // Touch `first_tok` so `second_tok` becomes the least recently used entry.
+        assert!(store.get(&first_tok).is_some());
+
+        let (newest_tok, _) = store.register("<p>overflow</p>".to_string(), false);
+        assert_eq!(store.len(), MAX_EMBED_PREVIEW_ENTRIES);
+        assert!(store.get(&first_tok).is_some(), "recently read entry must survive LRU eviction");
+        assert!(store.get(&second_tok).is_none(), "least recently used entry must be evicted");
+        assert!(store.get(&newest_tok).is_some());
     }
 }

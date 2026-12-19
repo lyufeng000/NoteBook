@@ -7,6 +7,24 @@ import { PageIcon } from '@/components/layout/PageIcon'
 import { useEditorContext } from '../EditorContext'
 import { AdaptiveGlassInput, FloatingGlassSurface } from '../FloatingGlassSurface'
 
+const pendingAutoOpenPickerIds = new Set<string>()
+
+/**
+ * Request that the newly mounted `SubpageLinkNodeView` for `blockId` immediately open
+ * its target-page picker popover once.
+ */
+export function requestOpenSubpagePicker(blockId: string): void {
+  if (blockId) {
+    pendingAutoOpenPickerIds.add(blockId)
+  }
+}
+
+function consumePendingSubpagePicker(blockId?: string): boolean {
+  if (!blockId || !pendingAutoOpenPickerIds.has(blockId)) return false
+  pendingAutoOpenPickerIds.delete(blockId)
+  return true
+}
+
 function SubpageLinkNodeView({ node, updateAttributes, editor, getPos, selected, deleteNode }: NodeViewProps) {
   const ctx = useEditorContext()
   const glassEnabled = ctx.config.appearance.liquid_glass_enabled
@@ -14,11 +32,19 @@ function SubpageLinkNodeView({ node, updateAttributes, editor, getPos, selected,
   const storedName = String(node.attrs.targetPageName ?? '未命名页面')
   const blockId = typeof node.attrs.blockId === 'string' ? node.attrs.blockId : undefined
 
-  const [pickerOpen, setPickerOpen] = useState(false)
+  const [pickerOpen, setPickerOpen] = useState(() =>
+    editor.isEditable ? consumePendingSubpagePicker(blockId) : false
+  )
   const [coords, setCoords] = useState<{ x: number; y: number } | null>(null)
   const [search, setSearch] = useState('')
   const wrapRef = useRef<HTMLDivElement>(null)
   const popoverRef = useRef<HTMLDivElement>(null)
+
+  useEffect(() => {
+    if (editor.isEditable && consumePendingSubpagePicker(blockId)) {
+      setPickerOpen(true)
+    }
+  }, [blockId, editor.isEditable])
 
   const livePage = ctx.allPages.find((p) => p.id === targetPageId && p.deleted_at === null)
   const displayName = livePage ? livePage.name : storedName
@@ -69,12 +95,19 @@ function SubpageLinkNodeView({ node, updateAttributes, editor, getPos, selected,
         setPickerOpen(false)
       }
     }
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setPickerOpen(false)
+      }
+    }
     document.addEventListener('mousedown', handleOutside)
+    window.addEventListener('keydown', handleKeyDown)
     window.addEventListener('scroll', updateCoords, true)
     window.addEventListener('resize', updateCoords)
     return () => {
       cancelAnimationFrame(raf)
       document.removeEventListener('mousedown', handleOutside)
+      window.removeEventListener('keydown', handleKeyDown)
       window.removeEventListener('scroll', updateCoords, true)
       window.removeEventListener('resize', updateCoords)
     }
@@ -134,7 +167,9 @@ function SubpageLinkNodeView({ node, updateAttributes, editor, getPos, selected,
             目标页未找到
           </span>
         )}
-        <span className="font-mono text-[11px] text-neutral-400">{targetPageId}</span>
+        {targetPageId && (
+          <span className="font-mono text-[11px] text-neutral-400">{targetPageId}</span>
+        )}
         <ArrowUpRight className="h-4 w-4 shrink-0 text-neutral-400 transition-transform group-hover:translate-x-0.5 group-hover:-translate-y-0.5 group-hover:text-[var(--nb-accent)]" />
       </div>
 

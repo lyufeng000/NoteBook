@@ -280,6 +280,82 @@ fn validate_existing_schema_inner(conn: &Connection) -> CoreResult<()> {
     }
 }
 
+/// Read-only preflight check run BEFORE enabling WAL or opening a file for writing.
+/// Allows empty 0-table SQLite databases (to be initialized by `migrate`), but rejects
+/// non-SQLite files, foreign SQLite databases, and unsupported format/schema versions
+/// without modifying the file or its journal mode.
+pub fn validate_file_for_open(conn: &Connection) -> CoreResult<()> {
+    validate_file_for_open_inner(conn).map_err(|err| match err {
+        CoreError::Database(db_err) => {
+            CoreError::Validation(format!("Invalid NoteBook database: {db_err}"))
+        }
+        other => other,
+    })
+}
+
+fn validate_file_for_open_inner(conn: &Connection) -> CoreResult<()> {
+    let existing_table_count: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite_%'",
+        [],
+        |row| row.get(0),
+    )?;
+    if existing_table_count == 0 {
+        return Ok(());
+    }
+
+    let has_app_meta: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'app_meta')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !has_app_meta {
+        return Err(CoreError::Validation(
+            "Invalid NoteBook database: existing database is missing NoteBook schema".into(),
+        ));
+    }
+
+    let format_id: Option<String> = conn
+        .query_row(
+            "SELECT value FROM app_meta WHERE key = 'format_id'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    match format_id.as_deref() {
+        Some(fmt) if fmt == FORMAT_ID => {}
+        Some(fmt) => {
+            return Err(CoreError::Validation(format!(
+                "Unsupported .nb format_id '{fmt}' (expected '{FORMAT_ID}')"
+            )))
+        }
+        None => {
+            return Err(CoreError::Validation(format!(
+                "Invalid NoteBook database: missing format_id (expected '{FORMAT_ID}')"
+            )))
+        }
+    }
+
+    let version: Option<String> = conn
+        .query_row(
+            "SELECT value FROM app_meta WHERE key = 'schema_version'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    match version
+        .as_deref()
+        .and_then(|v| v.trim().parse::<u32>().ok())
+    {
+        Some(v) if v == CURRENT_SCHEMA_VERSION => Ok(()),
+        Some(v) => Err(CoreError::Validation(format!(
+            "Unsupported NoteBook schema_version {v} (supported: {CURRENT_SCHEMA_VERSION})"
+        ))),
+        None => Err(CoreError::Validation(
+            "Invalid NoteBook database: missing or invalid schema_version".into(),
+        )),
+    }
+}
+
 /// Run idempotent schema initialization / migration creating all NoteBook tables.
 pub fn migrate(conn: &mut Connection) -> CoreResult<()> {
     let existing_table_count: i64 = conn.query_row(

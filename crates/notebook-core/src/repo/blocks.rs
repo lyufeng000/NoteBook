@@ -12,7 +12,106 @@ use crate::models::{
 };
 use crate::repo::pages::get_page_by_id;
 use crate::repo::snapshots::maybe_create_prewrite_snapshot_in_tx;
-use crate::repo::{extract_plain_text, is_block_collapsed, reindex_page_fts};
+use crate::repo::{
+    collect_explicit_block_asset_hashes, extract_plain_text, is_block_collapsed, reindex_page_fts,
+};
+
+/// Return true if a block type is a valid container capable of holding child blocks.
+pub fn is_container_block_type(block_type: &str) -> bool {
+    matches!(
+        block_type,
+        "toggle" | "toggle_heading" | "callout" | "quote"
+    )
+}
+
+/// Validate that a `table` block has either a non-empty TipTap `tableRow` array
+/// (each row containing `tableCell` or `tableHeader` cells) or a valid non-empty
+/// 2D `props_json.table_data` array. Rejects plain-text pseudo-tables such as
+/// `[{"type":"text","text":"..."}]`.
+pub fn validate_table_block_structure(props_json: &str, content_json: &str) -> CoreResult<()> {
+    let content_val: Value = serde_json::from_str(content_json)
+        .map_err(|e| CoreError::Validation(format!("Invalid content_json JSON: {e}")))?;
+    let props_val: Value = serde_json::from_str(props_json)
+        .map_err(|e| CoreError::Validation(format!("Invalid props_json JSON: {e}")))?;
+
+    let valid_tiptap = content_val.as_array().is_some_and(|rows| {
+        !rows.is_empty()
+            && rows.iter().all(|row| {
+                row.get("type").and_then(Value::as_str) == Some("tableRow")
+                    && row.get("content").and_then(Value::as_array).is_some_and(|cells| {
+                        !cells.is_empty()
+                            && cells.iter().all(|cell| {
+                                matches!(
+                                    cell.get("type").and_then(Value::as_str),
+                                    Some("tableCell" | "tableHeader")
+                                )
+                            })
+                    })
+            })
+    });
+
+    if valid_tiptap {
+        return Ok(());
+    }
+
+    let valid_table_data = props_val
+        .get("table_data")
+        .and_then(Value::as_array)
+        .is_some_and(|rows| {
+            !rows.is_empty()
+                && rows
+                    .iter()
+                    .all(|r| r.as_array().is_some_and(|cells| !cells.is_empty()))
+        });
+
+    if valid_table_data {
+        return Ok(());
+    }
+
+    Err(CoreError::Validation(
+        "Invalid table block structure: content_json must be a non-empty array of TipTap 'tableRow' nodes containing 'tableCell'/'tableHeader' cells, or props_json must provide a non-empty 2D 'table_data' array"
+            .into(),
+    ))
+}
+
+fn validate_explicit_image_assets_exist(conn: &Connection, blocks: &[Block]) -> CoreResult<()> {
+    let mut required = HashSet::new();
+    for b in blocks {
+        collect_explicit_block_asset_hashes(&b.block_type, &b.props_json, &mut required);
+    }
+    if required.is_empty() {
+        return Ok(());
+    }
+    let mut stmt = conn.prepare("SELECT 1 FROM asset_blobs WHERE hash = ?1 LIMIT 1")?;
+    let mut sorted: Vec<String> = required.into_iter().collect();
+    sorted.sort();
+    for hash in sorted {
+        let exists = stmt
+            .query_row([&hash], |_| Ok(()))
+            .optional()?
+            .is_some();
+        if !exists {
+            return Err(CoreError::Validation(format!(
+                "Referenced image asset '{hash}' does not exist in asset_blobs"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn strip_transient_preserve_prop(props_json: &str) -> String {
+    if !props_json.contains("preserve_unloaded_children") {
+        return props_json.to_string();
+    }
+    if let Ok(mut val) = serde_json::from_str::<Value>(props_json) {
+        if let Some(obj) = val.as_object_mut() {
+            if obj.remove("preserve_unloaded_children").is_some() {
+                return val.to_string();
+            }
+        }
+    }
+    props_json.to_string()
+}
 
 pub(crate) fn row_to_block(row: &rusqlite::Row<'_>) -> rusqlite::Result<Block> {
     Ok(Block {
@@ -126,6 +225,13 @@ pub fn get_page_blocks_lazy(conn: &Connection, page_id: &str) -> CoreResult<Vec<
     Ok(order_blocks_dfs(loaded))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ChildrenRecursion {
+    DirectOnly,
+    RecursiveExpanded,
+    RecursiveAll,
+}
+
 /// Lazy-load children of a specific collapsed block when expanded.
 /// If `recursive_expanded` is true, also descends into any already-expanded nested sub-blocks.
 pub fn get_block_children(
@@ -133,6 +239,30 @@ pub fn get_block_children(
     page_id: &str,
     parent_block_id: &str,
     recursive_expanded: bool,
+) -> CoreResult<Vec<Block>> {
+    let mode = if recursive_expanded {
+        ChildrenRecursion::RecursiveExpanded
+    } else {
+        ChildrenRecursion::DirectOnly
+    };
+    get_block_children_inner(conn, page_id, parent_block_id, mode)
+}
+
+/// Recursively load ALL descendant blocks of `parent_block_id` in DFS visual order,
+/// ignoring `collapsed: true` on nested containers (used for full subtree copy/duplication).
+pub fn get_block_children_full(
+    conn: &Connection,
+    page_id: &str,
+    parent_block_id: &str,
+) -> CoreResult<Vec<Block>> {
+    get_block_children_inner(conn, page_id, parent_block_id, ChildrenRecursion::RecursiveAll)
+}
+
+fn get_block_children_inner(
+    conn: &Connection,
+    page_id: &str,
+    parent_block_id: &str,
+    mode: ChildrenRecursion,
 ) -> CoreResult<Vec<Block>> {
     // Verify parent block exists on page.
     let exists: Option<String> = conn
@@ -172,11 +302,14 @@ pub fn get_block_children(
             if !seen_blocks.insert(child.id.clone()) {
                 continue;
             }
-            if recursive_expanded
-                && child.has_children
-                && !is_block_collapsed(&child.props_json)
-                && visited_parents.insert(child.id.clone())
-            {
+            let should_descend = match mode {
+                ChildrenRecursion::DirectOnly => false,
+                ChildrenRecursion::RecursiveExpanded => {
+                    child.has_children && !is_block_collapsed(&child.props_json)
+                }
+                ChildrenRecursion::RecursiveAll => child.has_children,
+            };
+            if should_descend && visited_parents.insert(child.id.clone()) {
                 queue.push_back(child.id.clone());
             }
             loaded.push(child);
@@ -375,6 +508,9 @@ fn normalize_and_topo_sort(
         }
         validate_json_str("props_json", &inp.props_json)?;
         validate_json_str("content_json", &inp.content_json)?;
+        if btype == "table" {
+            validate_table_block_structure(&inp.props_json, &inp.content_json)?;
+        }
 
         let id = match inp.id {
             Some(s) if !s.trim().is_empty() => s.trim().to_string(),
@@ -503,27 +639,46 @@ fn preserve_unloaded_collapsed_subtrees(existing_blocks: &[Block], topo_blocks: 
         let props_has_children = props.get("has_children").and_then(Value::as_bool);
         let props_children_count = props
             .get("children_count")
+            .or_else(|| props.get("child_count"))
             .and_then(Value::as_i64)
             .unwrap_or(0);
-        let props_preserve = props.get("preserve_unloaded_children").and_then(Value::as_bool);
+        let props_preserve = props
+            .get("preserve_unloaded_children")
+            .and_then(Value::as_bool);
 
-        // If caller explicitly asserts empty/loaded children (`preserve_unloaded_children: false`
-        // or `has_children: false`), never resurrect deleted disk children.
-        if props_preserve == Some(false) || props_has_children == Some(false) {
-            continue;
-        }
+        let is_container = is_container_block_type(&b.block_type)
+            || is_container_block_type(&disk_block.block_type);
 
         // Preserve disk subtree when:
-        // 1. Explicitly flagged in `props_json` via `preserve_unloaded_children: true`, OR
-        // 2. Block is collapsed and signals unloaded children (`has_children: true` or `children_count > 0`), OR
-        // 3. Block was already collapsed on disk and remains collapsed in payload.
-        let should_preserve = props_preserve == Some(true)
-            || (props_collapsed && (props_has_children == Some(true) || props_children_count > 0))
-            || (props_collapsed && is_block_collapsed(&disk_block.props_json));
+        // 1. Explicitly flagged in `props_json` via `preserve_unloaded_children: true` (highest priority), OR
+        // 2. Caller did NOT explicitly assert empty/loaded children (`preserve_unloaded_children: false`
+        //    or `has_children: false`) AND block is collapsed (`collapsed: true`) and either:
+        //    - is a container block (`callout`, `quote`, `toggle`, `toggle_heading`), OR
+        //    - signals unloaded children (`has_children: true` / `children_count > 0`), OR
+        //    - was already collapsed on disk.
+        let should_preserve = match props_preserve {
+            Some(true) => true,
+            Some(false) => false,
+            None => {
+                if props_has_children == Some(false) {
+                    false
+                } else {
+                    (props_collapsed && is_container)
+                        || (props_collapsed
+                            && (props_has_children == Some(true) || props_children_count > 0))
+                        || (props_collapsed && is_block_collapsed(&disk_block.props_json))
+                }
+            }
+        };
 
         if should_preserve {
             roots_to_preserve.push(b.id.clone());
         }
+    }
+
+    // Strip transient save hint `preserve_unloaded_children` before persisting to SQLite.
+    for b in topo_blocks.iter_mut() {
+        b.props_json = strip_transient_preserve_prop(&b.props_json);
     }
 
     if roots_to_preserve.is_empty() {
@@ -578,6 +733,9 @@ pub fn save_page_blocks(
     // Preserve any unexpanded collapsed block subtrees that were not transmitted in a lazy save.
     let existing_blocks = get_page_blocks(&tx, &page.id)?;
     preserve_unloaded_collapsed_subtrees(&existing_blocks, &mut topo_blocks);
+
+    // Ensure every explicitly referenced image asset exists in `asset_blobs`.
+    validate_explicit_image_assets_exist(&tx, &topo_blocks)?;
 
     // Trigger pre-write snapshot according to source & config BEFORE mutating blocks.
     let snapshot_created = maybe_create_prewrite_snapshot_in_tx(
@@ -667,6 +825,9 @@ pub fn insert_block(
     }
     validate_json_str("props_json", &input.block.props_json)?;
     validate_json_str("content_json", &input.block.content_json)?;
+    if btype == "table" {
+        validate_table_block_structure(&input.block.props_json, &input.block.content_json)?;
+    }
 
     if let Some(ref pid) = input.block.parent_block_id {
         let exists: Option<String> = tx
@@ -704,6 +865,7 @@ pub fn insert_block(
         has_children: false,
         child_count: 0,
     };
+    validate_explicit_image_assets_exist(&tx, std::slice::from_ref(&new_block))?;
     next_blocks.push(new_block.clone());
 
     let snapshot_created = maybe_create_prewrite_snapshot_in_tx(
@@ -813,6 +975,42 @@ pub fn update_block(
         .unwrap_or_else(|| existing.content_json.clone());
     validate_json_str("props_json", &next_props)?;
     validate_json_str("content_json", &next_content)?;
+
+    // Reject lossy conversion of a container block to a non-container type while it still has children.
+    if next_type != existing.block_type && !is_container_block_type(&next_type) {
+        let child_count: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM blocks WHERE parent_block_id = ?1 AND page_id = ?2",
+            params![&existing.id, &page.id],
+            |row| row.get(0),
+        )?;
+        if child_count > 0 {
+            return Err(CoreError::Validation(format!(
+                "Cannot convert block '{}' to non-container type '{}' while it still has {} child block(s)",
+                existing.id, next_type, child_count
+            )));
+        }
+    }
+
+    if next_type == "table" {
+        validate_table_block_structure(&next_props, &next_content)?;
+    }
+
+    if next_type == "image" {
+        let probe = Block {
+            id: existing.id.clone(),
+            page_id: page.id.clone(),
+            parent_block_id: existing.parent_block_id.clone(),
+            block_type: next_type.clone(),
+            sort_order: next_sort,
+            props_json: next_props.clone(),
+            content_json: next_content.clone(),
+            plain_text: String::new(),
+            updated_at: now,
+            has_children: false,
+            child_count: 0,
+        };
+        validate_explicit_image_assets_exist(&tx, &[probe])?;
+    }
 
     let next_plain = match input.plain_text {
         Some(ref s) if !s.trim().is_empty() => s.clone(),

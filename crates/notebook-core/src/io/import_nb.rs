@@ -4,15 +4,23 @@ use std::path::Path;
 
 use serde_json::Value;
 
+use crate::db::ReadTransactionGuard;
 use crate::error::{CoreError, CoreResult};
 use crate::id::new_block_id;
 use crate::io::{ImportOptions, ImportResult, ImportRollback};
 use crate::models::{
-    BlockUpsertInput, CreateGroupInput, CreatePageInput, Group, Page, SavePageBlocksInput,
-    SnapshotSource,
+    AssetBlob, Block, BlockUpsertInput, CreateGroupInput, CreatePageInput, Group, Page,
+    SavePageBlocksInput, SnapshotSource,
 };
 use crate::repo::extract_sha256_hashes;
 use crate::NotebookStore;
+
+struct SourceNbSnapshot {
+    groups: Vec<Group>,
+    pages: Vec<Page>,
+    blocks_by_page: HashMap<String, Vec<Block>>,
+    assets: Vec<AssetBlob>,
+}
 
 /// Merge an external NoteBook `.nb` single-file database into the current notebook.
 ///
@@ -42,15 +50,54 @@ pub fn import_notebook_file(
     }
 
     // Strictly read-only: never creates/migrates the source or switches it to WAL.
-    let src = NotebookStore::open_file_read_only(src_nb)?;
+    // Read all groups, pages, blocks, and referenced assets under a single read transaction
+    // so the imported snapshot is internally consistent even if the source is live.
+    let SourceNbSnapshot {
+        groups: src_groups,
+        pages: src_pages,
+        blocks_by_page: src_blocks_by_page,
+        assets: src_assets,
+    } = {
+        let src = NotebookStore::open_file_read_only(src_nb)?;
+        let _read_tx = ReadTransactionGuard::begin(src.db().conn())?;
 
-    let src_groups = src.list_groups(false)?;
-    let src_pages = src.list_pages(false)?;
-    if src_pages.is_empty() {
-        return Err(CoreError::Validation(
-            "Source .nb file contains no active pages to import".into(),
-        ));
-    }
+        let groups = src.list_groups(false)?;
+        let pages = src.list_pages(false)?;
+        if pages.is_empty() {
+            return Err(CoreError::Validation(
+                "Source .nb file contains no active pages to import".into(),
+            ));
+        }
+
+        let mut blocks_map: HashMap<String, Vec<Block>> = HashMap::with_capacity(pages.len());
+        let mut referenced_hashes: HashSet<String> = HashSet::new();
+        for p in &pages {
+            if let Some(ref icon) = p.icon {
+                extract_sha256_hashes(icon, &mut referenced_hashes);
+            }
+            let blocks = src.get_page_blocks(&p.id)?;
+            for b in &blocks {
+                extract_sha256_hashes(&b.props_json, &mut referenced_hashes);
+                extract_sha256_hashes(&b.content_json, &mut referenced_hashes);
+            }
+            blocks_map.insert(p.id.clone(), blocks);
+        }
+
+        let mut sorted_hashes: Vec<String> = referenced_hashes.into_iter().collect();
+        sorted_hashes.sort();
+        let mut blobs = Vec::with_capacity(sorted_hashes.len());
+        for hash in sorted_hashes {
+            if let Ok(blob) = src.get_asset(&hash) {
+                blobs.push(blob);
+            }
+        }
+        SourceNbSnapshot {
+            groups,
+            pages,
+            blocks_by_page: blocks_map,
+            assets: blobs,
+        }
+    };
 
     // Resolve destination group & optional parent page.
     let explicit_parent: Option<(String, String)> = match opts.target_parent_page_id.as_deref() {
@@ -202,15 +249,29 @@ pub fn import_notebook_file(
             page_id_map.insert(src_page.id.clone(), created.id);
         }
 
-        // Pass 2: Remap all blocks (fresh block IDs + rewritten internal page links) & collect referenced assets.
+        // Pass 2: Deduplicate and merge all referenced assets from source `.nb` BEFORE saving
+        // blocks so every image block's `asset_hash` passes reference integrity checks.
+        let mut imported_assets = 0_usize;
+        for blob in &src_assets {
+            let fname = if blob.meta.filename.is_empty() {
+                None
+            } else {
+                Some(blob.meta.filename.as_str())
+            };
+            let _ = rollback.put_asset(store, &blob.data, &blob.meta.mime, fname)?;
+            imported_assets += 1;
+        }
+
+        // Pass 3: Remap all blocks (fresh block IDs + rewritten internal page links) & save them.
         let mut imported_blocks = 0_usize;
-        let mut referenced_hashes: HashSet<String> = HashSet::new();
 
         for src_page in &ordered_pages {
             let Some(new_page_id) = page_id_map.get(&src_page.id) else {
                 continue;
             };
-            let src_blocks = src.get_page_blocks(&src_page.id)?;
+            let Some(src_blocks) = src_blocks_by_page.get(&src_page.id) else {
+                continue;
+            };
             if src_blocks.is_empty() {
                 continue;
             }
@@ -218,15 +279,12 @@ pub fn import_notebook_file(
             // Assign fresh block IDs for this page.
             let mut block_id_map: HashMap<String, String> =
                 HashMap::with_capacity(src_blocks.len());
-            for b in &src_blocks {
+            for b in src_blocks {
                 block_id_map.insert(b.id.clone(), new_block_id());
             }
 
             let mut remapped_inputs: Vec<BlockUpsertInput> = Vec::with_capacity(src_blocks.len());
-            for b in &src_blocks {
-                extract_sha256_hashes(&b.props_json, &mut referenced_hashes);
-                extract_sha256_hashes(&b.content_json, &mut referenced_hashes);
-
+            for b in src_blocks {
                 let new_id = block_id_map.get(&b.id).cloned();
                 let new_parent = b
                     .parent_block_id
@@ -260,20 +318,6 @@ pub fn import_notebook_file(
                 force_snapshot: Some(false),
             })?;
             imported_blocks += saved.saved_count;
-        }
-
-        // Pass 3: Deduplicate and merge all referenced assets from source `.nb`.
-        let mut imported_assets = 0_usize;
-        for hash in referenced_hashes {
-            if let Ok(blob) = src.get_asset(&hash) {
-                let fname = if blob.meta.filename.is_empty() {
-                    None
-                } else {
-                    Some(blob.meta.filename.as_str())
-                };
-                let _ = rollback.put_asset(store, &blob.data, &blob.meta.mime, fname)?;
-                imported_assets += 1;
-            }
         }
 
         Ok(ImportResult {

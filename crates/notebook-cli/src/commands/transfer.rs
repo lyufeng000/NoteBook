@@ -52,10 +52,14 @@ pub fn run_export(
             dest,
             root,
             no_children,
+            overwrite,
+            filename,
         } => {
             let opts = MarkdownExportOptions {
                 root_page_identifier: root.clone(),
                 include_children: !*no_children,
+                overwrite: *overwrite,
+                single_page_filename: filename.clone(),
             };
             let res = store.export_markdown(dest, &opts)?;
             if json_out {

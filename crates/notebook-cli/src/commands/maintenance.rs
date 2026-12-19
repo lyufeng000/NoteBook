@@ -136,10 +136,17 @@ pub fn run_vacuum(
 ) -> CliResult<()> {
     let keep_snapshot_refs = !args.drop_snapshot_assets;
     let (mut store, resolved) = open_store_existing_writable(db_override, base_dir)?;
-    let res = store.gc_orphan_assets(GcOptions {
+    let opts = GcOptions {
         keep_snapshot_refs,
         run_vacuum: true,
-    })?;
+    };
+    let res = if args.min_age_secs > 0 {
+        let min_age_ms = (args.min_age_secs.min(31_536_000) as i64).saturating_mul(1000);
+        let empty = std::collections::HashSet::new();
+        store.gc_orphan_assets_with_protection(opts, min_age_ms, &empty)?
+    } else {
+        store.gc_orphan_assets(opts)?
+    };
 
     if json_out {
         print_json(&json!({

@@ -1,8 +1,10 @@
 import {
+  AlertCircle,
   FileText,
   History,
   Moon,
   Plus,
+  RefreshCw,
   Search,
   Settings,
   Sparkles,
@@ -10,7 +12,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react'
-import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { notebookApi } from '@/lib/ipc'
 import type { GlobalSearchHit, Page } from '@/lib/types'
 import { cn } from '@/lib/utils'
@@ -26,7 +28,7 @@ export interface GlobalSearchModalProps {
   retentionDays?: number
   beforeSearch?: () => Promise<boolean>
   onClose: () => void
-  onSelectHit: (pageId: string, blockId?: string | null) => void
+  onSelectHit: (pageId: string, blockId?: string | null, ancestorBlockIds?: string[]) => void
   onQuickAction: (action: 'new_page' | 'toggle_theme' | 'settings' | 'trash' | 'snapshots') => void
 }
 
@@ -58,7 +60,10 @@ export function GlobalSearchModal({
   const [query, setQuery] = useState('')
   const [layer, setLayer] = useState<SearchLayerFilter>('all')
   const [remoteHits, setRemoteHits] = useState<GlobalSearchHit[]>([])
+  const [remoteHitsQuery, setRemoteHitsQuery] = useState('')
   const [searching, setSearching] = useState(false)
+  const [searchError, setSearchError] = useState<string | null>(null)
+  const [retryNonce, setRetryNonce] = useState(0)
   const [selectedIdx, setSelectedIdx] = useState(0)
   const dialogRef = useRef<HTMLDivElement>(null)
   const inputRef = useRef<HTMLInputElement>(null)
@@ -66,6 +71,32 @@ export function GlobalSearchModal({
   const beforeSearchRef = useRef(beforeSearch)
   beforeSearchRef.current = beforeSearch
   const searchSeqRef = useRef(0)
+  const previousFocusRef = useRef<HTMLElement | null>(null)
+  const skipFocusRestoreRef = useRef(false)
+  const wasOpenRef = useRef(false)
+
+  useLayoutEffect(() => {
+    if (open && !wasOpenRef.current) {
+      wasOpenRef.current = true
+      skipFocusRestoreRef.current = false
+      previousFocusRef.current =
+        document.activeElement instanceof HTMLElement ? document.activeElement : null
+    } else if (!open && wasOpenRef.current) {
+      wasOpenRef.current = false
+      const target = previousFocusRef.current
+      const shouldRestore = !skipFocusRestoreRef.current
+      previousFocusRef.current = null
+      skipFocusRestoreRef.current = false
+      if (shouldRestore && target && target.isConnected) {
+        const raf = requestAnimationFrame(() => {
+          if (target.isConnected) {
+            target.focus({ preventScroll: true })
+          }
+        })
+        return () => cancelAnimationFrame(raf)
+      }
+    }
+  }, [open])
 
   useEffect(() => {
     if (!open) {
@@ -73,7 +104,9 @@ export function GlobalSearchModal({
       setQuery('')
       setLayer('all')
       setRemoteHits([])
+      setRemoteHitsQuery('')
       setSearching(false)
+      setSearchError(null)
       setSelectedIdx(0)
       return
     }
@@ -134,10 +167,15 @@ export function GlobalSearchModal({
     if (!q || layer === 'pages' || layer === 'commands') {
       searchSeqRef.current += 1
       setRemoteHits([])
+      setRemoteHitsQuery('')
+      setSearchError(null)
       setSearching(false)
       return
     }
     const seq = ++searchSeqRef.current
+    setRemoteHits([])
+    setRemoteHitsQuery('')
+    setSearchError(null)
     setSearching(true)
     const timer = window.setTimeout(() => {
       void notebookApi
@@ -145,11 +183,15 @@ export function GlobalSearchModal({
         .then((res) => {
           if (seq !== searchSeqRef.current) return
           setRemoteHits(res)
+          setRemoteHitsQuery(q)
+          setSearchError(null)
           setSelectedIdx(0)
         })
-        .catch(() => {
+        .catch((err) => {
           if (seq !== searchSeqRef.current) return
           setRemoteHits([])
+          setRemoteHitsQuery('')
+          setSearchError(err instanceof Error ? err.message : String(err))
         })
         .finally(() => {
           if (seq === searchSeqRef.current) setSearching(false)
@@ -158,10 +200,11 @@ export function GlobalSearchModal({
     return () => {
       window.clearTimeout(timer)
     }
-  }, [open, query, layer])
+  }, [open, query, layer, retryNonce])
 
   const entries = useMemo<PaletteEntry[]>(() => {
-    const q = query.trim().toLowerCase()
+    const trimmedQuery = query.trim()
+    const q = trimmedQuery.toLowerCase()
     const list: PaletteEntry[] = []
 
     const showPages = layer === 'all' || layer === 'pages'
@@ -181,6 +224,7 @@ export function GlobalSearchModal({
           description: `ID: ${p.id}`,
           icon: <PageIcon icon={p.icon} size={16} />,
           run: () => {
+            skipFocusRestoreRef.current = true
             onSelectHit(p.id, null)
             onClose()
           },
@@ -188,7 +232,7 @@ export function GlobalSearchModal({
       }
     }
 
-    if (showContent && q) {
+    if (showContent && trimmedQuery && remoteHitsQuery === trimmedQuery) {
       for (let i = 0; i < remoteHits.length; i++) {
         const hit = remoteHits[i]
         list.push({
@@ -200,7 +244,8 @@ export function GlobalSearchModal({
           badge: hit.block_type,
           icon: <FileText className="size-4 opacity-70" />,
           run: () => {
-            onSelectHit(hit.page_id, hit.block_id)
+            skipFocusRestoreRef.current = true
+            onSelectHit(hit.page_id, hit.block_id, hit.ancestor_block_ids)
             onClose()
           },
         })
@@ -262,6 +307,7 @@ export function GlobalSearchModal({
             description: cmd.description,
             icon: cmd.icon,
             run: () => {
+              skipFocusRestoreRef.current = true
               onClose()
               onQuickAction(cmd.id)
             },
@@ -271,7 +317,7 @@ export function GlobalSearchModal({
     }
 
     return list
-  }, [pages, remoteHits, query, layer, resolvedTheme, maxSnapshots, retentionDays, onSelectHit, onClose, onQuickAction])
+  }, [pages, remoteHits, remoteHitsQuery, query, layer, resolvedTheme, maxSnapshots, retentionDays, onSelectHit, onClose, onQuickAction])
 
   useEffect(() => {
     setSelectedIdx((prev) => {
@@ -382,10 +428,41 @@ export function GlobalSearchModal({
       </div>
 
       <div role="listbox" aria-label="搜索结果" className="nb-scroll max-h-80 overflow-y-auto p-1.5">
-        {entries.length === 0 ? (
-          <div className="py-10 text-center text-xs text-[var(--nb-muted)]">
-            未找到匹配的笔记、公式片段或指令
+        {searchError && (layer === 'all' || layer === 'content') && query.trim() !== '' && (
+          <div
+            role="alert"
+            className="mb-1.5 flex items-center justify-between gap-2.5 rounded-xl border border-red-500/25 bg-red-500/10 px-3 py-2 text-xs text-[var(--nb-danger)]"
+          >
+            <div className="flex min-w-0 items-center gap-2">
+              <AlertCircle className="size-4 shrink-0" />
+              <span className="truncate" title={searchError}>
+                正文检索失败：{searchError}
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                setSearchError(null)
+                setRetryNonce((n) => n + 1)
+                inputRef.current?.focus()
+              }}
+              className="inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-full bg-red-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:brightness-110"
+            >
+              <RefreshCw className="size-3" />
+              <span>重试</span>
+            </button>
           </div>
+        )}
+        {entries.length === 0 ? (
+          searchError && (layer === 'all' || layer === 'content') && query.trim() !== '' ? null : searching ? (
+            <div className="py-10 text-center text-xs text-[var(--nb-muted)]">
+              正在检索正文与公式…
+            </div>
+          ) : (
+            <div className="py-10 text-center text-xs text-[var(--nb-muted)]">
+              未找到匹配的笔记、公式片段或指令
+            </div>
+          )
         ) : (
           entries.map((entry, idx) => (
             <button

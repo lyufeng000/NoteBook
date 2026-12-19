@@ -199,33 +199,47 @@ pub(crate) fn maybe_create_prewrite_snapshot_in_tx(
         if !blocks_substantively_differ(&current_blocks, incoming_blocks) {
             false
         } else {
-            let latest: Option<(i64, Vec<u8>)> = conn
+            let latest: Option<(String, i64, Vec<u8>)> = conn
                 .query_row(
-                    "SELECT created_at, blocks_zstd
+                    "SELECT source, created_at, blocks_zstd
                      FROM page_snapshots
                      WHERE page_id = ?1
                      ORDER BY created_at DESC, rowid DESC
                      LIMIT 1",
                     [&page.id],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
                 )
                 .optional()?;
 
             match latest {
                 None => !current_blocks.is_empty(),
-                Some((last_ts, last_blob)) => {
-                    let interval_ms = advanced
-                        .manual_snapshot_interval_sec
-                        .min(31_536_000)
-                        .saturating_mul(1000) as i64;
-                    if interval_ms > 0 && now.saturating_sub(last_ts) < interval_ms {
-                        false
+                Some((last_source_str, last_ts, last_blob)) => {
+                    let last_source = SnapshotSource::from_db_str(&last_source_str);
+                    // Time-based throttling only applies when the latest snapshot has the SAME
+                    // source (e.g. consecutive `manual` saves). If the latest snapshot came from
+                    // `cli` or `auto` (external CLI edit or rollback), never throttle a `manual`
+                    // pre-write snapshot so CLI-added content is always backed up before overwrite.
+                    if source == SnapshotSource::Manual && last_source != SnapshotSource::Manual {
+                        true
                     } else {
-                        match decompress_snapshot_payload(&last_blob) {
-                            Ok(prev_payload) => {
-                                blocks_substantively_differ(&current_blocks, &prev_payload.blocks)
+                        let same_source_throttle = last_source == source;
+                        let interval_ms = advanced
+                            .manual_snapshot_interval_sec
+                            .min(31_536_000)
+                            .saturating_mul(1000) as i64;
+                        if same_source_throttle
+                            && interval_ms > 0
+                            && now.saturating_sub(last_ts) < interval_ms
+                        {
+                            false
+                        } else {
+                            match decompress_snapshot_payload(&last_blob) {
+                                Ok(prev_payload) => blocks_substantively_differ(
+                                    &current_blocks,
+                                    &prev_payload.blocks,
+                                ),
+                                Err(_) => true,
                             }
-                            Err(_) => true,
                         }
                     }
                 }

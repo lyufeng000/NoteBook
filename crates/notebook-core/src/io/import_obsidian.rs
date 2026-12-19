@@ -5,7 +5,8 @@ use walkdir::WalkDir;
 
 use crate::error::{CoreError, CoreResult};
 use crate::io::import_notion::{
-    resolve_import_target_tracked, resolve_relative_posix, rewrite_internal_links,
+    resolve_import_target_tracked, resolve_relative_posix, rewrite_internal_links, ImportLinkIndex,
+    LinkTargetEntry,
 };
 use crate::io::markdown::parse_markdown_to_blocks;
 use crate::io::{
@@ -267,9 +268,7 @@ pub fn import_obsidian(
         }
 
         // Pass 1: Create all pages in parent-before-child order.
-        let mut key_to_page: HashMap<String, (String, String)> = HashMap::new();
-        let mut md_to_page: HashMap<String, (String, String)> = HashMap::new();
-        let mut title_to_page: HashMap<String, (String, String)> = HashMap::new();
+        let mut link_index = ImportLinkIndex::default();
         let mut root_page_ids: Vec<String> = Vec::new();
         let mut imported_pages = 0_usize;
 
@@ -277,9 +276,9 @@ pub fn import_obsidian(
             let parent_page_id = if node.parent_dir_key.is_empty() {
                 root_parent_id.clone()
             } else {
-                key_to_page
-                    .get(&node.parent_dir_key)
-                    .map(|(id, _)| id.clone())
+                link_index
+                    .get_key(&node.parent_dir_key)
+                    .map(|e| e.page_id.clone())
                     .or_else(|| root_parent_id.clone())
             };
 
@@ -309,23 +308,22 @@ pub fn import_obsidian(
                 root_page_ids.push(page.id.clone());
             }
 
-            key_to_page.insert(node.node_key.clone(), (page.id.clone(), page.name.clone()));
-            key_to_page
-                .entry(node.node_key.to_ascii_lowercase())
-                .or_insert_with(|| (page.id.clone(), page.name.clone()));
+            let display_path = node
+                .md_rel
+                .clone()
+                .unwrap_or_else(|| node.node_key.clone());
+            let entry = LinkTargetEntry {
+                page_id: page.id.clone(),
+                page_name: page.name.clone(),
+                display_path,
+            };
+            link_index.register_key(&node.node_key, entry.clone());
             if let Some(ref md) = node.md_rel {
                 let stem = strip_md_ext(md);
-                md_to_page.insert(md.clone(), (page.id.clone(), page.name.clone()));
-                md_to_page
-                    .entry(md.to_ascii_lowercase())
-                    .or_insert_with(|| (page.id.clone(), page.name.clone()));
-                key_to_page
-                    .entry(stem.to_string())
-                    .or_insert_with(|| (page.id.clone(), page.name.clone()));
+                link_index.register_md(md, entry.clone());
+                link_index.register_key(stem, entry.clone());
             }
-            title_to_page
-                .entry(page.name.to_ascii_lowercase())
-                .or_insert_with(|| (page.id.clone(), page.name.clone()));
+            link_index.register_title(&page.name, entry);
         }
 
         // Import referenced attachments (deduplicated) after all pages exist.
@@ -341,18 +339,21 @@ pub fn import_obsidian(
 
         // Pass 2: Rewrite `[[wikilinks]]` & `.md` links in already-parsed blocks and save them.
         let mut imported_blocks = 0_usize;
-        let warnings = Vec::new();
+        let mut warnings = Vec::new();
 
         for prepared in &mut prepared_pages {
-            let Some((page_id, _)) = md_to_page.get(&prepared.md_rel).cloned() else {
+            let Some(page_id) = link_index
+                .get_md(&prepared.md_rel)
+                .map(|e| e.page_id.clone())
+            else {
                 continue;
             };
             rewrite_internal_links(
                 &mut prepared.blocks,
+                &prepared.md_rel,
                 &prepared.base_dir,
-                &md_to_page,
-                &key_to_page,
-                &title_to_page,
+                &link_index,
+                &mut warnings,
             );
 
             let page = store.get_page(&page_id)?;

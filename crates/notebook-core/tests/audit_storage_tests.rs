@@ -958,3 +958,683 @@ fn rollback_protects_oldest_target_and_sort_only_update_keeps_plain_text() {
     assert!(bad_cfg.appearance.math_scale.is_finite());
     assert_eq!(bad_cfg.advanced.html_default_aspect_ratio, "16:9");
 }
+
+#[test]
+fn collapsed_callout_and_preserve_unloaded_children_keep_disk_subtrees_intact() {
+    let mut store = NotebookStore::open_in_memory().unwrap();
+    let g = new_group(&mut store, "G");
+    let p = new_page(&mut store, &g, "Collapsed Containers", None);
+
+    let saved = store
+        .save_page_blocks(SavePageBlocksInput {
+            page_id: p.id.clone(),
+            expected_version: p.version,
+            source: SnapshotSource::Manual,
+            snapshot_note: None,
+            force_snapshot: Some(false),
+            blocks: vec![
+                BlockUpsertInput {
+                    id: Some("bk_callout".into()),
+                    parent_block_id: None,
+                    block_type: "callout".into(),
+                    sort_order: 1000.0,
+                    props_json: json!({ "callout_type": "tip", "collapsed": true }).to_string(),
+                    content_json: json!([{ "type": "text", "text": "Tip Title" }]).to_string(),
+                    plain_text: Some("Tip Title".into()),
+                },
+                BlockUpsertInput {
+                    id: Some("bk_c1".into()),
+                    parent_block_id: Some("bk_callout".into()),
+                    block_type: "paragraph".into(),
+                    sort_order: 1000.0,
+                    props_json: "{}".into(),
+                    content_json: json!([{ "type": "text", "text": "Callout Child 1" }]).to_string(),
+                    plain_text: Some("Callout Child 1".into()),
+                },
+                BlockUpsertInput {
+                    id: Some("bk_c2".into()),
+                    parent_block_id: Some("bk_callout".into()),
+                    block_type: "paragraph".into(),
+                    sort_order: 2000.0,
+                    props_json: "{}".into(),
+                    content_json: json!([{ "type": "text", "text": "Callout Child 2" }]).to_string(),
+                    plain_text: Some("Callout Child 2".into()),
+                },
+                BlockUpsertInput {
+                    id: Some("bk_quote".into()),
+                    parent_block_id: None,
+                    block_type: "quote".into(),
+                    sort_order: 2000.0,
+                    props_json: json!({ "collapsed": true }).to_string(),
+                    content_json: json!([{ "type": "text", "text": "Quote Header" }]).to_string(),
+                    plain_text: Some("Quote Header".into()),
+                },
+                BlockUpsertInput {
+                    id: Some("bk_q1".into()),
+                    parent_block_id: Some("bk_quote".into()),
+                    block_type: "paragraph".into(),
+                    sort_order: 1000.0,
+                    props_json: "{}".into(),
+                    content_json: json!([{ "type": "text", "text": "Quote Child" }]).to_string(),
+                    plain_text: Some("Quote Child".into()),
+                },
+            ],
+        })
+        .unwrap();
+
+    // Lazy load must skip collapsed callout/quote children while accurately reporting counts.
+    let lazy = store.get_page_blocks_lazy(&p.id).unwrap();
+    assert_eq!(lazy.len(), 2);
+    let callout_lazy = lazy.iter().find(|b| b.id == "bk_callout").unwrap();
+    assert!(callout_lazy.has_children);
+    assert_eq!(callout_lazy.child_count, 2);
+    let quote_lazy = lazy.iter().find(|b| b.id == "bk_quote").unwrap();
+    assert!(quote_lazy.has_children);
+    assert_eq!(quote_lazy.child_count, 1);
+
+    // Save whole page with ONLY root blocks (callout explicitly sends `preserve_unloaded_children: true`,
+    // quote stays collapsed without loaded children). Disk children must survive verbatim.
+    let saved2 = store
+        .save_page_blocks(SavePageBlocksInput {
+            page_id: p.id.clone(),
+            expected_version: saved.new_version,
+            source: SnapshotSource::Manual,
+            snapshot_note: None,
+            force_snapshot: Some(false),
+            blocks: vec![
+                BlockUpsertInput {
+                    id: Some("bk_callout".into()),
+                    parent_block_id: None,
+                    block_type: "callout".into(),
+                    sort_order: 1000.0,
+                    props_json: json!({
+                        "callout_type": "tip",
+                        "collapsed": false,
+                        "preserve_unloaded_children": true
+                    })
+                    .to_string(),
+                    content_json: json!([{ "type": "text", "text": "Tip Title Edited" }])
+                        .to_string(),
+                    plain_text: Some("Tip Title Edited".into()),
+                },
+                BlockUpsertInput {
+                    id: Some("bk_quote".into()),
+                    parent_block_id: None,
+                    block_type: "quote".into(),
+                    sort_order: 2000.0,
+                    props_json: json!({ "collapsed": true }).to_string(),
+                    content_json: json!([{ "type": "text", "text": "Quote Header Edited" }])
+                        .to_string(),
+                    plain_text: Some("Quote Header Edited".into()),
+                },
+            ],
+        })
+        .unwrap();
+    assert_eq!(saved2.saved_count, 5);
+
+    let full = store.get_page_blocks(&p.id).unwrap();
+    let ids: Vec<&str> = full.iter().map(|b| b.id.as_str()).collect();
+    assert_eq!(ids, vec!["bk_callout", "bk_c1", "bk_c2", "bk_quote", "bk_q1"]);
+    assert_eq!(full[1].plain_text, "Callout Child 1");
+    assert_eq!(full[2].plain_text, "Callout Child 2");
+    assert_eq!(full[4].plain_text, "Quote Child");
+    assert!(
+        !full[0].props_json.contains("preserve_unloaded_children"),
+        "transient preserve_unloaded_children flag must not persist to SQLite: {}",
+        full[0].props_json
+    );
+}
+
+#[test]
+fn manual_snapshot_throttle_does_not_swallow_cli_or_auto_prewrite_backups() {
+    let mut store = NotebookStore::open_in_memory().unwrap();
+    let mut cfg = store.config().clone();
+    cfg.advanced.manual_snapshot_interval_sec = 300;
+    store.set_config_in_memory(cfg);
+
+    let g = new_group(&mut store, "G");
+    let p = new_page(&mut store, &g, "ThrottleTest", None);
+
+    // 1. Seed initial state via Manual save.
+    let s1 = store
+        .save_page_blocks(SavePageBlocksInput {
+            page_id: p.id.clone(),
+            expected_version: p.version,
+            source: SnapshotSource::Manual,
+            snapshot_note: None,
+            force_snapshot: None,
+            blocks: vec![make_block("bk_1", "v1 manual")],
+        })
+        .unwrap();
+
+    // 2. CLI immediately edits page -> creates a `cli` snapshot of v1 and writes v2 (CLI content).
+    let s2 = store
+        .save_page_blocks(SavePageBlocksInput {
+            page_id: p.id.clone(),
+            expected_version: s1.new_version,
+            source: SnapshotSource::Cli,
+            snapshot_note: Some("cli append".into()),
+            force_snapshot: None,
+            blocks: vec![make_block("bk_1", "v2 from cli")],
+        })
+        .unwrap();
+    let snaps_after_cli = store.list_snapshots(&p.id).unwrap();
+    assert_eq!(snaps_after_cli[0].source, SnapshotSource::Cli);
+
+    // 3. Within the 300s throttle window, Manual save overwrites v2 -> MUST NOT throttle because
+    // latest snapshot is `cli` (not `manual`). v2 CLI content must be backed up and rollback-able.
+    let s3 = store
+        .save_page_blocks(SavePageBlocksInput {
+            page_id: p.id.clone(),
+            expected_version: s2.new_version,
+            source: SnapshotSource::Manual,
+            snapshot_note: None,
+            force_snapshot: None,
+            blocks: vec![make_block("bk_1", "v3 manual overwrite")],
+        })
+        .unwrap();
+    let snaps_after_manual = store.list_snapshots(&p.id).unwrap();
+    assert_eq!(snaps_after_manual.len(), snaps_after_cli.len() + 1);
+    assert_eq!(snaps_after_manual[0].source, SnapshotSource::Manual);
+    let cli_backup_id = snaps_after_manual[0].id.clone();
+
+    // 4. Consecutive Manual save within 300s window SHOULD still throttle (same `manual` source).
+    let s4 = store
+        .save_page_blocks(SavePageBlocksInput {
+            page_id: p.id.clone(),
+            expected_version: s3.new_version,
+            source: SnapshotSource::Manual,
+            snapshot_note: None,
+            force_snapshot: None,
+            blocks: vec![make_block("bk_1", "v4 manual rapid edit")],
+        })
+        .unwrap();
+    assert_eq!(
+        store.list_snapshots(&p.id).unwrap().len(),
+        snaps_after_manual.len(),
+        "consecutive manual saves within interval should throttle"
+    );
+    let _ = s4;
+
+    // 5. Rollback to the pre-overwrite manual snapshot restores the exact CLI content and creates
+    // an `auto` backup snapshot.
+    let rb = store.rollback_snapshot(&p.id, &cli_backup_id).unwrap();
+    assert_eq!(store.get_page_blocks(&p.id).unwrap()[0].plain_text, "v2 from cli");
+    let snaps_after_rb = store.list_snapshots(&p.id).unwrap();
+    assert_eq!(snaps_after_rb[0].id, rb.backup_snapshot_id);
+    assert_eq!(snaps_after_rb[0].source, SnapshotSource::Auto);
+
+    // 6. Immediate Manual edit after `auto` rollback snapshot MUST NOT be throttled either.
+    let cur_ver = store.get_page(&p.id).unwrap().version;
+    store
+        .save_page_blocks(SavePageBlocksInput {
+            page_id: p.id.clone(),
+            expected_version: cur_ver,
+            source: SnapshotSource::Manual,
+            snapshot_note: None,
+            force_snapshot: None,
+            blocks: vec![make_block("bk_1", "v5 post-rollback edit")],
+        })
+        .unwrap();
+    let snaps_final = store.list_snapshots(&p.id).unwrap();
+    assert_eq!(snaps_final.len(), snaps_after_rb.len() + 1);
+    assert_eq!(snaps_final[0].source, SnapshotSource::Manual);
+}
+
+#[test]
+fn permanent_delete_page_and_group_preserve_independently_trashed_items() {
+    let mut store = NotebookStore::open_in_memory().unwrap();
+    let g1 = new_group(&mut store, "Group One");
+    let g2 = new_group(&mut store, "Active Backup Group");
+
+    // Case A: permanently_delete_page on parent (deleted at T2) preserves child deleted at T1.
+    let parent = new_page(&mut store, &g1, "Parent", None);
+    let early_child = new_page(&mut store, &g1, "Early Child", Some(&parent.id));
+    let same_batch_child = new_page(&mut store, &g1, "Same Batch Child", Some(&parent.id));
+
+    let t1 = 1_700_000_000_000_i64;
+    let t2 = t1 + 60_000;
+    soft_delete_page(store.db_mut().conn_mut(), &early_child.id, Some(t1)).unwrap();
+    soft_delete_page(store.db_mut().conn_mut(), &parent.id, Some(t2)).unwrap();
+
+    // Verify list_trash shows both independently (parent with 1 bundled child + early_child alone).
+    let trash_before = store.list_trash().unwrap();
+    assert!(trash_before.iter().any(|t| t.id == parent.id && t.child_page_count == 1));
+    assert!(trash_before.iter().any(|t| t.id == early_child.id));
+
+    let purged = store.permanently_delete_page(&parent.id).unwrap();
+    assert_eq!(purged, 2, "only parent + same_batch_child should be purged");
+    assert!(store.get_page(&parent.id).is_err());
+    assert!(store.get_page(&same_batch_child.id).is_err());
+
+    let kept_child = store.get_page(&early_child.id).unwrap();
+    assert_eq!(kept_child.deleted_at, Some(t1));
+    assert_eq!(kept_child.parent_id, None, "early child must be detached before CASCADE");
+    let restored_child = store.restore_page(&early_child.id).unwrap();
+    assert!(restored_child.deleted_at.is_none());
+
+    // Case B: permanently_delete_group on g1 (deleted at T4) preserves page deleted at T3
+    // when another active group (`g2`) exists.
+    let g1_batch_parent = new_page(&mut store, &g1, "G1 Batch Parent", None);
+    let g1_early_page = new_page(&mut store, &g1, "G1 Early Page", Some(&g1_batch_parent.id));
+    let g1_early_sub = new_page(&mut store, &g1, "G1 Early Sub", Some(&g1_early_page.id));
+    let t3 = t2 + 60_000;
+    let t4 = t3 + 60_000;
+    soft_delete_page(store.db_mut().conn_mut(), &g1_early_page.id, Some(t3)).unwrap();
+    soft_delete_group(store.db_mut().conn_mut(), &g1, Some(t4)).unwrap();
+
+    let purged_g1 = store.permanently_delete_group(&g1).unwrap();
+    assert!(purged_g1 >= 1);
+    assert!(store.get_group(&g1).is_err());
+    assert!(store.get_page(&g1_batch_parent.id).is_err());
+
+    let migrated_early = store.get_page(&g1_early_page.id).unwrap();
+    assert_eq!(migrated_early.group_id, g2);
+    assert_eq!(migrated_early.deleted_at, Some(t3));
+    assert_eq!(migrated_early.parent_id, None);
+    let migrated_sub = store.get_page(&g1_early_sub.id).unwrap();
+    assert_eq!(migrated_sub.group_id, g2);
+    assert_eq!(migrated_sub.parent_id.as_deref(), Some(g1_early_page.id.as_str()));
+    assert!(store.restore_page(&g1_early_page.id).is_ok());
+
+    // Case C: permanently_delete_group when NO other active group exists -> creates fallback group.
+    let solo_early = new_page(&mut store, &g2, "Solo Early", None);
+    let t5 = t4 + 60_000;
+    let t6 = t5 + 60_000;
+    soft_delete_page(store.db_mut().conn_mut(), &solo_early.id, Some(t5)).unwrap();
+    soft_delete_group(store.db_mut().conn_mut(), &g2, Some(t6)).unwrap();
+
+    let _ = store.permanently_delete_group(&g2).unwrap();
+    assert!(store.get_group(&g2).is_err());
+    let active_groups = store.list_groups(false).unwrap();
+    assert_eq!(active_groups.len(), 1, "fallback active group must be created");
+    let preserved_solo = store.get_page(&solo_early.id).unwrap();
+    assert_eq!(preserved_solo.group_id, active_groups[0].id);
+    assert_eq!(preserved_solo.deleted_at, Some(t5));
+    assert!(store.restore_page(&solo_early.id).is_ok());
+}
+
+#[test]
+fn block_structure_validation_rejects_lossy_container_downgrade_and_pseudo_tables() {
+    let mut store = NotebookStore::open_in_memory().unwrap();
+    let g = new_group(&mut store, "G");
+    let p = new_page(&mut store, &g, "BlockValidation", None);
+
+    let saved = store
+        .save_page_blocks(SavePageBlocksInput {
+            page_id: p.id.clone(),
+            expected_version: p.version,
+            source: SnapshotSource::Manual,
+            snapshot_note: None,
+            force_snapshot: Some(false),
+            blocks: vec![
+                BlockUpsertInput {
+                    id: Some("bk_tog".into()),
+                    parent_block_id: None,
+                    block_type: "toggle".into(),
+                    sort_order: 1000.0,
+                    props_json: json!({ "collapsed": false }).to_string(),
+                    content_json: json!([{ "type": "text", "text": "Container" }]).to_string(),
+                    plain_text: Some("Container".into()),
+                },
+                BlockUpsertInput {
+                    id: Some("bk_child".into()),
+                    parent_block_id: Some("bk_tog".into()),
+                    block_type: "paragraph".into(),
+                    sort_order: 1000.0,
+                    props_json: "{}".into(),
+                    content_json: json!([{ "type": "text", "text": "Nested child" }]).to_string(),
+                    plain_text: Some("Nested child".into()),
+                },
+            ],
+        })
+        .unwrap();
+
+    // 1. Converting a container with children to `paragraph` MUST fail validation.
+    let downgrade_err = store
+        .update_block(notebook_core::UpdateBlockInput {
+            page_id: p.id.clone(),
+            block_id: "bk_tog".into(),
+            expected_version: saved.new_version,
+            block_type: Some("paragraph".into()),
+            sort_order: None,
+            props_json: None,
+            content_json: None,
+            plain_text: None,
+            source: SnapshotSource::Cli,
+            snapshot_note: None,
+        })
+        .unwrap_err();
+    assert!(matches!(downgrade_err, notebook_core::CoreError::Validation(_)));
+
+    // Converting between container types (`toggle` -> `callout`) with children IS allowed.
+    let convert_ok = store
+        .update_block(notebook_core::UpdateBlockInput {
+            page_id: p.id.clone(),
+            block_id: "bk_tog".into(),
+            expected_version: saved.new_version,
+            block_type: Some("callout".into()),
+            sort_order: None,
+            props_json: Some(json!({ "callout_type": "info" }).to_string()),
+            content_json: None,
+            plain_text: None,
+            source: SnapshotSource::Cli,
+            snapshot_note: None,
+        })
+        .unwrap();
+    assert_eq!(convert_ok.block.unwrap().block_type, "callout");
+
+    // 2. Reject plain-text pseudo-table in insert_block, update_block, and save_page_blocks.
+    let bad_insert = store
+        .insert_block(notebook_core::InsertBlockInput {
+            page_id: p.id.clone(),
+            expected_version: convert_ok.new_version,
+            block: BlockUpsertInput {
+                id: None,
+                parent_block_id: None,
+                block_type: "table".into(),
+                sort_order: 2000.0,
+                props_json: "{}".into(),
+                content_json: json!([{ "type": "text", "text": "not a table" }]).to_string(),
+                plain_text: None,
+            },
+            source: SnapshotSource::Cli,
+            snapshot_note: None,
+        })
+        .unwrap_err();
+    assert!(matches!(bad_insert, notebook_core::CoreError::Validation(_)));
+
+    let bad_save = store
+        .save_page_blocks(SavePageBlocksInput {
+            page_id: p.id.clone(),
+            expected_version: convert_ok.new_version,
+            source: SnapshotSource::Cli,
+            snapshot_note: None,
+            force_snapshot: Some(false),
+            blocks: vec![BlockUpsertInput {
+                id: Some("bk_bad_tbl".into()),
+                parent_block_id: None,
+                block_type: "table".into(),
+                sort_order: 1000.0,
+                props_json: "{}".into(),
+                content_json: "[]".into(),
+                plain_text: None,
+            }],
+        })
+        .unwrap_err();
+    assert!(matches!(bad_save, notebook_core::CoreError::Validation(_)));
+
+    // Valid TipTap tableRow and valid props_json.table_data MUST succeed.
+    let valid_tiptap = json!([{
+        "type": "tableRow",
+        "content": [
+            { "type": "tableHeader", "content": [{ "type": "paragraph", "content": [{ "type": "text", "text": "Col" }] }] }
+        ]
+    }])
+    .to_string();
+    let ok_tiptap = store
+        .insert_block(notebook_core::InsertBlockInput {
+            page_id: p.id.clone(),
+            expected_version: convert_ok.new_version,
+            block: BlockUpsertInput {
+                id: None,
+                parent_block_id: None,
+                block_type: "table".into(),
+                sort_order: 2000.0,
+                props_json: json!({ "has_header_row": true }).to_string(),
+                content_json: valid_tiptap,
+                plain_text: None,
+            },
+            source: SnapshotSource::Cli,
+            snapshot_note: None,
+        })
+        .unwrap();
+    let ok_data = store
+        .insert_block(notebook_core::InsertBlockInput {
+            page_id: p.id.clone(),
+            expected_version: ok_tiptap.new_version,
+            block: BlockUpsertInput {
+                id: None,
+                parent_block_id: None,
+                block_type: "table".into(),
+                sort_order: 3000.0,
+                props_json: json!({ "table_data": [["A", "B"], ["1", "2"]] }).to_string(),
+                content_json: "[]".into(),
+                plain_text: None,
+            },
+            source: SnapshotSource::Cli,
+            snapshot_note: None,
+        })
+        .unwrap();
+    assert_eq!(ok_data.block.unwrap().block_type, "table");
+}
+
+#[test]
+fn get_block_children_full_loads_nested_collapsed_subtrees_recursively() {
+    let mut store = NotebookStore::open_in_memory().unwrap();
+    let g = new_group(&mut store, "G");
+    let p = new_page(&mut store, &g, "DeepNested", None);
+
+    store
+        .save_page_blocks(SavePageBlocksInput {
+            page_id: p.id.clone(),
+            expected_version: p.version,
+            source: SnapshotSource::Manual,
+            snapshot_note: None,
+            force_snapshot: Some(false),
+            blocks: vec![
+                BlockUpsertInput {
+                    id: Some("bk_root".into()),
+                    parent_block_id: None,
+                    block_type: "toggle".into(),
+                    sort_order: 1000.0,
+                    props_json: json!({ "collapsed": true }).to_string(),
+                    content_json: json!([{ "type": "text", "text": "Root" }]).to_string(),
+                    plain_text: Some("Root".into()),
+                },
+                BlockUpsertInput {
+                    id: Some("bk_lvl1".into()),
+                    parent_block_id: Some("bk_root".into()),
+                    block_type: "callout".into(),
+                    sort_order: 1000.0,
+                    props_json: json!({ "collapsed": true }).to_string(),
+                    content_json: json!([{ "type": "text", "text": "Level 1" }]).to_string(),
+                    plain_text: Some("Level 1".into()),
+                },
+                BlockUpsertInput {
+                    id: Some("bk_lvl2".into()),
+                    parent_block_id: Some("bk_lvl1".into()),
+                    block_type: "toggle_heading".into(),
+                    sort_order: 1000.0,
+                    props_json: json!({ "level": 2, "collapsed": true }).to_string(),
+                    content_json: json!([{ "type": "text", "text": "Level 2" }]).to_string(),
+                    plain_text: Some("Level 2".into()),
+                },
+                BlockUpsertInput {
+                    id: Some("bk_leaf".into()),
+                    parent_block_id: Some("bk_lvl2".into()),
+                    block_type: "paragraph".into(),
+                    sort_order: 1000.0,
+                    props_json: "{}".into(),
+                    content_json: json!([{ "type": "text", "text": "Deep Leaf" }]).to_string(),
+                    plain_text: Some("Deep Leaf".into()),
+                },
+            ],
+        })
+        .unwrap();
+
+    // Existing `get_block_children(..., true)` stops at nested collapsed containers.
+    let partial = store.get_block_children(&p.id, "bk_root", true).unwrap();
+    let partial_ids: Vec<&str> = partial.iter().map(|b| b.id.as_str()).collect();
+    assert_eq!(partial_ids, vec!["bk_lvl1"]);
+
+    // New `get_block_children_full` ignores all nested `collapsed: true` flags in DFS order.
+    let full = store.get_block_children_full(&p.id, "bk_root").unwrap();
+    let full_ids: Vec<&str> = full.iter().map(|b| b.id.as_str()).collect();
+    assert_eq!(full_ids, vec!["bk_lvl1", "bk_lvl2", "bk_leaf"]);
+}
+
+#[test]
+fn protected_asset_gc_and_missing_image_asset_reference_validation() {
+    let mut store = NotebookStore::open_in_memory().unwrap();
+    let g = new_group(&mut store, "G");
+    let p = new_page(&mut store, &g, "AssetGuard", None);
+
+    let old_orphan = store.put_asset(b"old-orphan", "image/png", Some("old.png")).unwrap();
+    let young_orphan = store.put_asset(b"young-orphan", "image/png", Some("young.png")).unwrap();
+    let protected_orphan = store
+        .put_asset(b"protected-orphan", "image/png", Some("prot.png"))
+        .unwrap();
+
+    let now = notebook_core::id::now_ms();
+    // Backdate `old_orphan` and `protected_orphan` by 1 hour; keep `young_orphan` fresh.
+    store
+        .db()
+        .conn()
+        .execute(
+            "UPDATE asset_blobs SET created_at = ?1 WHERE hash IN (?2, ?3)",
+            params![now - 3_600_000, &old_orphan.hash, &protected_orphan.hash],
+        )
+        .unwrap();
+
+    let mut protected = HashSet::new();
+    protected.insert(protected_orphan.hash.clone());
+
+    let gc = store
+        .gc_orphan_assets_with_protection(
+            GcOptions {
+                keep_snapshot_refs: true,
+                run_vacuum: false,
+            },
+            60_000,
+            &protected,
+        )
+        .unwrap();
+    assert_eq!(gc.deleted_assets, 1);
+    assert!(store.get_asset(&old_orphan.hash).is_err());
+    assert!(store.get_asset(&young_orphan.hash).is_ok());
+    assert!(store.get_asset(&protected_orphan.hash).is_ok());
+
+    // Saving an image block whose `asset_hash` does not exist in `asset_blobs` MUST fail.
+    let missing_hash = "a".repeat(64);
+    let err = store
+        .save_page_blocks(SavePageBlocksInput {
+            page_id: p.id.clone(),
+            expected_version: p.version,
+            source: SnapshotSource::Manual,
+            snapshot_note: None,
+            force_snapshot: Some(false),
+            blocks: vec![make_props_block(
+                "bk_missing_img",
+                "image",
+                json!({ "asset_hash": missing_hash }),
+                "",
+            )],
+        })
+        .unwrap_err();
+    assert!(matches!(err, notebook_core::CoreError::Validation(_)));
+}
+
+#[test]
+fn in_page_search_six_thousand_hits_linear_memory_and_utf16_offsets() {
+    let mut store = NotebookStore::open_in_memory().unwrap();
+    let g = new_group(&mut store, "G");
+    let p = new_page(&mut store, &g, "HighFreqSearch", None);
+
+    // Lead with an astral emoji (1 Rust char, 2 UTF-16 code units) followed by 6,000 hits.
+    let mut big_text = String::with_capacity(6_000 * 10 + 16);
+    big_text.push_str("🚀 ");
+    for _ in 0..6_000 {
+        big_text.push_str("needle xx ");
+    }
+
+    store
+        .save_page_blocks(SavePageBlocksInput {
+            page_id: p.id.clone(),
+            expected_version: p.version,
+            source: SnapshotSource::Manual,
+            snapshot_note: None,
+            force_snapshot: Some(false),
+            blocks: vec![make_block("bk_big", &big_text)],
+        })
+        .unwrap();
+
+    let res = store.search_in_page(&p.id, "needle", false).unwrap();
+    assert_eq!(res.total_matches, 6_000);
+    assert_eq!(res.matches.len(), 6_000);
+
+    // First match starts after `"🚀 "` -> 2 Rust chars, 3 UTF-16 code units!
+    let first = &res.matches[0];
+    assert_eq!(first.char_start, 2);
+    assert_eq!(first.char_end, 8);
+    assert_eq!(first.utf16_start, 3);
+    assert_eq!(first.utf16_end, 9);
+
+    // Verify bounded snippet size (total memory stays linear, nowhere near O(N^2) ~360MB).
+    let total_snippet_bytes: usize = res.matches.iter().map(|m| m.snippet.len()).sum();
+    assert!(
+        total_snippet_bytes < 2_000_000,
+        "snippets must be bounded per hit, got {total_snippet_bytes} bytes"
+    );
+    assert!(res.matches.iter().all(|m| m.snippet.len() < 300));
+}
+
+#[test]
+fn open_file_rejects_foreign_sqlite_without_switching_to_wal_or_modifying_bytes() {
+    let dir = tempdir().unwrap();
+    let foreign = dir.path().join("foreign_delete_mode.sqlite");
+    {
+        let conn = Connection::open(&foreign).unwrap();
+        let mode: String = conn
+            .query_row("PRAGMA journal_mode = DELETE;", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(mode.to_ascii_lowercase(), "delete");
+        conn.execute("CREATE TABLE other_app (id INTEGER PRIMARY KEY, val TEXT)", [])
+            .unwrap();
+        conn.execute("INSERT INTO other_app (val) VALUES ('keep-me')", [])
+            .unwrap();
+    }
+
+    let bytes_before = std::fs::read(&foreign).unwrap();
+    let err = NotebookStore::open_file(&foreign, None).err().unwrap();
+    assert!(matches!(err, notebook_core::CoreError::Validation(_)));
+
+    // Foreign DB must remain byte-for-byte identical, still DELETE mode, with zero -wal/-shm files.
+    let bytes_after = std::fs::read(&foreign).unwrap();
+    assert_eq!(bytes_before, bytes_after, "foreign SQLite bytes were mutated!");
+    assert!(!notebook_core::db_sidecar_path(&foreign, "-wal").exists());
+    assert!(!notebook_core::db_sidecar_path(&foreign, "-shm").exists());
+
+    let verify_conn = Connection::open(&foreign).unwrap();
+    let mode_after: String = verify_conn
+        .query_row("PRAGMA journal_mode;", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(mode_after.to_ascii_lowercase(), "delete");
+}
+
+#[test]
+fn resolve_page_deleted_or_pg_id_never_falls_through_to_same_title_page() {
+    let mut store = NotebookStore::open_in_memory().unwrap();
+    let g = new_group(&mut store, "G");
+    let original = new_page(&mut store, &g, "Original Page", None);
+    let decoy = new_page(&mut store, &g, &original.id, None);
+    let _ = decoy;
+
+    // Soft-delete `original` -> resolving `original.id` must NOT match `decoy` whose title == original.id.
+    store.soft_delete_page(&original.id).unwrap();
+    let err = store.resolve_page(&original.id).unwrap_err();
+    assert!(matches!(err, notebook_core::CoreError::PageNotFound { .. }));
+
+    // Permanently delete `original` -> a `pg_...` identifier still must NOT match `decoy` by title.
+    store.permanently_delete_page(&original.id).unwrap();
+    let err2 = store.resolve_page(&original.id).unwrap_err();
+    assert!(matches!(err2, notebook_core::CoreError::PageNotFound { .. }));
+
+    // Also verify a page inside a soft-deleted group does not fall through to a title decoy.
+    let g_del = new_group(&mut store, "TrashedGroup");
+    let g_page = new_page(&mut store, &g_del, "Inside Trashed", None);
+    let _decoy2 = new_page(&mut store, &g, &g_page.id, None);
+    store.soft_delete_group(&g_del).unwrap();
+    let err3 = store.resolve_page(&g_page.id).unwrap_err();
+    assert!(matches!(err3, notebook_core::CoreError::PageNotFound { .. }));
+}

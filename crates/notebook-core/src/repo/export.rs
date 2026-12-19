@@ -4,44 +4,23 @@ use std::path::{Path, PathBuf};
 
 use rusqlite::{params, Connection};
 
-use crate::db::NotebookDb;
+use crate::db::{NotebookDb, ReadTransactionGuard};
 use crate::error::{CoreError, CoreResult};
 use crate::models::{Block, ExportResult, Page};
+use crate::paths::{install_temp_file, unique_sibling_temp_path, validate_protected_output_file};
 use crate::repo::blocks::get_page_blocks;
 use crate::repo::groups::get_group;
 use crate::repo::pages::{get_page_by_id, resolve_page};
-use crate::repo::{collect_descendant_page_ids, extract_sha256_hashes, reindex_page_fts};
+use crate::repo::{
+    collect_descendant_page_ids, collect_explicit_asset_hashes_for_export, reindex_page_fts,
+};
 
 fn validate_export_destination(
     current_db_path: Option<&Path>,
+    config_path: Option<&Path>,
     dest_path: &Path,
 ) -> CoreResult<String> {
-    if dest_path.as_os_str().is_empty() {
-        return Err(CoreError::Validation(
-            "Export destination path cannot be empty".into(),
-        ));
-    }
-    if dest_path.exists() && dest_path.is_dir() {
-        return Err(CoreError::Validation(format!(
-            "Export destination is a directory, expected a file path: {}",
-            dest_path.display()
-        )));
-    }
-    if let Some(src) = current_db_path {
-        if src == dest_path {
-            return Err(CoreError::Validation(
-                "Export destination cannot be the currently open notebook file".into(),
-            ));
-        }
-        if let (Ok(c_src), Ok(c_dst)) = (fs::canonicalize(src), fs::canonicalize(dest_path)) {
-            if c_src == c_dst {
-                return Err(CoreError::Validation(
-                    "Export destination cannot be the currently open notebook file".into(),
-                ));
-            }
-        }
-    }
-
+    validate_protected_output_file(dest_path, current_db_path, config_path)?;
     dest_path
         .to_str()
         .map(|s| s.to_string())
@@ -70,72 +49,18 @@ impl Drop for TempExportGuard {
     }
 }
 
-fn unique_sibling_path(dest_path: &Path, suffix: &str) -> CoreResult<PathBuf> {
-    let parent = dest_path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let file_name = dest_path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .ok_or_else(|| CoreError::Validation("Export path has no valid file name".into()))?;
-    for _ in 0..16 {
-        let unique = rand::random::<u64>();
-        let candidate = parent.join(format!(
-            ".{file_name}.{suffix}-{}-{unique:016x}",
-            std::process::id()
-        ));
-        if !candidate.exists() {
-            return Ok(candidate);
-        }
-    }
-    Err(CoreError::Validation(
-        "Unable to allocate a unique temporary export path".into(),
-    ))
-}
-
 fn create_temp_export_path(dest_path: &Path) -> CoreResult<(PathBuf, String)> {
     if let Some(parent) = dest_path.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent)?;
         }
     }
-    let temp_path = unique_sibling_path(dest_path, "export")?;
+    let temp_path = unique_sibling_temp_path(dest_path, "export")?;
     let temp_str = temp_path
         .to_str()
         .map(str::to_string)
         .ok_or_else(|| CoreError::Validation("Temporary export path is not valid UTF-8".into()))?;
     Ok((temp_path, temp_str))
-}
-
-/// Replace `dest_path` with the freshly built `temp_path`.
-/// The temporary file lives in the destination directory (same volume). On platforms where
-/// renaming over an existing file fails, fall back to a backup-and-swap sequence that restores
-/// the original destination if installing the new file fails.
-fn install_export_file(temp_path: &Path, dest_path: &Path) -> CoreResult<()> {
-    match fs::rename(temp_path, dest_path) {
-        Ok(()) => Ok(()),
-        Err(first_err) => {
-            if !dest_path.exists() {
-                return Err(CoreError::Io(first_err));
-            }
-            let backup_path = unique_sibling_path(dest_path, "backup")?;
-            fs::rename(dest_path, &backup_path)?;
-            match fs::rename(temp_path, dest_path) {
-                Ok(()) => {
-                    let _ = fs::remove_file(&backup_path);
-                    Ok(())
-                }
-                Err(install_err) => match fs::rename(&backup_path, dest_path) {
-                    Ok(()) => Err(CoreError::Io(install_err)),
-                    Err(restore_err) => Err(CoreError::Validation(format!(
-                        "Failed to replace export destination: {install_err}; restoring previous file also failed: {restore_err} (previous export preserved at {})",
-                        backup_path.display()
-                    ))),
-                },
-            }
-        }
-    }
 }
 
 /// Export a clean, defragmented standalone copy of the entire notebook via SQLite `VACUUM INTO`.
@@ -144,23 +69,42 @@ pub fn export_full_notebook(
     current_db_path: Option<&Path>,
     dest_path: &Path,
 ) -> CoreResult<ExportResult> {
-    let dest_str = validate_export_destination(current_db_path, dest_path)?;
-    let page_count: i64 = conn.query_row("SELECT COUNT(*) FROM pages", [], |r| r.get(0))?;
-    let block_count: i64 = conn.query_row("SELECT COUNT(*) FROM blocks", [], |r| r.get(0))?;
-    let asset_count: i64 = conn.query_row("SELECT COUNT(*) FROM asset_blobs", [], |r| r.get(0))?;
+    export_full_notebook_with_config(conn, current_db_path, None, dest_path)
+}
+
+/// Like [`export_full_notebook`], additionally protecting `config_path` from being overwritten.
+pub fn export_full_notebook_with_config(
+    conn: &Connection,
+    current_db_path: Option<&Path>,
+    config_path: Option<&Path>,
+    dest_path: &Path,
+) -> CoreResult<ExportResult> {
+    let dest_str = validate_export_destination(current_db_path, config_path, dest_path)?;
 
     let (temp_path, temp_str) = create_temp_export_path(dest_path)?;
     let mut guard = TempExportGuard::new(temp_path.clone());
+    // `VACUUM INTO` captures an atomic snapshot of the entire SQLite database on its own.
     conn.execute("VACUUM INTO ?1", [&temp_str])?;
     let file_size_bytes = fs::metadata(&temp_path)?.len();
-    install_export_file(&temp_path, dest_path)?;
+
+    // Count exported rows directly from the freshly materialized snapshot so counts match 1:1.
+    let (page_count, block_count, asset_count) = {
+        let exported_db = NotebookDb::open_file_read_only(&temp_path)?;
+        let ec = exported_db.conn();
+        let pages: i64 = ec.query_row("SELECT COUNT(*) FROM pages", [], |r| r.get(0))?;
+        let blocks: i64 = ec.query_row("SELECT COUNT(*) FROM blocks", [], |r| r.get(0))?;
+        let assets: i64 = ec.query_row("SELECT COUNT(*) FROM asset_blobs", [], |r| r.get(0))?;
+        (pages as usize, blocks as usize, assets as usize)
+    };
+
+    install_temp_file(&temp_path, dest_path)?;
     guard.disarm();
 
     Ok(ExportResult {
         output_path: dest_str,
-        page_count: page_count as usize,
-        block_count: block_count as usize,
-        asset_count: asset_count as usize,
+        page_count,
+        block_count,
+        asset_count,
         file_size_bytes,
     })
 }
@@ -173,7 +117,32 @@ pub fn export_subtree(
     root_page_identifier: &str,
     dest_path: &Path,
 ) -> CoreResult<ExportResult> {
-    export_page_tree(conn, current_db_path, root_page_identifier, true, dest_path)
+    export_page_tree(
+        conn,
+        current_db_path,
+        None,
+        root_page_identifier,
+        true,
+        dest_path,
+    )
+}
+
+/// Like [`export_subtree`], additionally protecting `config_path` from being overwritten.
+pub fn export_subtree_with_config(
+    conn: &Connection,
+    current_db_path: Option<&Path>,
+    config_path: Option<&Path>,
+    root_page_identifier: &str,
+    dest_path: &Path,
+) -> CoreResult<ExportResult> {
+    export_page_tree(
+        conn,
+        current_db_path,
+        config_path,
+        root_page_identifier,
+        true,
+        dest_path,
+    )
 }
 
 /// Export a single page (without descendant sub-pages, plus its referenced assets)
@@ -184,82 +153,159 @@ pub fn export_single_page(
     page_identifier: &str,
     dest_path: &Path,
 ) -> CoreResult<ExportResult> {
-    export_page_tree(conn, current_db_path, page_identifier, false, dest_path)
+    export_page_tree(
+        conn,
+        current_db_path,
+        None,
+        page_identifier,
+        false,
+        dest_path,
+    )
+}
+
+/// Like [`export_single_page`], additionally protecting `config_path` from being overwritten.
+pub fn export_single_page_with_config(
+    conn: &Connection,
+    current_db_path: Option<&Path>,
+    config_path: Option<&Path>,
+    page_identifier: &str,
+    dest_path: &Path,
+) -> CoreResult<ExportResult> {
+    export_page_tree(
+        conn,
+        current_db_path,
+        config_path,
+        page_identifier,
+        false,
+        dest_path,
+    )
+}
+
+struct ExportedAssetRow {
+    hash: String,
+    mime: String,
+    filename: String,
+    size_bytes: i64,
+    data: Vec<u8>,
+    created_at: i64,
 }
 
 fn export_page_tree(
     conn: &Connection,
     current_db_path: Option<&Path>,
+    config_path: Option<&Path>,
     root_page_identifier: &str,
     include_children: bool,
     dest_path: &Path,
 ) -> CoreResult<ExportResult> {
-    let dest_str = validate_export_destination(current_db_path, dest_path)?;
+    let dest_str = validate_export_destination(current_db_path, config_path, dest_path)?;
 
-    let root_page = resolve_page(conn, root_page_identifier, false)?;
-    let group = get_group(conn, &root_page.group_id)?;
+    // Read root page, descendants, blocks, and explicitly referenced assets under a single
+    // consistent SQLite read transaction so concurrent writes cannot produce a torn export.
+    let (root_page, group, ordered_pages, blocks_by_page, total_blocks, asset_rows) = {
+        let _read_tx = ReadTransactionGuard::begin(conn)?;
 
-    // Collect root page (+ active descendant pages when `include_children` is true).
-    let descendant_ids = if include_children {
-        collect_descendant_page_ids(conn, &root_page.id, true)?
-    } else {
-        Vec::new()
-    };
-    let mut subtree_pages: Vec<Page> = Vec::with_capacity(1 + descendant_ids.len());
-    subtree_pages.push(root_page.clone());
-    for did in descendant_ids {
-        subtree_pages.push(get_page_by_id(conn, &did)?);
-    }
+        let root_page = resolve_page(conn, root_page_identifier, false)?;
+        let group = get_group(conn, &root_page.group_id)?;
 
-    // Topologically order pages so parent_id always precedes children.
-    let mut page_by_id: HashMap<String, Page> = subtree_pages
-        .into_iter()
-        .map(|p| (p.id.clone(), p))
-        .collect();
-    let mut ordered_pages: Vec<Page> = Vec::with_capacity(page_by_id.len());
-    let mut inserted_pages: HashSet<String> = HashSet::new();
-
-    if let Some(mut root) = page_by_id.remove(&root_page.id) {
-        // Detach exported root page to sit cleanly at top level of exported standalone `.nb`.
-        root.parent_id = None;
-        inserted_pages.insert(root.id.clone());
-        ordered_pages.push(root);
-    }
-
-    while !page_by_id.is_empty() {
-        let ready_ids: Vec<String> = page_by_id
-            .iter()
-            .filter(|(_, p)| match &p.parent_id {
-                None => true,
-                Some(pid) => inserted_pages.contains(pid),
-            })
-            .map(|(id, _)| id.clone())
-            .collect();
-        if ready_ids.is_empty() {
-            break;
+        // Collect root page (+ active descendant pages when `include_children` is true).
+        let descendant_ids = if include_children {
+            collect_descendant_page_ids(conn, &root_page.id, true)?
+        } else {
+            Vec::new()
+        };
+        let mut subtree_pages: Vec<Page> = Vec::with_capacity(1 + descendant_ids.len());
+        subtree_pages.push(root_page.clone());
+        for did in descendant_ids {
+            subtree_pages.push(get_page_by_id(conn, &did)?);
         }
-        for id in ready_ids {
-            if let Some(p) = page_by_id.remove(&id) {
-                inserted_pages.insert(p.id.clone());
-                ordered_pages.push(p);
+
+        // Topologically order pages so parent_id always precedes children.
+        let mut page_by_id: HashMap<String, Page> = subtree_pages
+            .into_iter()
+            .map(|p| (p.id.clone(), p))
+            .collect();
+        let mut ordered_pages: Vec<Page> = Vec::with_capacity(page_by_id.len());
+        let mut inserted_pages: HashSet<String> = HashSet::new();
+
+        if let Some(mut root) = page_by_id.remove(&root_page.id) {
+            // Detach exported root page to sit cleanly at top level of exported standalone `.nb`.
+            root.parent_id = None;
+            inserted_pages.insert(root.id.clone());
+            ordered_pages.push(root);
+        }
+
+        while !page_by_id.is_empty() {
+            let ready_ids: Vec<String> = page_by_id
+                .iter()
+                .filter(|(_, p)| match &p.parent_id {
+                    None => true,
+                    Some(pid) => inserted_pages.contains(pid),
+                })
+                .map(|(id, _)| id.clone())
+                .collect();
+            if ready_ids.is_empty() {
+                break;
+            }
+            for id in ready_ids {
+                if let Some(p) = page_by_id.remove(&id) {
+                    inserted_pages.insert(p.id.clone());
+                    ordered_pages.push(p);
+                }
             }
         }
-    }
 
-    // Collect blocks and referenced SHA-256 asset hashes.
-    let mut blocks_by_page: Vec<(String, Vec<Block>)> = Vec::with_capacity(ordered_pages.len());
-    let mut candidate_hashes: HashSet<String> = HashSet::new();
-    let mut total_blocks = 0_usize;
+        // Collect blocks & ONLY explicitly referenced media asset hashes (never arbitrary text SHA-256).
+        let mut blocks_by_page: Vec<(String, Vec<Block>)> =
+            Vec::with_capacity(ordered_pages.len());
+        let mut all_blocks: Vec<Block> = Vec::new();
+        let mut total_blocks = 0_usize;
 
-    for p in &ordered_pages {
-        let blocks = get_page_blocks(conn, &p.id)?;
-        for b in &blocks {
-            extract_sha256_hashes(&b.props_json, &mut candidate_hashes);
-            extract_sha256_hashes(&b.content_json, &mut candidate_hashes);
+        for p in &ordered_pages {
+            let blocks = get_page_blocks(conn, &p.id)?;
+            total_blocks += blocks.len();
+            all_blocks.extend(blocks.iter().cloned());
+            blocks_by_page.push((p.id.clone(), blocks));
         }
-        total_blocks += blocks.len();
-        blocks_by_page.push((p.id.clone(), blocks));
-    }
+
+        let explicit_hashes =
+            collect_explicit_asset_hashes_for_export(&ordered_pages, &all_blocks);
+        let mut sorted_hashes: Vec<String> = explicit_hashes.into_iter().collect();
+        sorted_hashes.sort();
+
+        let mut asset_rows: Vec<ExportedAssetRow> = Vec::with_capacity(sorted_hashes.len());
+        if !sorted_hashes.is_empty() {
+            let mut fetch_stmt = conn.prepare(
+                "SELECT hash, mime, filename, size_bytes, data, created_at FROM asset_blobs WHERE hash = ?1",
+            )?;
+            for hash in sorted_hashes {
+                let mut rows = fetch_stmt.query([&hash])?;
+                if let Some(row) = rows.next()? {
+                    asset_rows.push(ExportedAssetRow {
+                        hash: row.get(0)?,
+                        mime: row.get(1)?,
+                        filename: row.get(2)?,
+                        size_bytes: row.get(3)?,
+                        data: row.get(4)?,
+                        created_at: row.get(5)?,
+                    });
+                } else {
+                    return Err(CoreError::Validation(format!(
+                        "Export aborted: referenced image asset '{hash}' is missing from asset_blobs"
+                    )));
+                }
+            }
+        }
+
+        (
+            root_page,
+            group,
+            ordered_pages,
+            blocks_by_page,
+            total_blocks,
+            asset_rows,
+        )
+    };
 
     // Build clean in-memory staging database with identical 7-table STRICT schema.
     let staging = NotebookDb::open_in_memory()?;
@@ -316,28 +362,21 @@ fn export_page_tree(
         reindex_page_fts(sc, pid)?;
     }
 
-    // Copy only assets referenced by exported blocks.
-    let mut exported_assets = 0_usize;
-    if !candidate_hashes.is_empty() {
-        let mut fetch_stmt = conn.prepare(
-            "SELECT hash, mime, filename, size_bytes, data, created_at FROM asset_blobs WHERE hash = ?1",
-        )?;
+    let exported_assets = asset_rows.len();
+    if !asset_rows.is_empty() {
         let mut insert_stmt = sc.prepare(
             "INSERT OR IGNORE INTO asset_blobs (hash, mime, filename, size_bytes, data, created_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
         )?;
-        for hash in &candidate_hashes {
-            let mut rows = fetch_stmt.query([hash])?;
-            if let Some(row) = rows.next()? {
-                let h: String = row.get(0)?;
-                let mime: String = row.get(1)?;
-                let filename: String = row.get(2)?;
-                let size_bytes: i64 = row.get(3)?;
-                let data: Vec<u8> = row.get(4)?;
-                let created_at: i64 = row.get(5)?;
-                insert_stmt.execute(params![h, mime, filename, size_bytes, data, created_at])?;
-                exported_assets += 1;
-            }
+        for a in &asset_rows {
+            insert_stmt.execute(params![
+                a.hash,
+                a.mime,
+                a.filename,
+                a.size_bytes,
+                a.data,
+                a.created_at
+            ])?;
         }
     }
 
@@ -348,7 +387,7 @@ fn export_page_tree(
     let mut guard = TempExportGuard::new(temp_path.clone());
     sc.execute("VACUUM INTO ?1", [&temp_str])?;
     let file_size_bytes = fs::metadata(&temp_path)?.len();
-    install_export_file(&temp_path, dest_path)?;
+    install_temp_file(&temp_path, dest_path)?;
     guard.disarm();
 
     Ok(ExportResult {

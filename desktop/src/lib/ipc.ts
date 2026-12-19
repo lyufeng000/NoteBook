@@ -14,9 +14,11 @@ import {
   type AppInfo,
   type AssetUploadResult,
   type Block,
+  type DownloadedUpdateInfo,
   type ExportRequest,
   type GlobalSearchHit,
   type Group,
+  type HtmlEmbedPreviewHandle,
   type HtmlTemplateRequest,
   type ImportRequest,
   type Page,
@@ -33,6 +35,8 @@ import {
   type WorkspaceTree,
 } from './types'
 import { generateShortId } from './utils'
+
+export const MAX_ASSET_BYTES = 64 * 1024 * 1024
 
 export function isTauriEnv(): boolean {
   return (
@@ -137,9 +141,8 @@ function buildPagePath(pageId: string): string {
 
 function stripCollapsedChildrenForLazy(blocks: Block[]): Block[] {
   return blocks.map((b) => {
-    const isCollapsible = b.type === 'toggle_heading' || b.type === 'toggle' || Boolean(b.props.toggleable)
     const hasKids = Array.isArray(b.children) && b.children.length > 0
-    if (isCollapsible && b.props.collapsed && hasKids) {
+    if (Boolean(b.props.collapsed) && hasKids) {
       return {
         ...cloneDeep(b),
         props: { ...cloneDeep(b.props), has_children: true },
@@ -169,6 +172,7 @@ function collectMatchesInTree(
   blocks: Block[],
   queryLower: string,
   ancestors: string[],
+  insideCollapsed: boolean,
   out: PageFindMatch[]
 ) {
   for (const b of blocks) {
@@ -179,12 +183,20 @@ function collectMatchesInTree(
     while (queryLower.length > 0) {
       const pos = lower.indexOf(queryLower, from)
       if (pos === -1) break
+      const end = pos + queryLower.length
+      const snipStart = Math.max(0, pos - 24)
+      const snipEnd = Math.min(text.length, end + 48)
+      const snippet =
+        (snipStart > 0 ? '…' : '') +
+        text.slice(snipStart, snipEnd) +
+        (snipEnd < text.length ? '…' : '')
       out.push({
         block_id: b.id,
         ancestor_block_ids: [...ancestors],
-        plain_text: text,
+        inside_collapsed: insideCollapsed,
+        snippet,
         match_start: pos,
-        match_end: pos + queryLower.length,
+        match_end: end,
         match_index_in_block: idxInBlock,
         global_index: out.length,
       })
@@ -192,10 +204,9 @@ function collectMatchesInTree(
       from = pos + Math.max(1, queryLower.length)
     }
     if (b.children?.length) {
-      const isCollapsible =
-        b.type === 'toggle_heading' || b.type === 'toggle' || Boolean(b.props.toggleable)
-      const nextAncestors = isCollapsible ? [...ancestors, b.id] : ancestors
-      collectMatchesInTree(b.children, queryLower, nextAncestors, out)
+      const nextAncestors = [...ancestors, b.id]
+      const nextCollapsed = insideCollapsed || Boolean(b.props.collapsed)
+      collectMatchesInTree(b.children, queryLower, nextAncestors, nextCollapsed, out)
     }
   }
 }
@@ -436,18 +447,25 @@ export const notebookApi = {
     sort_order?: number
     icon?: string | null
     full_width?: boolean
+    expected_version?: number
   }): Promise<Page> {
     if (isTauriEnv()) {
       return invoke<Page>('update_page', params)
     }
     const p = mockPages.find((item) => item.id === params.id)
     if (!p) throw new Error(`Page not found: ${params.id}`)
+    if (params.expected_version !== undefined && p.version !== params.expected_version) {
+      throw new Error(
+        `[VERSION_CONFLICT] Version mismatch: expected ${params.expected_version}, actual ${p.version}`
+      )
+    }
     if (params.name !== undefined) p.name = params.name
     if (params.group_id !== undefined) p.group_id = params.group_id
     if (params.parent_id !== undefined) p.parent_id = params.parent_id
     if (params.sort_order !== undefined) p.sort_order = params.sort_order
     if (params.icon !== undefined) p.icon = params.icon
     if (params.full_width !== undefined) p.full_width = params.full_width
+    p.version += 1
     p.updated_at = Date.now()
     return cloneDeep(p)
   },
@@ -516,17 +534,22 @@ export const notebookApi = {
     mockPages = mockPages.filter((p) => !idsToDelete.has(p.id))
   },
 
-  async getChildBlocks(pageId: string, parentBlockId: string): Promise<Block[]> {
+  async getChildBlocks(
+    pageId: string,
+    parentBlockId: string,
+    recursiveAll = false
+  ): Promise<Block[]> {
     if (isTauriEnv()) {
       return invoke<Block[]>('get_child_blocks', {
         page_id: pageId,
         parent_block_id: parentBlockId,
+        recursive_all: recursiveAll,
       })
     }
     const raw = mockBlocksByPage[pageId] ?? []
     const parent = findBlockById(raw, parentBlockId)
     if (!parent?.children) return []
-    return stripCollapsedChildrenForLazy(parent.children)
+    return recursiveAll ? cloneDeep(parent.children) : stripCollapsedChildrenForLazy(parent.children)
   },
 
   async savePageBlocks(params: {
@@ -544,7 +567,12 @@ export const notebookApi = {
     // Preserve lazily-unloaded children when collapsed blocks haven't been expanded yet
     const mergeLazy = (incoming: Block[]): Block[] =>
       incoming.map((b) => {
-        if (b.props.collapsed && b.props.has_children && !b.children) {
+        const shouldPreserve =
+          !b.children &&
+          (Boolean(b.props.preserve_unloaded_children) ||
+            (Boolean(b.props.collapsed) &&
+              (Boolean(b.props.has_children) || (b.children_count ?? 0) > 0)))
+        if (shouldPreserve) {
           const prev = findBlockById(existingTree, b.id)
           if (prev?.children) {
             return { ...cloneDeep(b), children: cloneDeep(prev.children) }
@@ -589,26 +617,21 @@ export const notebookApi = {
         })
       }
       const matches: PageFindMatch[] = []
-      collectMatchesInTree(mockBlocksByPage[page.id] ?? [], q, [], matches)
+      collectMatchesInTree(mockBlocksByPage[page.id] ?? [], q, [], false, matches)
       const seenBlocks = new Set<string>()
       for (const m of matches) {
         if (seenBlocks.has(m.block_id)) continue
         seenBlocks.add(m.block_id)
         const blk = findBlockById(mockBlocksByPage[page.id] ?? [], m.block_id)
-        const start = Math.max(0, m.match_start - 24)
-        const end = Math.min(m.plain_text.length, m.match_end + 48)
-        const snippet =
-          (start > 0 ? '…' : '') +
-          m.plain_text.slice(start, end) +
-          (end < m.plain_text.length ? '…' : '')
         hits.push({
           page_id: page.id,
           page_name: page.name,
           page_path: path,
           block_id: m.block_id,
           block_type: blk?.type ?? 'paragraph',
-          snippet,
+          snippet: m.snippet,
           rank: 1,
+          ancestor_block_ids: m.ancestor_block_ids,
         })
         if (hits.length >= limit) return hits
       }
@@ -625,17 +648,23 @@ export const notebookApi = {
       })
     }
     const matches: PageFindMatch[] = []
-    collectMatchesInTree(mockBlocksByPage[pageId] ?? [], query.toLowerCase(), [], matches)
+    collectMatchesInTree(mockBlocksByPage[pageId] ?? [], query.toLowerCase(), [], false, matches)
     return matches
   },
 
   async uploadAsset(file: File): Promise<AssetUploadResult> {
+    if (file.size > MAX_ASSET_BYTES) {
+      throw new Error(
+        `[VALIDATION_ERROR] 附件大小超过 ${Math.round(MAX_ASSET_BYTES / (1024 * 1024))} MiB 上限`
+      )
+    }
     if (isTauriEnv()) {
       const buf = new Uint8Array(await file.arrayBuffer())
-      return invoke<AssetUploadResult>('upload_asset', {
-        filename: file.name || 'image.png',
-        mime: file.type || 'application/octet-stream',
-        bytes: Array.from(buf),
+      return invoke<AssetUploadResult>('upload_asset', buf, {
+        headers: {
+          'x-nb-filename': encodeURIComponent(file.name || 'image.png'),
+          'x-nb-mime': file.type || 'application/octet-stream',
+        },
       })
     }
     const hash = generateShortId('sha')
@@ -770,6 +799,33 @@ export const notebookApi = {
     return cloneDeep(mockConfig)
   },
 
+  async patchConfig(patch: Record<string, unknown>): Promise<AppConfig> {
+    if (isTauriEnv()) {
+      return invoke<AppConfig>('patch_config', { patch })
+    }
+    const mergeObj = (base: Record<string, unknown>, delta: Record<string, unknown>) => {
+      for (const [key, val] of Object.entries(delta)) {
+        if (
+          val !== null &&
+          typeof val === 'object' &&
+          !Array.isArray(val) &&
+          base[key] !== null &&
+          typeof base[key] === 'object' &&
+          !Array.isArray(base[key])
+        ) {
+          mergeObj(base[key] as Record<string, unknown>, val as Record<string, unknown>)
+        } else if (val !== undefined) {
+          base[key] = cloneDeep(val)
+        }
+      }
+    }
+    const next = cloneDeep(mockConfig) as unknown as Record<string, unknown>
+    mergeObj(next, patch)
+    mockConfig = next as unknown as AppConfig
+    persistMockConfig(mockConfig)
+    return cloneDeep(mockConfig)
+  },
+
   async resetConfig(): Promise<AppConfig> {
     if (isTauriEnv()) {
       return invoke<AppConfig>('reset_config')
@@ -826,6 +882,13 @@ export const notebookApi = {
       return invoke<string | null>('pick_save_path', params)
     }
     return null
+  },
+
+  async checkMarkdownExportConflicts(req: ExportRequest): Promise<string[]> {
+    if (isTauriEnv()) {
+      return invoke<string[]>('check_markdown_export_conflicts', { req })
+    }
+    return []
   },
 
   async exportNotebook(req: ExportRequest): Promise<TransferResult> {
@@ -890,7 +953,7 @@ export const notebookApi = {
 
   async getAppInfo(): Promise<AppInfo> {
     const fallbackInfo: AppInfo = {
-      version: '0.1.10',
+      version: '0.1.11',
       update_endpoint:
         'https://github.com/lyufeng000/NoteBook/releases/latest/download/latest.json',
       repo_url: 'https://github.com/lyufeng000/NoteBook',
@@ -909,8 +972,8 @@ export const notebookApi = {
     if (!isTauriEnv()) {
       return {
         available: false,
-        current_version: '0.1.10',
-        latest_version: '0.1.10',
+        current_version: '0.1.11',
+        latest_version: '0.1.11',
         body: null,
         date: null,
       }
@@ -920,12 +983,61 @@ export const notebookApi = {
     } catch (err) {
       return {
         available: false,
-        current_version: '0.1.10',
+        current_version: '0.1.11',
         latest_version: null,
         body: null,
         date: null,
         error: err instanceof Error ? err.message : String(err),
       }
+    }
+  },
+
+  async registerHtmlEmbedPreview(
+    html: string,
+    allowExternalCdn: boolean
+  ): Promise<HtmlEmbedPreviewHandle | null> {
+    if (!isTauriEnv()) {
+      return null
+    }
+    return invoke<HtmlEmbedPreviewHandle>('register_html_embed_preview', {
+      html,
+      allow_external_cdn: allowExternalCdn,
+    })
+  },
+
+  async unregisterHtmlEmbedPreview(token: string): Promise<void> {
+    if (!isTauriEnv() || !token) {
+      return
+    }
+    try {
+      await invoke<void>('unregister_html_embed_preview', { token })
+    } catch {
+      // best-effort cleanup
+    }
+  },
+
+  async downloadUpdate(): Promise<DownloadedUpdateInfo | null> {
+    if (!isTauriEnv()) {
+      return null
+    }
+    return invoke<DownloadedUpdateInfo>('download_update')
+  },
+
+  async applyDownloadedUpdate(): Promise<void> {
+    if (!isTauriEnv()) {
+      return
+    }
+    await invoke<void>('apply_downloaded_update')
+  },
+
+  async cancelDownloadedUpdate(): Promise<void> {
+    if (!isTauriEnv()) {
+      return
+    }
+    try {
+      await invoke<void>('cancel_downloaded_update')
+    } catch {
+      // ignore cleanup error
     }
   },
 

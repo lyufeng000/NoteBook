@@ -24,6 +24,8 @@ import TableRow from '@tiptap/extension-table-row'
 import TableHeader from '@tiptap/extension-table-header'
 import TableCell from '@tiptap/extension-table-cell'
 import type {
+  AssetUploadResult,
+  Block,
   NoteEditorHandle,
   NoteEditorProps,
   PageFindMatch,
@@ -55,6 +57,7 @@ import {
   collapseAllCollapsibles,
   expandAllCollapsibles,
   expandPathToBlockInEditor,
+  hasCollapsedCollapsibles,
   toggleLazyRuntimeBridge,
 } from './extensions/toggleBlocks'
 import { InlineMath, MathBlock, mathEditorRuntimeConfig } from './extensions/math'
@@ -79,6 +82,32 @@ import { BlockGutterControls } from './menus/BlockGutterControls'
 import { TableControls } from './menus/TableControls'
 
 const AUTO_SAVE_DELAY_MS = 650
+const RETRY_BACKOFF_MS = [1000, 2000, 4000, 8000, 16000] as const
+const MAX_AUTO_RETRIES = 4
+
+function isPermanentSaveError(errMsg: string): boolean {
+  const lower = errMsg.toLowerCase()
+  return (
+    errMsg.includes('[PAGE_NOT_FOUND]') ||
+    errMsg.includes('[STORE_CLOSED]') ||
+    errMsg.includes('[VALIDATION_ERROR]') ||
+    lower.includes('in trash') ||
+    lower.includes('page not found') ||
+    errMsg.includes('已在回收站')
+  )
+}
+
+interface PendingImageAnchor {
+  from: number
+  to: number
+  userSelectionUntouched: boolean
+  afterAnchor?: PendingImageAnchor | null
+}
+
+interface RegisteredDraftFlusher {
+  flush: () => boolean
+  isPending?: () => boolean
+}
 
 export const NoteEditor = forwardRef<NoteEditorHandle, NoteEditorProps>(function NoteEditor(
   {
@@ -92,6 +121,7 @@ export const NoteEditor = forwardRef<NoteEditorHandle, NoteEditorProps>(function
     onSaveBlocks,
     onSaved,
     onConflictChange,
+    onSaveErrorChange,
     onLoadChildBlocks,
     onUploadAsset,
     onGenerateHtmlTemplate,
@@ -127,23 +157,187 @@ export const NoteEditor = forwardRef<NoteEditorHandle, NoteEditorProps>(function
   const lastTocSigRef = useRef('')
   const findHighlightSeqRef = useRef(0)
   const pendingExternalBlocksRef = useRef<{ pageId: string; version: number; blocks: typeof blocks } | null>(null)
+  const saveErrorRef = useRef<string | null>(null)
+  const retryCountRef = useRef(0)
+  const retryPausedRef = useRef(false)
+  const lastNotifiedErrorRef = useRef<string | null>(null)
+  const draftFlushersRef = useRef<Set<RegisteredDraftFlusher>>(new Set())
+  const pendingImageAnchorsRef = useRef<PendingImageAnchor[]>([])
+  const lastQueuedPasteAnchorRef = useRef<PendingImageAnchor | null>(null)
+  const manualImageAnchorRef = useRef<PendingImageAnchor | null>(null)
+  const imageInsertQueueRef = useRef<Promise<void>>(Promise.resolve())
 
   const configRef = useRef(config)
   configRef.current = config
+  const allPagesRef = useRef(allPages)
+  allPagesRef.current = allPages
   const onSaveBlocksRef = useRef(onSaveBlocks)
   onSaveBlocksRef.current = onSaveBlocks
   const onSavedRef = useRef(onSaved)
   onSavedRef.current = onSaved
   const onConflictChangeRef = useRef(onConflictChange)
   onConflictChangeRef.current = onConflictChange
+  const onSaveErrorChangeRef = useRef(onSaveErrorChange)
+  onSaveErrorChangeRef.current = onSaveErrorChange
   const onUploadAssetRef = useRef(onUploadAsset)
   onUploadAssetRef.current = onUploadAsset
+  const onNavigatePageRef = useRef(onNavigatePage)
+  onNavigatePageRef.current = onNavigatePage
   const onNotifyRef = useRef(onNotify)
   onNotifyRef.current = onNotify
   const onTocChangeRef = useRef(onTocChange)
   onTocChangeRef.current = onTocChange
   const onLoadChildBlocksRef = useRef(onLoadChildBlocks)
   onLoadChildBlocksRef.current = onLoadChildBlocks
+
+  const setSaveError = useCallback((msg: string | null) => {
+    if (saveErrorRef.current !== msg) {
+      saveErrorRef.current = msg
+      onSaveErrorChangeRef.current?.(msg)
+    }
+  }, [])
+
+  const registerDraftFlusher = useCallback(
+    (flusher: () => boolean, isPending?: () => boolean) => {
+      const entry: RegisteredDraftFlusher = { flush: flusher, isPending }
+      draftFlushersRef.current.add(entry)
+      return () => {
+        draftFlushersRef.current.delete(entry)
+      }
+    },
+    []
+  )
+
+  const hasPendingNodeDrafts = useCallback((): boolean => {
+    for (const entry of draftFlushersRef.current) {
+      try {
+        if (entry.isPending?.()) return true
+      } catch {
+        // ignore unmounted node view errors
+      }
+    }
+    return false
+  }, [])
+
+  const flushNodeDrafts = useCallback((): boolean => {
+    let flushedAny = false
+    for (const entry of Array.from(draftFlushersRef.current)) {
+      try {
+        if (entry.flush()) flushedAny = true
+      } catch {
+        // ignore unmounted node view errors
+      }
+    }
+    if (flushedAny) {
+      dirtyRef.current = true
+    }
+    return flushedAny
+  }, [])
+
+  const enqueueImageUploadAndInsert = useCallback(
+    (
+      view: import('@tiptap/pm/view').EditorView,
+      files: File[],
+      anchor: PendingImageAnchor,
+      successPrefix: string,
+      failPrefix: string
+    ) => {
+      const originPageId = pageIdRef.current
+      const uploadPromise = Promise.all(
+        files.map(async (file) => {
+          try {
+            return { ok: true as const, res: await onUploadAssetRef.current(file) }
+          } catch (err) {
+            return { ok: false as const, err }
+          }
+        })
+      )
+
+      imageInsertQueueRef.current = imageInsertQueueRef.current
+        .catch(() => {})
+        .then(async () => {
+          const results = await uploadPromise
+          const removeAnchor = () => {
+            const idx = pendingImageAnchorsRef.current.indexOf(anchor)
+            if (idx !== -1) pendingImageAnchorsRef.current.splice(idx, 1)
+            if (lastQueuedPasteAnchorRef.current === anchor) {
+              lastQueuedPasteAnchorRef.current = null
+            }
+          }
+
+          if (
+            view.isDestroyed ||
+            !mountedRef.current ||
+            pageIdRef.current !== originPageId ||
+            !view.editable
+          ) {
+            removeAnchor()
+            return
+          }
+
+          const succeeded = results.filter(
+            (r): r is { ok: true; res: AssetUploadResult } => r.ok
+          )
+          const failed = results.filter((r): r is { ok: false; err: unknown } => !r.ok)
+
+          if (succeeded.length > 0) {
+            const nodes = succeeded.map(({ res }) =>
+              view.state.schema.nodes.imageBlock.create({
+                blockId: generateShortId('blk'),
+                assetHash: res.hash,
+                src: res.url,
+                widthPct: 100,
+                caption: '',
+              })
+            )
+
+            const docSize = view.state.doc.content.size
+            const clampedFrom = Math.max(0, Math.min(anchor.from, docSize))
+            const clampedTo = Math.max(clampedFrom, Math.min(anchor.to, docSize))
+            const preserveSelection = !anchor.userSelectionUntouched
+            const replaceRange =
+              !preserveSelection && clampedTo > clampedFrom
+                ? { from: clampedFrom, to: clampedTo }
+                : null
+
+            const tr = insertPastedBlockNodes(view.state, nodes, clampedFrom, {
+              replaceRange,
+              preserveSelection,
+            })
+            tr.setMeta('nbAsyncImageInsert', true)
+            const insertedEnd = tr.getMeta('nbInsertedEnd') as number | undefined
+            view.dispatch(preserveSelection ? tr : tr.scrollIntoView())
+
+            // Chain any subsequent rapid paste queued directly after this anchor
+            if (typeof insertedEnd === 'number') {
+              for (const other of pendingImageAnchorsRef.current) {
+                if (other.afterAnchor === anchor) {
+                  other.from = insertedEnd
+                  other.to = insertedEnd
+                  other.afterAnchor = null
+                }
+              }
+            }
+
+            if (succeeded.length === 1) {
+              onNotifyRef.current?.(`${successPrefix}（${succeeded[0].res.filename}）`, 'success')
+            } else {
+              onNotifyRef.current?.(`${successPrefix}（共 ${succeeded.length} 张）`, 'success')
+            }
+          }
+
+          for (const item of failed) {
+            onNotifyRef.current?.(
+              `${failPrefix}：${item.err instanceof Error ? item.err.message : String(item.err)}`,
+              'error'
+            )
+          }
+
+          removeAnchor()
+        })
+    },
+    []
+  )
 
   const setBlockLoading = useCallback((blockId: string, loading: boolean) => {
     setLoadingBlockIds((prev) => {
@@ -198,7 +392,7 @@ export const NoteEditor = forwardRef<NoteEditorHandle, NoteEditorProps>(function
 
   const initialDoc = useMemo(() => blocksToTipTapDoc(blocks), [])
 
-  const scheduleSaveRef = useRef<() => void>(() => {})
+  const scheduleSaveRef = useRef<(delayMs?: number) => void>(() => {})
 
   const editor = useEditor({
     extensions: [
@@ -236,6 +430,10 @@ export const NoteEditor = forwardRef<NoteEditorHandle, NoteEditorProps>(function
         openOnClick: false,
         autolink: true,
         linkOnPaste: true,
+        isAllowedUri: (url, ctx) => {
+          if (/^nb-page:\/\//i.test(url)) return true
+          return ctx.defaultValidate(url)
+        },
       }),
       Placeholder.configure({
         placeholder: ({ editor: ed, node, pos }) => {
@@ -272,15 +470,32 @@ export const NoteEditor = forwardRef<NoteEditorHandle, NoteEditorProps>(function
         spellcheck: 'false',
       },
       handleClick(_view, _pos, event) {
-        // Open link on Ctrl/Cmd + Click
         const target = event.target as HTMLElement | null
         const linkEl = target?.closest('a')
-        if (linkEl && (event.ctrlKey || event.metaKey)) {
-          const href = linkEl.getAttribute('href')
-          if (href) {
-            window.open(href, '_blank', 'noopener,noreferrer')
-            return true
+        if (!linkEl) return false
+        const href = linkEl.getAttribute('href')?.trim()
+        if (!href) return false
+
+        // Internal NoteBook page link (`nb-page://<pageId>`): handle on normal click or Ctrl/Cmd+Click
+        if (/^nb-page:\/\//i.test(href)) {
+          event.preventDefault()
+          const targetId = href.replace(/^nb-page:\/\//i, '').replace(/\/+$/, '').trim()
+          const exists =
+            Boolean(targetId) &&
+            allPagesRef.current.some((p) => p.id === targetId && p.deleted_at === null)
+          if (exists) {
+            onNavigatePageRef.current(targetId)
+          } else {
+            onNotifyRef.current?.('目标页面不存在或已在回收站中', 'warning')
           }
+          return true
+        }
+
+        // External links open on Ctrl/Cmd + Click
+        if (event.ctrlKey || event.metaKey) {
+          event.preventDefault()
+          window.open(href, '_blank', 'noopener,noreferrer')
+          return true
         }
         return false
       },
@@ -288,7 +503,7 @@ export const NoteEditor = forwardRef<NoteEditorHandle, NoteEditorProps>(function
         const dt = event.clipboardData
         if (!dt) return false
 
-        // 1. Pasted screenshot / image file -> upload to asset_blobs & insert imageBlock
+        // 1. Pasted screenshot / image file -> upload to asset_blobs & insert imageBlock in order
         const imageFiles: File[] = []
         for (const item of Array.from(dt.items)) {
           if (item.kind === 'file' && item.type.startsWith('image/')) {
@@ -299,34 +514,29 @@ export const NoteEditor = forwardRef<NoteEditorHandle, NoteEditorProps>(function
         if (imageFiles.length > 0) {
           if (!view.editable) return false
           event.preventDefault()
-          const originPageId = pageIdRef.current
-          void (async () => {
-            for (const file of imageFiles) {
-              try {
-                const res = await onUploadAssetRef.current(file)
-                if (view.isDestroyed || !mountedRef.current || pageIdRef.current !== originPageId || !view.editable) {
-                  return
-                }
-                const node = view.state.schema.nodes.imageBlock.create({
-                  blockId: generateShortId('blk'),
-                  assetHash: res.hash,
-                  src: res.url,
-                  widthPct: 100,
-                  caption: '',
-                })
-                const tr = insertPastedBlockNodes(view.state, [node])
-                view.dispatch(tr.scrollIntoView())
-                onNotifyRef.current?.(`已粘贴并去重入库图片（${res.filename}）`, 'success')
-              } catch (err) {
-                if (mountedRef.current && pageIdRef.current === originPageId) {
-                  onNotifyRef.current?.(
-                    `图片粘贴入库失败：${err instanceof Error ? err.message : String(err)}`,
-                    'error'
-                  )
-                }
-              }
-            }
-          })()
+          const sel = view.state.selection
+          const prevQueued = lastQueuedPasteAnchorRef.current
+          const shouldChain =
+            prevQueued !== null &&
+            prevQueued.userSelectionUntouched &&
+            pendingImageAnchorsRef.current.includes(prevQueued) &&
+            sel.from === prevQueued.from &&
+            sel.to === prevQueued.to
+          const anchor: PendingImageAnchor = {
+            from: sel.from,
+            to: sel.to,
+            userSelectionUntouched: true,
+            afterAnchor: shouldChain ? prevQueued : null,
+          }
+          pendingImageAnchorsRef.current.push(anchor)
+          lastQueuedPasteAnchorRef.current = anchor
+          enqueueImageUploadAndInsert(
+            view,
+            imageFiles,
+            anchor,
+            '已粘贴并去重入库图片',
+            '图片粘贴入库失败'
+          )
           return true
         }
 
@@ -376,40 +586,32 @@ export const NoteEditor = forwardRef<NoteEditorHandle, NoteEditorProps>(function
         const images = Array.from(files).filter((f) => f.type.startsWith('image/'))
         if (images.length === 0) return false
         event.preventDefault()
-        const originPageId = pageIdRef.current
         const coords = view.posAtCoords({ left: event.clientX, top: event.clientY })
-        let targetPos = coords?.pos ?? view.state.selection.from
-        void (async () => {
-          for (const file of images) {
-            try {
-              const res = await onUploadAssetRef.current(file)
-              if (view.isDestroyed || !mountedRef.current || pageIdRef.current !== originPageId || !view.editable) {
-                return
-              }
-              const node = view.state.schema.nodes.imageBlock.create({
-                blockId: generateShortId('blk'),
-                assetHash: res.hash,
-                src: res.url,
-                widthPct: 100,
-                caption: '',
-              })
-              const clampedPos = Math.max(0, Math.min(targetPos, view.state.doc.content.size))
-              const tr = insertPastedBlockNodes(view.state, [node], clampedPos)
-              targetPos = Math.min(tr.doc.content.size, clampedPos + node.nodeSize)
-              view.dispatch(tr.scrollIntoView())
-              onNotifyRef.current?.(`已拖入图片（${res.filename}）`, 'success')
-            } catch (err) {
-              if (mountedRef.current && pageIdRef.current === originPageId) {
-                onNotifyRef.current?.(
-                  `拖入图片失败：${err instanceof Error ? err.message : String(err)}`,
-                  'error'
-                )
-              }
-            }
-          }
-        })()
+        const dropPos = coords?.pos ?? view.state.selection.from
+        const anchor: PendingImageAnchor = {
+          from: dropPos,
+          to: dropPos,
+          userSelectionUntouched: true,
+          afterAnchor: null,
+        }
+        pendingImageAnchorsRef.current.push(anchor)
+        enqueueImageUploadAndInsert(view, images, anchor, '已拖入图片', '拖入图片失败')
         return true
       },
+    },
+    onTransaction({ transaction }) {
+      const anchors = pendingImageAnchorsRef.current
+      if (anchors.length === 0) return
+      const isOwnAsyncInsert = Boolean(transaction.getMeta('nbAsyncImageInsert'))
+      for (const anchor of anchors) {
+        if (transaction.docChanged) {
+          anchor.from = transaction.mapping.map(anchor.from, 1)
+          anchor.to = Math.max(anchor.from, transaction.mapping.map(anchor.to, -1))
+        }
+        if (!isOwnAsyncInsert && (transaction.selectionSet || transaction.docChanged)) {
+          anchor.userSelectionUntouched = false
+        }
+      }
     },
     onUpdate({ editor: ed, transaction }) {
       // Refresh TOC whenever doc updates
@@ -428,7 +630,9 @@ export const NoteEditor = forwardRef<NoteEditorHandle, NoteEditorProps>(function
       }
       if (transaction.docChanged) {
         dirtyRef.current = true
-        scheduleSaveRef.current()
+        retryCountRef.current = 0
+        retryPausedRef.current = false
+        scheduleSaveRef.current(AUTO_SAVE_DELAY_MS)
       }
     },
   })
@@ -492,6 +696,10 @@ export const NoteEditor = forwardRef<NoteEditorHandle, NoteEditorProps>(function
             }
             pageVersionRef.current = Math.max(pageVersionRef.current, res.version)
             lastSavedVersionRef.current = Math.max(lastSavedVersionRef.current, res.version)
+            retryCountRef.current = 0
+            retryPausedRef.current = false
+            lastNotifiedErrorRef.current = null
+            setSaveError(null)
             onSavedRef.current?.(savePageId, res.version)
           } catch (err) {
             dirtyRef.current = true
@@ -499,6 +707,9 @@ export const NoteEditor = forwardRef<NoteEditorHandle, NoteEditorProps>(function
             const errMsg = err instanceof Error ? err.message : String(err)
             if (errMsg.includes('VERSION_CONFLICT') || errMsg.includes('版本冲突')) {
               if (pageIdRef.current === savePageId && mountedRef.current) {
+                retryCountRef.current = 0
+                retryPausedRef.current = true
+                setSaveError(null)
                 conflictVersionRef.current = expectedVersion + 1
                 onConflictChangeRef.current?.(true)
                 onNotifyRef.current?.(
@@ -511,9 +722,21 @@ export const NoteEditor = forwardRef<NoteEditorHandle, NoteEditorProps>(function
               pageIdRef.current === savePageId &&
               mountedRef.current
             ) {
-              onNotifyRef.current?.(`保存页面失败：${errMsg}`, 'error')
-              // Retry transient non-conflict failures automatically
-              scheduleSaveRef.current()
+              if (lastNotifiedErrorRef.current !== errMsg) {
+                lastNotifiedErrorRef.current = errMsg
+                onNotifyRef.current?.(`保存页面失败：${errMsg}`, 'error')
+              }
+              setSaveError(errMsg)
+              if (isPermanentSaveError(errMsg)) {
+                retryPausedRef.current = true
+              } else if (retryCountRef.current < MAX_AUTO_RETRIES) {
+                const delay =
+                  RETRY_BACKOFF_MS[Math.min(retryCountRef.current, RETRY_BACKOFF_MS.length - 1)]
+                retryCountRef.current += 1
+                scheduleSaveRef.current(delay)
+              } else {
+                retryPausedRef.current = true
+              }
             }
             break
           }
@@ -521,11 +744,13 @@ export const NoteEditor = forwardRef<NoteEditorHandle, NoteEditorProps>(function
         return ok && !dirtyRef.current && conflictVersionRef.current === null
       } catch (err) {
         dirtyRef.current = true
+        const errMsg = err instanceof Error ? err.message : String(err)
         if (mountedRef.current) {
-          onNotifyRef.current?.(
-            `保存页面失败：${err instanceof Error ? err.message : String(err)}`,
-            'error'
-          )
+          if (lastNotifiedErrorRef.current !== errMsg) {
+            lastNotifiedErrorRef.current = errMsg
+            onNotifyRef.current?.(`保存页面失败：${errMsg}`, 'error')
+          }
+          setSaveError(errMsg)
         }
         return false
       } finally {
@@ -534,22 +759,26 @@ export const NoteEditor = forwardRef<NoteEditorHandle, NoteEditorProps>(function
     })()
     inFlightRef.current = task
     return task
-  }, [editor])
+  }, [editor, setSaveError])
 
-  const scheduleSave = useCallback(() => {
-    if (conflictVersionRef.current !== null) return
-    if (saveTimerRef.current !== null) {
-      window.clearTimeout(saveTimerRef.current)
-    }
-    saveTimerRef.current = window.setTimeout(() => {
-      saveTimerRef.current = null
-      void performSave()
-    }, AUTO_SAVE_DELAY_MS)
-  }, [performSave])
+  const scheduleSave = useCallback(
+    (delayMs = AUTO_SAVE_DELAY_MS) => {
+      if (conflictVersionRef.current !== null || retryPausedRef.current) return
+      if (saveTimerRef.current !== null) {
+        window.clearTimeout(saveTimerRef.current)
+      }
+      saveTimerRef.current = window.setTimeout(() => {
+        saveTimerRef.current = null
+        void performSave()
+      }, delayMs)
+    },
+    [performSave]
+  )
 
   scheduleSaveRef.current = scheduleSave
 
   const flushSave = useCallback(async (): Promise<boolean> => {
+    flushNodeDrafts()
     if (saveTimerRef.current !== null) {
       window.clearTimeout(saveTimerRef.current)
       saveTimerRef.current = null
@@ -562,13 +791,55 @@ export const NoteEditor = forwardRef<NoteEditorHandle, NoteEditorProps>(function
         if (!ok) return false
         continue
       }
+      flushNodeDrafts()
       if (!dirtyRef.current) return true
       if (!editor || editor.isDestroyed) return false
       const ok = await performSave()
       if (!ok) return false
       if (!dirtyRef.current && inFlightRef.current === null) return true
     }
-  }, [editor, performSave])
+  }, [editor, flushNodeDrafts, performSave])
+
+  const retrySave = useCallback(async (): Promise<boolean> => {
+    if (conflictVersionRef.current !== null) return false
+    retryCountRef.current = 0
+    retryPausedRef.current = false
+    lastNotifiedErrorRef.current = null
+    if (saveErrorRef.current !== null) {
+      dirtyRef.current = true
+    }
+    return flushSave()
+  }, [flushSave])
+
+  const triggerSave = useCallback(() => {
+    flushNodeDrafts()
+    if (conflictVersionRef.current !== null) return
+    retryCountRef.current = 0
+    retryPausedRef.current = false
+    lastNotifiedErrorRef.current = null
+    if (saveErrorRef.current !== null) {
+      dirtyRef.current = true
+    }
+    void flushSave()
+  }, [flushNodeDrafts, flushSave])
+
+  const isDirty = useCallback((): boolean => {
+    return (
+      dirtyRef.current ||
+      inFlightRef.current !== null ||
+      conflictVersionRef.current !== null ||
+      saveErrorRef.current !== null ||
+      hasPendingNodeDrafts()
+    )
+  }, [hasPendingNodeDrafts])
+
+  const snapshotBlocks = useCallback((): Block[] => {
+    if (!editor || editor.isDestroyed) {
+      return lastPropBlocksRef.current
+    }
+    flushNodeDrafts()
+    return tipTapDocToBlocks(editor.state.doc, pageIdRef.current)
+  }, [editor, flushNodeDrafts])
 
   const markExternalConflict = useCallback((externalVersion: number) => {
     if (conflictVersionRef.current === externalVersion) return
@@ -621,6 +892,10 @@ export const NoteEditor = forwardRef<NoteEditorHandle, NoteEditorProps>(function
       dirtyRef.current = false
       conflictVersionRef.current = null
       pendingExternalBlocksRef.current = null
+      retryCountRef.current = 0
+      retryPausedRef.current = false
+      lastNotifiedErrorRef.current = null
+      setSaveError(null)
       onConflictChangeRef.current?.(false)
       if (saveTimerRef.current !== null) {
         window.clearTimeout(saveTimerRef.current)
@@ -628,25 +903,31 @@ export const NoteEditor = forwardRef<NoteEditorHandle, NoteEditorProps>(function
       }
       applyExternalDocWithoutHistory(resolvedBlocks)
     },
-    [applyExternalDocWithoutHistory, editor]
+    [applyExternalDocWithoutHistory, editor, setSaveError]
   )
 
   const forceOverwrite = useCallback(
     async (latestVersion: number): Promise<boolean> => {
       if (!editor || editor.isDestroyed) return false
       conflictVersionRef.current = null
+      retryCountRef.current = 0
+      retryPausedRef.current = false
+      lastNotifiedErrorRef.current = null
+      setSaveError(null)
       onConflictChangeRef.current?.(false)
       pageVersionRef.current = latestVersion
       dirtyRef.current = true
       return flushSave()
     },
-    [editor, flushSave]
+    [editor, flushSave, setSaveError]
   )
 
   const onToggleFoldPersist = useCallback(() => {
     if (configRef.current.editor.remember_fold_state) {
       dirtyRef.current = true
-      scheduleSave()
+      retryCountRef.current = 0
+      retryPausedRef.current = false
+      scheduleSave(AUTO_SAVE_DELAY_MS)
     }
   }, [scheduleSave])
 
@@ -669,15 +950,23 @@ export const NoteEditor = forwardRef<NoteEditorHandle, NoteEditorProps>(function
 
     if (!blocksChanged) {
       if (page.version > pageVersionRef.current) {
-        // Never silently adopt a newer backend version while in conflict or when local edits are dirty
-        if (conflictVersionRef.current !== null || dirtyRef.current) return
-        pageVersionRef.current = page.version
-        lastSavedVersionRef.current = Math.max(lastSavedVersionRef.current, page.version)
+        // Only adopt a single contiguous +1 version bump (e.g. own metadata update with expected_version)
+        // when the editor is completely clean and not in conflict; never silently adopt jumped versions.
+        if (
+          page.version === pageVersionRef.current + 1 &&
+          conflictVersionRef.current === null &&
+          !dirtyRef.current &&
+          inFlightRef.current === null &&
+          !hasPendingNodeDrafts()
+        ) {
+          pageVersionRef.current = page.version
+          lastSavedVersionRef.current = Math.max(lastSavedVersionRef.current, page.version)
+        }
       }
       return
     }
 
-    if (!isDifferentPage && (dirtyRef.current || inFlightRef.current !== null)) {
+    if (!isDifferentPage && (dirtyRef.current || inFlightRef.current !== null || hasPendingNodeDrafts())) {
       lastPropBlocksRef.current = blocks
       markExternalConflict(page.version)
       return
@@ -689,6 +978,11 @@ export const NoteEditor = forwardRef<NoteEditorHandle, NoteEditorProps>(function
       return
     }
 
+    if (isDifferentPage) {
+      pendingImageAnchorsRef.current = []
+      lastQueuedPasteAnchorRef.current = null
+      manualImageAnchorRef.current = null
+    }
     lastPropBlocksRef.current = blocks
     pageIdRef.current = page.id
     pageVersionRef.current = page.version
@@ -696,13 +990,26 @@ export const NoteEditor = forwardRef<NoteEditorHandle, NoteEditorProps>(function
     dirtyRef.current = false
     conflictVersionRef.current = null
     pendingExternalBlocksRef.current = null
+    retryCountRef.current = 0
+    retryPausedRef.current = false
+    lastNotifiedErrorRef.current = null
+    setSaveError(null)
     onConflictChangeRef.current?.(false)
     if (saveTimerRef.current !== null) {
       window.clearTimeout(saveTimerRef.current)
       saveTimerRef.current = null
     }
     applyExternalDocWithoutHistory(blocks)
-  }, [editor, page.id, page.version, blocks, markExternalConflict, applyExternalDocWithoutHistory])
+  }, [
+    editor,
+    page.id,
+    page.version,
+    blocks,
+    hasPendingNodeDrafts,
+    markExternalConflict,
+    applyExternalDocWithoutHistory,
+    setSaveError,
+  ])
 
   // Apply deferred external doc reload once active IME composition finishes
   useEffect(() => {
@@ -745,7 +1052,8 @@ export const NoteEditor = forwardRef<NoteEditorHandle, NoteEditorProps>(function
   // Helper context bundle for toggle operations + keep shared lazy hydration bridge synced
   const toggleCtx = useMemo(
     () => ({
-      onLoadChildBlocks: (parentId: string) => onLoadChildBlocksRef.current(parentId),
+      onLoadChildBlocks: (parentId: string, options?: { recursiveAll?: boolean }) =>
+        onLoadChildBlocksRef.current(parentId, options),
       setBlockLoading,
       onToggleFoldPersist,
       onNotify: (msg: string, variant?: 'info' | 'success' | 'warning' | 'error') =>
@@ -932,6 +1240,10 @@ export const NoteEditor = forwardRef<NoteEditorHandle, NoteEditorProps>(function
         if (!editor || editor.isDestroyed) return
         collapseAllCollapsibles(editor, onToggleFoldPersist)
       },
+      hasCollapsedFolds() {
+        if (!editor || editor.isDestroyed) return false
+        return hasCollapsedCollapsibles(editor.state.doc)
+      },
       expandPathToBlock(blockId: string, knownAncestors?: string[]) {
         return expandPathToBlock(blockId, knownAncestors)
       },
@@ -942,7 +1254,10 @@ export const NoteEditor = forwardRef<NoteEditorHandle, NoteEditorProps>(function
         editor.commands.focus(position)
       },
       focusOrAppendTrailingParagraph,
+      isDirty,
+      snapshotBlocks,
       flushSave,
+      retrySave,
       reloadFromDisk,
       forceOverwrite,
     }),
@@ -954,40 +1269,61 @@ export const NoteEditor = forwardRef<NoteEditorHandle, NoteEditorProps>(function
       scrollToBlock,
       setFindHighlight,
       focusOrAppendTrailingParagraph,
-      performSave,
+      isDirty,
+      snapshotBlocks,
       flushSave,
+      retrySave,
       reloadFromDisk,
       forceOverwrite,
     ]
   )
 
-  // File picker for `/图片` slash command
-  const handleManualImagePick = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0]
+  // File picker for `/图片` slash command (preserves mapped insertion anchor across async upload)
+  const handleManualImagePick = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const files = Array.from(e.target.files ?? [])
     e.target.value = ''
-    if (!file || !editor || editor.isDestroyed || !editor.isEditable) return
-    const originPageId = pageIdRef.current
-    try {
-      const res = await onUploadAsset(file)
-      if (editor.isDestroyed || !mountedRef.current || pageIdRef.current !== originPageId || !editor.isEditable) {
-        return
+    const savedAnchor = manualImageAnchorRef.current
+    manualImageAnchorRef.current = null
+
+    if (files.length === 0 || !editor || editor.isDestroyed || !editor.isEditable) {
+      if (savedAnchor) {
+        const idx = pendingImageAnchorsRef.current.indexOf(savedAnchor)
+        if (idx !== -1) pendingImageAnchorsRef.current.splice(idx, 1)
       }
-      const node = editor.state.schema.nodes.imageBlock.create({
-        blockId: generateShortId('blk'),
-        assetHash: res.hash,
-        src: res.url,
-        widthPct: 100,
-        caption: '',
-      })
-      const tr = insertPastedBlockNodes(editor.state, [node])
-      editor.view.dispatch(tr.scrollIntoView())
-      onNotify?.(`图片已插入（${res.filename}）`, 'success')
-    } catch (err) {
-      if (mountedRef.current && pageIdRef.current === originPageId) {
-        onNotify?.(`图片上传失败：${err instanceof Error ? err.message : String(err)}`, 'error')
-      }
+      return
     }
+
+    const anchor: PendingImageAnchor =
+      savedAnchor ?? {
+        from: editor.state.selection.from,
+        to: editor.state.selection.to,
+        userSelectionUntouched: true,
+        afterAnchor: null,
+      }
+    if (!pendingImageAnchorsRef.current.includes(anchor)) {
+      pendingImageAnchorsRef.current.push(anchor)
+    }
+    enqueueImageUploadAndInsert(editor.view, files, anchor, '图片已插入', '图片上传失败')
   }
+
+  const onRequestInsertImage = useCallback(() => {
+    if (manualImageAnchorRef.current) {
+      const oldIdx = pendingImageAnchorsRef.current.indexOf(manualImageAnchorRef.current)
+      if (oldIdx !== -1) pendingImageAnchorsRef.current.splice(oldIdx, 1)
+      manualImageAnchorRef.current = null
+    }
+    if (editor && !editor.isDestroyed) {
+      const anchor: PendingImageAnchor = {
+        from: editor.state.selection.from,
+        to: editor.state.selection.to,
+        userSelectionUntouched: true,
+        afterAnchor: null,
+      }
+      manualImageAnchorRef.current = anchor
+      pendingImageAnchorsRef.current.push(anchor)
+    }
+    imageInputRef.current?.click()
+  }, [editor])
 
   const contextValue = useMemo(
     () => ({
@@ -1007,9 +1343,9 @@ export const NoteEditor = forwardRef<NoteEditorHandle, NoteEditorProps>(function
         void scrollToBlock(blockId, { highlight: true })
       },
       onToggleFoldPersist,
-      onRequestInsertImage: () => {
-        imageInputRef.current?.click()
-      },
+      onRequestInsertImage,
+      registerDraftFlusher,
+      triggerSave,
     }),
     [
       page.id,
@@ -1026,6 +1362,9 @@ export const NoteEditor = forwardRef<NoteEditorHandle, NoteEditorProps>(function
       onNotify,
       scrollToBlock,
       onToggleFoldPersist,
+      onRequestInsertImage,
+      registerDraftFlusher,
+      triggerSave,
     ]
   )
 

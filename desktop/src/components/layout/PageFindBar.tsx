@@ -63,7 +63,7 @@ export function PageFindBar({
   if (!open) return null
 
   const activeMatch = activeIndex >= 0 && activeIndex < matches.length ? matches[activeIndex] : null
-  const piercedFold = (activeMatch?.ancestor_block_ids?.length ?? 0) > 0
+  const piercedFold = Boolean(activeMatch?.inside_collapsed)
   const countText = loading
     ? '…'
     : query.trim() === ''

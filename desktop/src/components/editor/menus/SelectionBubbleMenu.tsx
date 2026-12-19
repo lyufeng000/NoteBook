@@ -235,7 +235,9 @@ export function SelectionBubbleMenu({ editor }: SelectionBubbleMenuProps) {
       if (!trimmed) {
         editor.chain().focus().unsetLink().run()
       } else {
-        const normalized = /^(https?:\/\/|mailto:|#)/i.test(trimmed) ? trimmed : `https://${trimmed}`
+        const normalized = /^(https?:\/\/|mailto:|nb-page:\/\/|#)/i.test(trimmed)
+          ? trimmed
+          : `https://${trimmed}`
         editor.chain().focus().extendMarkRange('link').setLink({ href: normalized }).run()
       }
     })

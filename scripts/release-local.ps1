@@ -58,6 +58,9 @@ $ErrorActionPreference = 'Stop'
 if ($BuildOnly -and $Publish) {
     throw 'Parameters -BuildOnly and -Publish are mutually exclusive.'
 }
+if ($Publish -and -not [string]::IsNullOrWhiteSpace($Version)) {
+    throw "Parameters -Version and -Publish cannot be combined because -Version modifies tracked manifests without committing them. Run with -Version '$Version' -BuildOnly first, commit and push the version bump to main, then run -Publish."
+}
 
 $totalTimer = [System.Diagnostics.Stopwatch]::StartNew()
 $repoRoot = Split-Path -Parent $PSScriptRoot
@@ -410,15 +413,6 @@ try {
     Import-MsvcEnvironment
 
     # 4. Resolve or sync version (validate clean tree BEFORE -Version modifies manifests)
-    $versionBumpedPaths = @(
-        'Cargo.toml',
-        'Cargo.lock',
-        'desktop/src-tauri/Cargo.toml',
-        'desktop/package.json',
-        'desktop/src-tauri/tauri.conf.json',
-        'desktop/src/lib/ipc.ts',
-        'desktop/src/App.tsx'
-    )
     if ($Publish -and -not $AllowDirty) {
         $preGitExe = Resolve-Tool @('git.exe', 'git')
         if ($preGitExe) {
@@ -599,33 +593,60 @@ try {
         $gitExe = Resolve-Tool @('git.exe', 'git')
         if (-not $gitExe) { throw 'git not found in PATH.' }
 
-        if (-not $AllowDirty) {
-            Push-Location $repoRoot
-            try {
+        Push-Location $repoRoot
+        try {
+            if (-not $AllowDirty) {
                 $dirtyLines = @(& $gitExe status --porcelain)
                 if ($LASTEXITCODE -ne 0) { throw "git status failed with exit code $LASTEXITCODE" }
-                if (-not [string]::IsNullOrWhiteSpace($Version)) {
-                    $dirtyLines = @($dirtyLines | Where-Object {
-                        $linePath = ($_.Substring(3).Trim().Trim('"') -replace '\\', '/')
-                        $versionBumpedPaths -notcontains $linePath
-                    })
-                }
                 if ($dirtyLines.Count -gt 0) {
                     throw "Git working tree has uncommitted changes. Commit and push to main before running -Publish (build artifacts are already saved in target/release/release-bundle/$tag/), or pass -AllowDirty to override."
                 }
-            } finally {
-                Pop-Location
             }
-        }
 
-        if (-not (Test-NativeCommand -Executable $gitExe -Arguments @('rev-parse', '-q', '--verify', "refs/tags/$tag"))) {
-            Write-Step "Creating annotated git tag $tag"
-            Invoke-Checked -Executable $gitExe -Arguments @('tag', '-a', $tag, '-m', "NoteBook $tag")
-        } else {
-            Write-Step "Git tag $tag already exists locally"
+            $headCommit = (& $gitExe rev-parse 'HEAD^{commit}' 2>$null | Out-String).Trim()
+            if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($headCommit)) {
+                throw 'Failed to resolve HEAD commit for release verification.'
+            }
+
+            # Verify committed HEAD manifest version matches the built artifact version
+            $committedConfRaw = (& $gitExe show 'HEAD:desktop/src-tauri/tauri.conf.json' 2>$null | Out-String)
+            if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($committedConfRaw)) {
+                throw 'Failed to read committed desktop/src-tauri/tauri.conf.json from HEAD.'
+            }
+            $committedVersion = [string](($committedConfRaw | ConvertFrom-Json).version)
+            if ($committedVersion -ne $resolvedVersion) {
+                throw "Committed HEAD version ($committedVersion) does not match built version ($resolvedVersion). Commit version changes before running -Publish."
+            }
+
+            # If the tag already exists locally or on origin, verify it points to HEAD before pushing/clobbering
+            $localTagExists = Test-NativeCommand -Executable $gitExe -Arguments @('rev-parse', '-q', '--verify', "refs/tags/$tag")
+            if ($localTagExists) {
+                $localTagCommit = (& $gitExe rev-parse "refs/tags/$tag^{commit}" 2>$null | Out-String).Trim()
+                if ($LASTEXITCODE -ne 0 -or $localTagCommit -ne $headCommit) {
+                    throw "Local tag $tag points to commit '$localTagCommit', which does not match current HEAD '$headCommit'. Refusing to push or overwrite existing release assets."
+                }
+                Write-Step "Local git tag $tag already exists and matches HEAD ($($headCommit.Substring(0, 7)))"
+            }
+
+            $remoteTagLines = @(& $gitExe ls-remote --tags origin "refs/tags/$tag" "refs/tags/$tag^{}" 2>$null)
+            if ($LASTEXITCODE -eq 0 -and $remoteTagLines.Count -gt 0) {
+                $peeledLine = $remoteTagLines | Where-Object { $_ -match '\^\{\}$' } | Select-Object -First 1
+                $targetLine = if ($peeledLine) { $peeledLine } else { $remoteTagLines | Select-Object -First 1 }
+                $remoteTagCommit = (($targetLine -split '\s+')[0]).Trim()
+                if ($remoteTagCommit -ne $headCommit) {
+                    throw "Remote tag $tag on origin points to commit '$remoteTagCommit', which does not match current HEAD '$headCommit'. Refusing to overwrite existing release assets."
+                }
+            }
+
+            if (-not $localTagExists) {
+                Write-Step "Creating annotated git tag $tag at $($headCommit.Substring(0, 7))"
+                Invoke-Checked -Executable $gitExe -Arguments @('tag', '-a', $tag, '-m', "NoteBook $tag")
+            }
+            Write-Step "Pushing tag $tag to origin"
+            Invoke-Checked -Executable $gitExe -Arguments @('push', 'origin', $tag)
+        } finally {
+            Pop-Location
         }
-        Write-Step "Pushing tag $tag to origin"
-        Invoke-Checked -Executable $gitExe -Arguments @('push', 'origin', $tag)
 
         $notesTmp = Join-Path ([System.IO.Path]::GetTempPath()) ("notebook-release-notes-$tag-" + [System.Guid]::NewGuid().ToString('N') + '.md')
         try {

@@ -157,6 +157,22 @@ pub fn list_assets(conn: &Connection) -> CoreResult<Vec<AssetMeta>> {
 
 /// Garbage-collect unreferenced `asset_blobs` and optionally run `VACUUM` + `wal_checkpoint(TRUNCATE)`.
 pub fn gc_orphan_assets(conn: &mut Connection, options: GcOptions) -> CoreResult<GcResult> {
+    let empty_protected = HashSet::new();
+    gc_orphan_assets_with_protection(conn, options, 0, &empty_protected, None)
+}
+
+/// Garbage-collect unreferenced `asset_blobs` while protecting:
+/// - any hash in `protected_hashes` (e.g. pending in-editor uploads not yet flushed to `blocks`), and
+/// - any newly created asset younger than `min_age_ms` relative to `now_override.unwrap_or_else(now_ms)`.
+pub fn gc_orphan_assets_with_protection(
+    conn: &mut Connection,
+    options: GcOptions,
+    min_age_ms: i64,
+    protected_hashes: &HashSet<String>,
+    now_override: Option<i64>,
+) -> CoreResult<GcResult> {
+    let now = now_override.unwrap_or_else(now_ms);
+    let min_age_ms = min_age_ms.max(0);
     // Hold a single write transaction (BEGIN IMMEDIATE) across asset enumeration, reference
     // scanning (blocks + optional snapshots), and deletion. A concurrent writer either commits
     // its reference before our scan starts, or waits until GC has committed.
@@ -164,16 +180,20 @@ pub fn gc_orphan_assets(conn: &mut Connection, options: GcOptions) -> CoreResult
 
     let mut orphans: Vec<(String, i64)> = Vec::new();
     {
-        let all_assets: Vec<(String, i64)> = {
-            let mut stmt = tx.prepare("SELECT hash, size_bytes FROM asset_blobs")?;
+        let all_assets: Vec<(String, i64, i64)> = {
+            let mut stmt = tx.prepare("SELECT hash, size_bytes, created_at FROM asset_blobs")?;
             let rows = stmt
-                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
                 .collect::<Result<Vec<_>, _>>()?;
             rows
         };
 
         if !all_assets.is_empty() {
-            let mut referenced: HashSet<String> = HashSet::new();
+            let mut referenced: HashSet<String> = protected_hashes
+                .iter()
+                .map(|h| h.trim().to_ascii_lowercase())
+                .filter(|h| !h.is_empty())
+                .collect();
 
             // 1. Scan all blocks (`props_json` & `content_json`) including blocks of trashed pages
             //    so pages still inside the 30-day trash keep their images intact.
@@ -214,9 +234,19 @@ pub fn gc_orphan_assets(conn: &mut Connection, options: GcOptions) -> CoreResult
                 }
             }
 
+            let cutoff = now.saturating_sub(min_age_ms);
             orphans = all_assets
                 .into_iter()
-                .filter(|(h, _)| !referenced.contains(h))
+                .filter(|(h, _, created_at)| {
+                    if referenced.contains(h) {
+                        return false;
+                    }
+                    if min_age_ms > 0 && *created_at > cutoff {
+                        return false;
+                    }
+                    true
+                })
+                .map(|(h, sz, _)| (h, sz))
                 .collect();
 
             if !orphans.is_empty() {

@@ -1038,3 +1038,338 @@ fn mutating_missing_db_does_not_create_ghost_and_clap_json_errors() {
     assert!(stdout.contains("==hi=="), "got: {stdout}");
     assert!(stdout.contains("````rust"), "got: {stdout}");
 }
+
+#[test]
+fn html_template_out_refuses_protected_db_sidecar_config_and_dir_paths() {
+    let tmp = TempDir::new().unwrap();
+    let base = tmp.path();
+
+    // Create a real portable database + config.json.
+    let created = parse_stdout_json(&run_nb(
+        &["--json", "page", "create", "--name", "ProtectedDoc", "--markdown", "hello"],
+        Some(base),
+    ));
+    assert_eq!(created["page"]["name"], json!("ProtectedDoc"));
+
+    let db_path = base.join("data").join("notebook.nb");
+    let wal_path = notebook_core::db_sidecar_path(&db_path, "-wal");
+    let cfg_path = base.join("data").join("config.json");
+    let existing_dir = tmp.path().join("existing_dir");
+    fs::create_dir_all(&existing_dir).unwrap();
+    if !cfg_path.exists() {
+        fs::write(&cfg_path, "{}\n").unwrap();
+    }
+
+    let db_bytes_before = fs::read(&db_path).unwrap();
+    let cfg_bytes_before = fs::read(&cfg_path).unwrap();
+
+    for target in [&db_path, &wal_path, &cfg_path, &existing_dir] {
+        let target_s = target.to_string_lossy().to_string();
+        let res = run_nb(
+            &["--json", "html", "template", "--out", &target_s],
+            Some(base),
+        );
+        assert_error(&res, 2, "VALIDATION_ERROR");
+    }
+
+    // Verify protected files were NOT modified or overwritten!
+    assert_eq!(fs::read(&db_path).unwrap(), db_bytes_before);
+    assert_eq!(fs::read(&cfg_path).unwrap(), cfg_bytes_before);
+
+    // Writing to a normal HTML file still succeeds.
+    let ok_out = tmp.path().join("template.html");
+    let ok_out_s = ok_out.to_string_lossy().to_string();
+    let ok_res = run_nb(&["html", "template", "--out", &ok_out_s], Some(base));
+    assert!(ok_res.status.success());
+    assert!(fs::read_to_string(&ok_out).unwrap().contains("<!DOCTYPE html>"));
+}
+
+#[test]
+fn export_cli_rejects_blank_root_and_no_children_without_root_with_zero_artifacts() {
+    let tmp = TempDir::new().unwrap();
+    let base = tmp.path();
+
+    let _ = parse_stdout_json(&run_nb(
+        &["--json", "page", "create", "--name", "RootDoc", "--markdown", "body"],
+        Some(base),
+    ));
+
+    // 1. `nb export html out.html --no-children` (without `--root`) fails clap validation & creates no file.
+    let html_no_root = tmp.path().join("no_root.html");
+    let html_no_root_s = html_no_root.to_string_lossy().to_string();
+    let r1 = run_nb(
+        &["--json", "export", "html", &html_no_root_s, "--no-children"],
+        Some(base),
+    );
+    assert_error(&r1, 2, "VALIDATION_ERROR");
+    assert!(!html_no_root.exists());
+
+    // 2. `nb export html out.html --root "   "` fails validation & creates no file.
+    let html_blank = tmp.path().join("blank_root.html");
+    let html_blank_s = html_blank.to_string_lossy().to_string();
+    let r2 = run_nb(
+        &["--json", "export", "html", &html_blank_s, "--root", "   "],
+        Some(base),
+    );
+    assert_error(&r2, 2, "VALIDATION_ERROR");
+    assert!(!html_blank.exists());
+
+    // 3. `nb export md out_dir --root "   "` fails validation & creates no dir.
+    let md_blank = tmp.path().join("md_blank_dir");
+    let md_blank_s = md_blank.to_string_lossy().to_string();
+    let r3 = run_nb(
+        &["--json", "export", "md", &md_blank_s, "--root", "   "],
+        Some(base),
+    );
+    assert_error(&r3, 2, "VALIDATION_ERROR");
+    assert!(!md_blank.exists());
+}
+
+#[test]
+fn export_md_cli_enforces_overwrite_protection_and_custom_single_page_filename() {
+    let tmp = TempDir::new().unwrap();
+    let base = tmp.path();
+
+    let created = parse_stdout_json(&run_nb(
+        &["--json", "page", "create", "--name", "ManualNote", "--markdown", "fresh body"],
+        Some(base),
+    ));
+    let pid = created["page"]["id"].as_str().unwrap().to_string();
+
+    let out_dir = tmp.path().join("md_out");
+    let out_dir_s = out_dir.to_string_lossy().to_string();
+    fs::create_dir_all(&out_dir).unwrap();
+    fs::write(out_dir.join("ManualNote.md"), "EXISTING_DO_NOT_CLOBBER\n").unwrap();
+
+    // Without `--overwrite`, CLI must fail with FILE_CONFLICT and keep original file intact.
+    let conflict = run_nb(&["--json", "export", "md", &out_dir_s], Some(base));
+    assert_error(&conflict, 2, "FILE_CONFLICT");
+    assert_eq!(
+        fs::read_to_string(out_dir.join("ManualNote.md")).unwrap(),
+        "EXISTING_DO_NOT_CLOBBER\n"
+    );
+
+    // With `--overwrite`, export succeeds and updates the file.
+    let ok = parse_stdout_json(&run_nb(
+        &["--json", "export", "md", &out_dir_s, "--overwrite"],
+        Some(base),
+    ));
+    assert_eq!(ok["page_count"], json!(1));
+    assert!(fs::read_to_string(out_dir.join("ManualNote.md"))
+        .unwrap()
+        .contains("fresh body"));
+
+    // Custom single-page `--filename` works with `--root` + `--no-children`.
+    let custom_dir = tmp.path().join("md_custom");
+    let custom_dir_s = custom_dir.to_string_lossy().to_string();
+    let custom = parse_stdout_json(&run_nb(
+        &[
+            "--json",
+            "export",
+            "md",
+            &custom_dir_s,
+            "--root",
+            &pid,
+            "--no-children",
+            "--filename",
+            "Release Notes.md",
+        ],
+        Some(base),
+    ));
+    assert_eq!(custom["page_count"], json!(1));
+    assert!(custom_dir.join("Release Notes.md").is_file());
+}
+
+#[test]
+fn block_cli_rejects_pseudo_table_text_and_lossy_container_downgrade() {
+    let tmp = TempDir::new().unwrap();
+    let base = tmp.path();
+
+    let created = parse_stdout_json(&run_nb(
+        &["--json", "page", "create", "--name", "StructGuard"],
+        Some(base),
+    ));
+    let pid = created["page"]["id"].as_str().unwrap().to_string();
+
+    // 1. `--type table --text ...` on `block insert` MUST fail validation.
+    let bad_tbl = run_nb(
+        &[
+            "--json",
+            "block",
+            "insert",
+            &pid,
+            "--type",
+            "table",
+            "--text",
+            "A | B",
+        ],
+        Some(base),
+    );
+    assert_error(&bad_tbl, 2, "VALIDATION_ERROR");
+
+    // 2. Create a toggle container with a child block, then try downgrading container to paragraph.
+    let tog = parse_stdout_json(&run_nb(
+        &[
+            "--json",
+            "block",
+            "insert",
+            &pid,
+            "--type",
+            "toggle",
+            "--text",
+            "MyToggle",
+        ],
+        Some(base),
+    ));
+    let tog_id = tog["block"]["id"].as_str().unwrap().to_string();
+
+    let child = parse_stdout_json(&run_nb(
+        &[
+            "--json",
+            "block",
+            "insert",
+            &pid,
+            "--type",
+            "paragraph",
+            "--parent-block",
+            &tog_id,
+            "--text",
+            "Inside toggle",
+        ],
+        Some(base),
+    ));
+    let child_id = child["block"]["id"].as_str().unwrap().to_string();
+
+    let bad_downgrade = run_nb(
+        &[
+            "--json",
+            "block",
+            "update",
+            &pid,
+            &tog_id,
+            "--type",
+            "paragraph",
+        ],
+        Some(base),
+    );
+    assert_error(&bad_downgrade, 2, "VALIDATION_ERROR");
+
+    // 3. Updating child block to `--type table --text ...` MUST also fail validation.
+    let bad_tbl_upd = run_nb(
+        &[
+            "--json",
+            "block",
+            "update",
+            &pid,
+            &child_id,
+            "--type",
+            "table",
+            "--text",
+            "fake table",
+        ],
+        Some(base),
+    );
+    assert_error(&bad_tbl_upd, 2, "VALIDATION_ERROR");
+}
+
+#[test]
+fn page_create_cli_prevalidates_markdown_file_leaves_no_empty_group_and_preserves_unresolved_wikilinks() {
+    let tmp = TempDir::new().unwrap();
+    let fresh_db = tmp.path().join("fresh.nb");
+    let fresh_db_s = fresh_db.to_string_lossy().to_string();
+    let missing_md = tmp.path().join("does_not_exist.md");
+    let missing_md_s = missing_md.to_string_lossy().to_string();
+
+    // 1. Fresh DB: missing `--markdown-file` must fail BEFORE creating `.nb` or any group.
+    let r1 = run_nb(
+        &[
+            "--json",
+            "--file",
+            &fresh_db_s,
+            "page",
+            "create",
+            "--name",
+            "GhostPage",
+            "--group",
+            "GhostGroup",
+            "--markdown-file",
+            &missing_md_s,
+        ],
+        None,
+    );
+    assert!(!r1.status.success());
+    assert!(!fresh_db.exists(), "failed page create must not leave an empty .nb file");
+
+    // 2. Existing DB: missing `--markdown-file` with new `--group` must not leave an empty group.
+    let seed = parse_stdout_json(&run_nb(
+        &[
+            "--json",
+            "--file",
+            &fresh_db_s,
+            "page",
+            "create",
+            "--name",
+            "SeedPage",
+            "--group",
+            "RealGroup",
+        ],
+        None,
+    ));
+    assert_eq!(seed["page"]["name"], json!("SeedPage"));
+
+    let r2 = run_nb(
+        &[
+            "--json",
+            "--file",
+            &fresh_db_s,
+            "page",
+            "create",
+            "--name",
+            "FailPage",
+            "--group",
+            "ShouldNotExistGroup",
+            "--markdown-file",
+            &missing_md_s,
+        ],
+        None,
+    );
+    assert!(!r2.status.success());
+    let groups_after = parse_stdout_json(&run_nb(
+        &["--json", "--file", &fresh_db_s, "group", "list"],
+        None,
+    ));
+    let group_names: Vec<&str> = groups_after
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|g| g["name"].as_str())
+        .collect();
+    assert_eq!(group_names, vec!["RealGroup"]);
+
+    // 3. Unresolved standalone and inline wikilinks in CLI `page create --markdown` must
+    // preserve original `[[...]]` text without persisting `nb-wikilink://` or broken `subpage_link`.
+    let wiki_created = parse_stdout_json(&run_nb(
+        &[
+            "--json",
+            "--file",
+            &fresh_db_s,
+            "page",
+            "create",
+            "--name",
+            "WikiNote",
+            "--group",
+            "RealGroup",
+            "--markdown",
+            "[[absent|Alias]]\n\nSee [[missing|M]] and [[SeedPage]].\n",
+        ],
+        None,
+    ));
+    let wiki_pid = wiki_created["page"]["id"].as_str().unwrap().to_string();
+    let store = NotebookStore::open_file_read_only(&fresh_db).unwrap();
+    let blocks = store.get_page_blocks(&wiki_pid).unwrap();
+    assert_eq!(blocks[0].block_type, "paragraph");
+    assert_eq!(blocks[0].plain_text, "[[absent|Alias]]");
+    assert!(blocks[1].plain_text.contains("[[missing|M]]"));
+    assert!(!blocks[1].content_json.contains("nb-wikilink://"));
+    assert!(blocks[1].content_json.contains("nb-page://"));
+}

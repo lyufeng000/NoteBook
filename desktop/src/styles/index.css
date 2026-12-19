@@ -247,6 +247,17 @@ html[data-nb-glass='off'] .nb-glass-active {
   padding: 0.25rem 0;
 }
 
+.nb-editor-canvas .katex-display > .katex {
+  white-space: normal;
+  max-width: 100%;
+}
+
+.nb-editor-canvas .katex-display > .katex > .katex-html {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
 /* Editor reading typography defaults (pure DOM semantic HTML) */
 .nb-editor-canvas {
   font-family: var(--nb-font-body);

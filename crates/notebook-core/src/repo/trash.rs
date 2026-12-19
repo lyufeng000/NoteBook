@@ -3,11 +3,11 @@ use std::collections::{HashMap, HashSet};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 
 use crate::error::{CoreError, CoreResult};
-use crate::id::now_ms;
+use crate::id::{new_group_id, now_ms};
 use crate::models::{
     EmptyTrashResult, GcOptions, Group, Page, TrashItem, TrashItemKind, TrashMutationResult,
 };
-use crate::repo::assets::gc_orphan_assets;
+use crate::repo::assets::{gc_orphan_assets, gc_orphan_assets_with_protection};
 use crate::repo::groups::get_group;
 use crate::repo::pages::get_page_by_id;
 use crate::repo::{collect_descendant_page_ids, delete_page_fts, reindex_page_fts};
@@ -356,51 +356,189 @@ pub fn restore_group(conn: &mut Connection, group_id: &str) -> CoreResult<Group>
     Ok(restored)
 }
 
-/// Permanently delete a single trashed page (must already be in trash; cascades child pages, blocks, and snapshots).
+/// Ensure an active fallback group exists inside an active transaction, returning its `id`.
+fn ensure_active_fallback_group_in_tx(
+    tx: &Connection,
+    exclude_group_ids: &HashSet<String>,
+    now: i64,
+) -> CoreResult<String> {
+    let mut stmt = tx.prepare(
+        "SELECT id FROM groups WHERE deleted_at IS NULL ORDER BY sort_order ASC, created_at ASC",
+    )?;
+    let candidates = stmt
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    if let Some(existing_id) = candidates
+        .into_iter()
+        .find(|id| !exclude_group_ids.contains(id))
+    {
+        return Ok(existing_id);
+    }
+
+    let id = new_group_id();
+    tx.execute(
+        "INSERT INTO groups (id, name, sort_order, collapsed, deleted_at, created_at, updated_at)
+         VALUES (?1, ?2, 1000.0, 0, NULL, ?3, ?3)",
+        params![&id, "默认笔记本", now],
+    )?;
+    Ok(id)
+}
+
+/// Permanently delete a single trashed page and ONLY the descendants deleted in the exact same
+/// `deleted_at` batch (matching `list_trash`).
+///
+/// Any child page with a different `deleted_at` (e.g. deleted independently earlier) is detached
+/// (`parent_id = NULL`) before deleting so SQLite `ON DELETE CASCADE` never destroys unrelated
+/// trash items.
 pub fn permanently_delete_page(conn: &mut Connection, page_id: &str) -> CoreResult<usize> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let page = get_page_by_id(&tx, page_id)?;
-    if page.deleted_at.is_none() {
+    let Some(target_deleted_at) = page.deleted_at else {
         return Err(CoreError::Validation(
             "Cannot permanently delete an active page; move it to trash first".into(),
         ));
+    };
+
+    // Load parent -> children graph to identify the exact same-batch subtree and boundary children.
+    let mut children_by_parent: HashMap<String, Vec<(String, Option<i64>)>> = HashMap::new();
+    {
+        let mut stmt = tx.prepare("SELECT id, parent_id, deleted_at FROM pages")?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, Option<String>>(1)?,
+                row.get::<_, Option<i64>>(2)?,
+            ))
+        })?;
+        for r in rows {
+            let (id, parent_id, del) = r?;
+            if let Some(pid) = parent_id {
+                children_by_parent.entry(pid).or_default().push((id, del));
+            }
+        }
     }
-    let mut ids = vec![page_id.to_string()];
-    ids.extend(collect_descendant_page_ids(&tx, page_id, false)?);
-    for pid in &ids {
+
+    let mut batch_ids: Vec<String> = vec![page.id.clone()];
+    let mut batch_set: HashSet<String> = HashSet::new();
+    batch_set.insert(page.id.clone());
+
+    let mut stack = vec![page.id.clone()];
+    while let Some(curr) = stack.pop() {
+        if let Some(kids) = children_by_parent.get(&curr) {
+            for (kid_id, kid_del) in kids {
+                if *kid_del == Some(target_deleted_at) && batch_set.insert(kid_id.clone()) {
+                    batch_ids.push(kid_id.clone());
+                    stack.push(kid_id.clone());
+                }
+            }
+        }
+    }
+
+    // Detach any direct child of a batch page that does NOT belong to this batch
+    // (different `deleted_at` or active), preventing SQLite `ON DELETE CASCADE` from deleting it.
+    let mut detach_ids: Vec<String> = Vec::new();
+    for pid in &batch_ids {
+        if let Some(kids) = children_by_parent.get(pid) {
+            for (kid_id, _) in kids {
+                if !batch_set.contains(kid_id) {
+                    detach_ids.push(kid_id.clone());
+                }
+            }
+        }
+    }
+    for kid_id in &detach_ids {
+        tx.execute("UPDATE pages SET parent_id = NULL WHERE id = ?1", [kid_id])?;
+    }
+
+    for pid in &batch_ids {
         delete_page_fts(&tx, pid)?;
     }
-    tx.execute("DELETE FROM pages WHERE id = ?1", [page_id])?;
+    tx.execute("DELETE FROM pages WHERE id = ?1", [&page.id])?;
     tx.commit()?;
-    Ok(ids.len())
+    Ok(batch_ids.len())
 }
 
-/// Permanently delete a trashed group (must already be in trash; cascades its pages, blocks, and snapshots).
+/// Permanently delete a trashed group and ONLY the pages deleted in the exact same `deleted_at`
+/// batch as the group (matching `list_trash`).
+///
+/// Pages inside the group that were soft-deleted independently at a different timestamp are
+/// migrated to an existing active group (or a freshly created default group if none exists) with
+/// their `deleted_at` intact and any parent pointer into the purged batch cleared (`parent_id = NULL`).
 pub fn permanently_delete_group(conn: &mut Connection, group_id: &str) -> CoreResult<usize> {
+    let now = now_ms();
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let group = get_group(&tx, group_id)?;
-    if group.deleted_at.is_none() {
+    let Some(group_deleted_at) = group.deleted_at else {
         return Err(CoreError::Validation(
             "Cannot permanently delete an active group; move it to trash first".into(),
         ));
-    }
-    let page_ids: Vec<String> = {
-        let mut stmt = tx.prepare("SELECT id FROM pages WHERE group_id = ?1")?;
+    };
+
+    let group_pages: Vec<(String, Option<String>, Option<i64>)> = {
+        let mut stmt =
+            tx.prepare("SELECT id, parent_id, deleted_at FROM pages WHERE group_id = ?1")?;
         let rows = stmt
-            .query_map([group_id], |row| row.get(0))?
+            .query_map([group_id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
             .collect::<Result<Vec<_>, _>>()?;
         rows
     };
-    for pid in &page_ids {
+
+    let mut batch_ids: Vec<String> = Vec::new();
+    let mut batch_set: HashSet<String> = HashSet::new();
+    let mut preserved: Vec<(String, Option<String>)> = Vec::new();
+
+    for (pid, parent_id, del) in group_pages {
+        if del == Some(group_deleted_at) {
+            batch_set.insert(pid.clone());
+            batch_ids.push(pid);
+        } else {
+            preserved.push((pid, parent_id));
+        }
+    }
+
+    if !preserved.is_empty() {
+        let mut excluded = HashSet::new();
+        excluded.insert(group_id.to_string());
+        let fallback_group_id = ensure_active_fallback_group_in_tx(&tx, &excluded, now)?;
+        for (pid, parent_id) in &preserved {
+            let clear_parent = parent_id
+                .as_ref()
+                .is_some_and(|p| batch_set.contains(p));
+            if clear_parent {
+                tx.execute(
+                    "UPDATE pages SET group_id = ?1, parent_id = NULL WHERE id = ?2",
+                    params![&fallback_group_id, pid],
+                )?;
+            } else {
+                tx.execute(
+                    "UPDATE pages SET group_id = ?1 WHERE id = ?2",
+                    params![&fallback_group_id, pid],
+                )?;
+            }
+        }
+    }
+
+    for pid in &batch_ids {
         delete_page_fts(&tx, pid)?;
     }
     tx.execute("DELETE FROM groups WHERE id = ?1", [group_id])?;
     tx.commit()?;
-    Ok(page_ids.len())
+    Ok(batch_ids.len())
 }
 
 /// Permanently empty all items in the trash, optionally running orphan asset GC + VACUUM.
 pub fn empty_trash(conn: &mut Connection, run_gc_and_vacuum: bool) -> CoreResult<EmptyTrashResult> {
+    let empty_protected = HashSet::new();
+    empty_trash_with_protection(conn, run_gc_and_vacuum, 0, &empty_protected)
+}
+
+/// Permanently empty all items in the trash, forwarding pending-asset protection parameters to GC.
+pub fn empty_trash_with_protection(
+    conn: &mut Connection,
+    run_gc_and_vacuum: bool,
+    min_age_ms: i64,
+    protected_hashes: &HashSet<String>,
+) -> CoreResult<EmptyTrashResult> {
     let (purged_groups, purged_pages) = {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
@@ -428,7 +566,13 @@ pub fn empty_trash(conn: &mut Connection, run_gc_and_vacuum: bool) -> CoreResult
     };
 
     let gc = if run_gc_and_vacuum {
-        Some(gc_orphan_assets(conn, GcOptions::default())?)
+        Some(gc_orphan_assets_with_protection(
+            conn,
+            GcOptions::default(),
+            min_age_ms,
+            protected_hashes,
+            None,
+        )?)
     } else {
         None
     };
@@ -461,6 +605,8 @@ pub fn purge_expired_trash(
                 .collect::<Result<Vec<_>, _>>()?;
             rows
         };
+        let expired_page_set: HashSet<String> = expired_pages.iter().cloned().collect();
+
         let expired_groups: Vec<String> = {
             let mut stmt = tx.prepare(
                 "SELECT id FROM groups WHERE deleted_at IS NOT NULL AND deleted_at <= ?1",
@@ -470,22 +616,61 @@ pub fn purge_expired_trash(
                 .collect::<Result<Vec<_>, _>>()?;
             rows
         };
+        let expired_group_set: HashSet<String> = expired_groups.iter().cloned().collect();
 
-        for pid in &expired_pages {
-            delete_page_fts(&tx, pid)?;
-        }
-        // Also ensure any pages belonging to expired groups are cleaned from FTS.
-        for gid in &expired_groups {
-            let gpages: Vec<String> = {
-                let mut stmt = tx.prepare("SELECT id FROM pages WHERE group_id = ?1")?;
+        // Protect any non-expired pages whose parent or group is expiring so CASCADE cannot delete them.
+        if !expired_page_set.is_empty() || !expired_group_set.is_empty() {
+            let all_non_expired: Vec<(String, String, Option<String>)> = {
+                let mut stmt = tx.prepare(
+                    "SELECT id, group_id, parent_id FROM pages WHERE deleted_at IS NULL OR deleted_at > ?1",
+                )?;
                 let rows = stmt
-                    .query_map([gid], |row| row.get(0))?
+                    .query_map([cutoff], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
                     .collect::<Result<Vec<_>, _>>()?;
                 rows
             };
-            for pid in gpages {
-                delete_page_fts(&tx, &pid)?;
+
+            let needs_fallback_group = all_non_expired
+                .iter()
+                .any(|(_, gid, _)| expired_group_set.contains(gid));
+            let fallback_group_id = if needs_fallback_group {
+                Some(ensure_active_fallback_group_in_tx(
+                    &tx,
+                    &expired_group_set,
+                    now,
+                )?)
+            } else {
+                None
+            };
+
+            for (pid, gid, parent_id) in &all_non_expired {
+                let detach_parent = parent_id
+                    .as_ref()
+                    .is_some_and(|p| expired_page_set.contains(p));
+                let migrate_group = expired_group_set.contains(gid);
+                match (migrate_group, detach_parent) {
+                    (true, true) => {
+                        tx.execute(
+                            "UPDATE pages SET group_id = ?1, parent_id = NULL WHERE id = ?2",
+                            params![fallback_group_id.as_deref().unwrap(), pid],
+                        )?;
+                    }
+                    (true, false) => {
+                        tx.execute(
+                            "UPDATE pages SET group_id = ?1 WHERE id = ?2",
+                            params![fallback_group_id.as_deref().unwrap(), pid],
+                        )?;
+                    }
+                    (false, true) => {
+                        tx.execute("UPDATE pages SET parent_id = NULL WHERE id = ?1", [pid])?;
+                    }
+                    (false, false) => {}
+                }
             }
+        }
+
+        for pid in &expired_pages {
+            delete_page_fts(&tx, pid)?;
         }
 
         tx.execute(

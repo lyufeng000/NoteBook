@@ -391,10 +391,11 @@ pub struct SearchHit {
 pub struct InPageMatch {
     pub block_id: String,
     pub block_type: String,
-    pub plain_text: String,
     pub match_index_in_block: usize,
     pub char_start: usize,
     pub char_end: usize,
+    pub utf16_start: usize,
+    pub utf16_end: usize,
     pub snippet: String,
     pub ancestor_block_ids: Vec<String>,
     pub inside_collapsed: bool,

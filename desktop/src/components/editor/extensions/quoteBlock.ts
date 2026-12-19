@@ -47,6 +47,23 @@ export const QuoteBlock = Blockquote.extend({
           }
         },
       },
+      collapsed: {
+        default: false,
+        parseHTML: (el) => el.getAttribute('data-collapsed') === 'true',
+        renderHTML: (attrs) => (attrs.collapsed ? { 'data-collapsed': 'true' } : {}),
+      },
+      hasChildren: {
+        default: false,
+        renderHTML: (attrs) => (attrs.hasChildren ? { 'data-has-children': 'true' } : {}),
+      },
+      childrenLoaded: {
+        default: true,
+        renderHTML: (attrs) =>
+          attrs.childrenLoaded === false ? { 'data-children-loaded': 'false' } : {},
+      },
+      childrenCount: {
+        default: 0,
+      },
     }
   },
 })

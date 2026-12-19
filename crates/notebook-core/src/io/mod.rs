@@ -138,6 +138,13 @@ pub struct MarkdownExportOptions {
     /// Include descendant subpages when `root_page_identifier` is provided (default `true`).
     #[serde(default = "default_true")]
     pub include_children: bool,
+    /// Allow overwriting existing files inside `dest_dir` when path conflicts occur (default `false`).
+    #[serde(default)]
+    pub overwrite: bool,
+    /// Optional custom filename (with or without `.md`) for single-page export
+    /// (`root_page_identifier.is_some() && !include_children`). Falls back to the page title if blank.
+    #[serde(default)]
+    pub single_page_filename: Option<String>,
 }
 
 impl Default for MarkdownExportOptions {
@@ -145,12 +152,14 @@ impl Default for MarkdownExportOptions {
         Self {
             root_page_identifier: None,
             include_children: true,
+            overwrite: false,
+            single_page_filename: None,
         }
     }
 }
 
 /// Options for standalone offline static HTML export.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HtmlExportOptions {
     /// Export a specific page (and its descendants when `include_children` is true).
     /// When `None`, exports all active pages in the workspace into a single navigable HTML file.
@@ -162,6 +171,17 @@ pub struct HtmlExportOptions {
     pub initial_theme: Option<String>,
     /// Optional custom document title.
     pub title: Option<String>,
+}
+
+impl Default for HtmlExportOptions {
+    fn default() -> Self {
+        Self {
+            root_page_identifier: None,
+            include_children: true,
+            initial_theme: None,
+            title: None,
+        }
+    }
 }
 
 fn default_true() -> bool {

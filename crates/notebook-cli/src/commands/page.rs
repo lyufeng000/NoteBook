@@ -1,4 +1,6 @@
+use std::collections::HashMap;
 use std::fs;
+use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
 use notebook_core::io::markdown::parse_markdown_to_blocks;
@@ -7,6 +9,7 @@ use notebook_core::io::{
     MAX_LOCAL_IMPORT_FILE_BYTES,
 };
 use notebook_core::{
+    db_sidecar_path, rewrite_markdown_links_against_store, sha256_hex, BlockUpsertInput, CoreError,
     CreateGroupInput, CreatePageInput, MovePageInput, PageBreadcrumbItem, SavePageBlocksInput,
     SnapshotSource, UpdateGroupInput, UpdatePageInput,
 };
@@ -15,7 +18,7 @@ use serde::Serialize;
 use crate::cli::{GroupAction, GroupCmd, PageAction, PageCmd, PageGetFormat};
 use crate::commands::{
     compute_page_paths, open_store, open_store_existing, open_store_existing_writable,
-    resolve_group, resolve_or_create_group,
+    resolve_cli_paths, resolve_group, resolve_or_create_group_tracked,
 };
 use crate::error::{CliError, CliResult};
 use crate::markdown::render_page_markdown;
@@ -147,112 +150,117 @@ fn resolve_local_attachment(canonical_base: &Path, relative_ref: &str) -> Option
     Some(canonical_candidate)
 }
 
-fn clean_created_page_links(
-    store: &notebook_core::NotebookStore,
-    blocks: &mut [notebook_core::BlockUpsertInput],
-) {
-    use serde_json::{json, Value};
+struct PendingLocalAsset {
+    bytes: Vec<u8>,
+    mime: &'static str,
+    filename: Option<String>,
+}
 
-    let resolve_target = |raw: &str| -> Option<(String, String)> {
-        let cleaned = raw.split('#').next().unwrap_or(raw).trim();
-        if cleaned.is_empty() {
-            return None;
-        }
-        let decoded = percent_decode_path(cleaned);
-        let cand = decoded
-            .strip_suffix(".md")
-            .or_else(|| decoded.strip_suffix(".MD"))
-            .unwrap_or(&decoded);
-        store
-            .resolve_page(cand)
-            .or_else(|_| store.resolve_page(cleaned))
-            .ok()
-            .map(|p| (p.id, p.name))
-    };
+struct PreparedCreateMarkdown {
+    blocks: Vec<BlockUpsertInput>,
+    pending_assets: HashMap<String, PendingLocalAsset>,
+}
 
-    fn scrub_inline_value(val: &mut Value, resolve: &dyn Fn(&str) -> Option<(String, String)>) {
-        match val {
-            Value::Array(arr) => {
-                for item in arr {
-                    scrub_inline_value(item, resolve);
-                }
+/// Pre-read and parse `--markdown-file` or `--markdown` (plus any local image attachments)
+/// strictly BEFORE opening or creating the database or any group.
+fn prepare_create_markdown(
+    markdown_file: Option<&PathBuf>,
+    markdown: Option<&String>,
+) -> CliResult<Option<PreparedCreateMarkdown>> {
+    match (markdown_file, markdown) {
+        (Some(_), Some(_)) => Err(CliError::Validation(
+            "--markdown and --markdown-file cannot be used together".into(),
+        )),
+        (Some(path), None) => {
+            let meta = fs::metadata(path)?;
+            if !meta.is_file() {
+                return Err(CliError::Validation(format!(
+                    "Markdown file path is not a regular file: {}",
+                    path.display()
+                )));
             }
-            Value::Object(map) => {
-                if let Some(Value::Array(marks)) = map.get_mut("marks") {
-                    marks.retain_mut(|m| {
-                        let is_link = m.get("type").and_then(Value::as_str) == Some("link");
-                        if !is_link {
-                            return true;
-                        }
-                        if let Some(href) = m
-                            .get("attrs")
-                            .and_then(|a| a.get("href"))
-                            .and_then(Value::as_str)
-                            .map(String::from)
-                        {
-                            if let Some(raw) = href
-                                .strip_prefix("nb-wikilink://")
-                                .or_else(|| href.strip_prefix("nb-mdlink://"))
-                            {
-                                if let Some((pid, _)) = resolve(raw) {
-                                    if let Some(attrs) =
-                                        m.get_mut("attrs").and_then(Value::as_object_mut)
-                                    {
-                                        attrs.insert(
-                                            "href".to_string(),
-                                            Value::String(format!("nb-page://{pid}")),
-                                        );
-                                    }
-                                    return true;
-                                }
-                                return false;
-                            }
-                        }
-                        true
-                    });
-                }
-                for v in map.values_mut() {
-                    scrub_inline_value(v, resolve);
-                }
+            if meta.len() > MAX_LOCAL_IMPORT_FILE_BYTES {
+                return Err(CliError::Validation(format!(
+                    "Markdown file exceeds size limit ({} bytes > {} bytes): {}",
+                    meta.len(),
+                    MAX_LOCAL_IMPORT_FILE_BYTES,
+                    path.display()
+                )));
             }
-            _ => {}
-        }
-    }
+            let parent = path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            let canonical_parent = fs::canonicalize(parent)?;
+            let content = fs::read_to_string(path)?;
 
-    for block in blocks.iter_mut() {
-        if block.block_type == "subpage_link" {
-            if let Ok(mut props) = serde_json::from_str::<Value>(&block.props_json) {
-                if let Some(obj) = props.as_object_mut() {
-                    let pending = obj
-                        .remove("pending_mdlink")
-                        .or_else(|| obj.remove("pending_wikilink"))
-                        .and_then(|v| v.as_str().map(String::from));
-                    if let Some(raw) = pending {
-                        if let Some((pid, pname)) = resolve_target(&raw) {
-                            obj.insert("target_page_id".to_string(), Value::String(pid));
-                            obj.entry("target_page_name".to_string())
-                                .or_insert_with(|| Value::String(pname));
-                            block.props_json = props.to_string();
-                        } else {
-                            block.block_type = "paragraph".to_string();
-                            block.props_json = "{}".to_string();
-                            block.content_json =
-                                json!([{ "type": "text", "text": raw }]).to_string();
-                            block.plain_text = Some(raw);
-                            continue;
-                        }
+            let mut pending_assets: HashMap<String, PendingLocalAsset> = HashMap::new();
+            let mut resolver = |asset_ref: &str| -> Option<String> {
+                let trimmed = asset_ref.trim();
+                if trimmed.is_empty()
+                    || trimmed.starts_with("http://")
+                    || trimmed.starts_with("https://")
+                    || trimmed.starts_with("data:")
+                    || trimmed.starts_with("nb-asset://")
+                {
+                    return None;
+                }
+                let clean_ref = trimmed
+                    .split('#')
+                    .next()
+                    .unwrap_or(trimmed)
+                    .split('?')
+                    .next()
+                    .unwrap_or(trimmed)
+                    .trim();
+                if clean_ref.is_empty() {
+                    return None;
+                }
+                let decoded = percent_decode_path(clean_ref);
+                let candidate = [decoded.as_str(), clean_ref]
+                    .into_iter()
+                    .find_map(|rel| resolve_local_attachment(&canonical_parent, rel))?;
+                let bytes = {
+                    let f = fs::File::open(&candidate).ok()?;
+                    let mut buf = Vec::new();
+                    f.take(MAX_LOCAL_IMPORT_FILE_BYTES + 1)
+                        .read_to_end(&mut buf)
+                        .ok()?;
+                    if buf.len() as u64 > MAX_LOCAL_IMPORT_FILE_BYTES {
+                        return None;
                     }
-                }
-            }
+                    buf
+                };
+                let hash = sha256_hex(&bytes);
+                let mime = infer_mime_from_path(&candidate);
+                let filename = candidate
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .map(String::from);
+                pending_assets
+                    .entry(hash.clone())
+                    .or_insert_with(|| PendingLocalAsset {
+                        bytes,
+                        mime,
+                        filename,
+                    });
+                Some(hash)
+            };
+            let parsed = parse_markdown_to_blocks(&content, &mut resolver);
+            Ok(Some(PreparedCreateMarkdown {
+                blocks: parsed.blocks,
+                pending_assets,
+            }))
         }
-        if block.content_json.contains("nb-wikilink://")
-            || block.content_json.contains("nb-mdlink://")
-        {
-            if let Ok(mut val) = serde_json::from_str::<Value>(&block.content_json) {
-                scrub_inline_value(&mut val, &resolve_target);
-                block.content_json = val.to_string();
-            }
+        (None, Some(text)) => {
+            let mut no_assets = |_: &str| None;
+            let parsed = parse_markdown_to_blocks(text, &mut no_assets);
+            Ok(Some(PreparedCreateMarkdown {
+                blocks: parsed.blocks,
+                pending_assets: HashMap::new(),
+            }))
         }
+        (None, None) => Ok(None),
     }
 }
 
@@ -280,11 +288,172 @@ pub fn run_page(
     base_dir: Option<PathBuf>,
     json: bool,
 ) -> CliResult<()> {
+    // Handle `PageAction::Create` separately so parameter validation and `--markdown-file`
+    // reading/parsing happen strictly BEFORE opening/creating the database or any group.
+    if let PageAction::Create {
+        name,
+        parent,
+        group,
+        icon,
+        full_width,
+        standard_width,
+        markdown_file,
+        markdown,
+    } = &cmd.action
+    {
+        if name.trim().is_empty() {
+            return Err(CliError::Validation("Page name cannot be empty".into()));
+        }
+        if let Some(g) = group.as_deref() {
+            if g.trim().is_empty() {
+                return Err(CliError::Validation("Group name cannot be empty".into()));
+            }
+        }
+        let mut prepared_md = prepare_create_markdown(markdown_file.as_ref(), markdown.as_ref())?;
+
+        let resolved_paths = resolve_cli_paths(db_override.clone(), base_dir.clone())?;
+        let db_existed_before = resolved_paths.db_file.exists();
+        if let Some(parent_target) = parent.as_deref() {
+            if !db_existed_before {
+                return Err(CoreError::PageNotFound {
+                    query: parent_target.to_string(),
+                }
+                .into());
+            }
+        }
+
+        let (mut store, _) = open_store(db_override, base_dir)?;
+        let mut created_group_id: Option<String> = None;
+        let mut created_page_id: Option<String> = None;
+        let mut created_asset_hashes: Vec<String> = Vec::new();
+
+        let create_result: CliResult<(PageSummaryView, usize)> = (|| {
+            let (group_id, parent_id) = if let Some(parent_target) = parent.as_deref() {
+                let parent_page = store.resolve_page(parent_target)?;
+                if let Some(group_target) = group.as_deref() {
+                    let resolved_group = resolve_group(&store, group_target)?;
+                    if resolved_group.id != parent_page.group_id {
+                        return Err(CliError::Validation(format!(
+                            "Parent page '{}' belongs to group '{}', not '{}'",
+                            parent_page.name, parent_page.group_id, resolved_group.id
+                        )));
+                    }
+                }
+                (parent_page.group_id, Some(parent_page.id))
+            } else {
+                let (g, is_new) = resolve_or_create_group_tracked(&mut store, group.as_deref())?;
+                if is_new {
+                    created_group_id = Some(g.id.clone());
+                }
+                (g.id, None)
+            };
+
+            let eff_full_width = if *full_width {
+                true
+            } else if *standard_width {
+                false
+            } else {
+                store.config().appearance.default_full_width
+            };
+
+            if let Some(ref prepared) = prepared_md {
+                let mut hashes: Vec<&String> = prepared.pending_assets.keys().collect();
+                hashes.sort();
+                for hash in hashes {
+                    if let Some(asset) = prepared.pending_assets.get(hash) {
+                        let existed = store.get_asset_meta(hash).is_ok();
+                        let meta = store.put_asset(
+                            &asset.bytes,
+                            asset.mime,
+                            asset.filename.as_deref(),
+                        )?;
+                        if !existed {
+                            created_asset_hashes.push(meta.hash);
+                        }
+                    }
+                }
+            }
+
+            let mut page = store.create_page(CreatePageInput {
+                name: name.clone(),
+                group_id,
+                parent_id,
+                sort_order: None,
+                icon: icon.clone(),
+                full_width: Some(eff_full_width),
+            })?;
+            created_page_id = Some(page.id.clone());
+
+            let mut blocks_inserted = 0_usize;
+            if let Some(ref mut prepared) = prepared_md {
+                let _warnings =
+                    rewrite_markdown_links_against_store(&store, &mut prepared.blocks, name.trim());
+                if !prepared.blocks.is_empty() {
+                    let saved = store.save_page_blocks(SavePageBlocksInput {
+                        page_id: page.id.clone(),
+                        expected_version: page.version,
+                        blocks: std::mem::take(&mut prepared.blocks),
+                        source: SnapshotSource::Cli,
+                        snapshot_note: Some("cli: page create markdown".to_string()),
+                        force_snapshot: Some(false),
+                    })?;
+                    blocks_inserted = saved.saved_count;
+                    page = store.get_page(&page.id)?;
+                }
+            }
+
+            let (path, full_path) = compute_page_paths(&store, &page)?;
+            let summary = PageSummaryView::from_page(&page, path, full_path);
+            Ok((summary, blocks_inserted))
+        })();
+
+        let (summary, blocks_inserted) = match create_result {
+            Ok(ok) => ok,
+            Err(err) => {
+                // Roll back any partially created page, group, or assets so failure leaves zero residue.
+                {
+                    let conn = store.db().conn();
+                    if let Some(ref pid) = created_page_id {
+                        let _ = notebook_core::repo::delete_page_fts(conn, pid);
+                        let _ = conn.execute("DELETE FROM pages WHERE id = ?1", [pid]);
+                    }
+                    if let Some(ref gid) = created_group_id {
+                        let _ = conn.execute("DELETE FROM groups WHERE id = ?1", [gid]);
+                    }
+                    for hash in &created_asset_hashes {
+                        let _ = conn.execute("DELETE FROM asset_blobs WHERE hash = ?1", [hash]);
+                    }
+                }
+                if !db_existed_before {
+                    drop(store);
+                    let _ = fs::remove_file(&resolved_paths.db_file);
+                    for suffix in ["-wal", "-shm", "-journal"] {
+                        let _ = fs::remove_file(db_sidecar_path(&resolved_paths.db_file, suffix));
+                    }
+                }
+                return Err(err);
+            }
+        };
+
+        if json {
+            print_json(&PageCreateJsonOutput {
+                page: summary,
+                blocks_inserted,
+            })?;
+        } else {
+            println!(
+                "Created page '{}' ({}) [{}] v{} ({} block(s))",
+                summary.name, summary.id, summary.full_path, summary.version, blocks_inserted
+            );
+        }
+        return Ok(());
+    }
+
     let (mut store, _) = match &cmd.action {
         PageAction::Get { .. } | PageAction::Snapshots { .. } => {
             open_store_existing(db_override, base_dir)?
         }
-        PageAction::Create { .. } => open_store(db_override, base_dir)?,
+        PageAction::Create { .. } => unreachable!(),
         PageAction::Update { .. }
         | PageAction::Move { .. }
         | PageAction::Delete { .. }
@@ -315,142 +484,7 @@ pub fn run_page(
             }
         }
 
-        PageAction::Create {
-            name,
-            parent,
-            group,
-            icon,
-            full_width,
-            standard_width,
-            markdown_file,
-            markdown,
-        } => {
-            let (group_id, parent_id) = if let Some(parent_target) = parent.as_deref() {
-                let parent_page = store.resolve_page(parent_target)?;
-                if let Some(group_target) = group.as_deref() {
-                    let resolved_group = resolve_group(&store, group_target)?;
-                    if resolved_group.id != parent_page.group_id {
-                        return Err(CliError::Validation(format!(
-                            "Parent page '{}' belongs to group '{}', not '{}'",
-                            parent_page.name, parent_page.group_id, resolved_group.id
-                        )));
-                    }
-                }
-                (parent_page.group_id, Some(parent_page.id))
-            } else {
-                let g = resolve_or_create_group(&mut store, group.as_deref())?;
-                (g.id, None)
-            };
-
-            let (initial_md, md_base_dir): (Option<String>, Option<PathBuf>) =
-                match (markdown_file, markdown) {
-                    (Some(path), None) => {
-                        let parent = path
-                            .parent()
-                            .filter(|p| !p.as_os_str().is_empty())
-                            .unwrap_or_else(|| Path::new("."));
-                        let canonical_parent = fs::canonicalize(parent)?;
-                        let content = fs::read_to_string(path)?;
-                        (Some(content), Some(canonical_parent))
-                    }
-                    (None, Some(text)) => (Some(text.clone()), None),
-                    _ => (None, None),
-                };
-
-            let eff_full_width = if *full_width {
-                true
-            } else if *standard_width {
-                false
-            } else {
-                store.config().appearance.default_full_width
-            };
-            let mut page = store.create_page(CreatePageInput {
-                name: name.clone(),
-                group_id,
-                parent_id,
-                sort_order: None,
-                icon: icon.clone(),
-                full_width: Some(eff_full_width),
-            })?;
-
-            let mut blocks_inserted = 0_usize;
-            if let Some(md) = initial_md {
-                let mut resolver = |asset_ref: &str| -> Option<String> {
-                    let base = md_base_dir.as_deref()?;
-                    let trimmed = asset_ref.trim();
-                    if trimmed.is_empty()
-                        || trimmed.starts_with("http://")
-                        || trimmed.starts_with("https://")
-                        || trimmed.starts_with("data:")
-                        || trimmed.starts_with("nb-asset://")
-                    {
-                        return None;
-                    }
-                    let clean_ref = trimmed
-                        .split('#')
-                        .next()
-                        .unwrap_or(trimmed)
-                        .split('?')
-                        .next()
-                        .unwrap_or(trimmed)
-                        .trim();
-                    if clean_ref.is_empty() {
-                        return None;
-                    }
-                    let decoded = percent_decode_path(clean_ref);
-                    let candidate = [decoded.as_str(), clean_ref]
-                        .into_iter()
-                        .find_map(|rel| resolve_local_attachment(base, rel))?;
-                    let bytes = {
-                        use std::io::Read;
-                        let f = fs::File::open(&candidate).ok()?;
-                        let mut buf = Vec::new();
-                        f.take(MAX_LOCAL_IMPORT_FILE_BYTES + 1)
-                            .read_to_end(&mut buf)
-                            .ok()?;
-                        if buf.len() as u64 > MAX_LOCAL_IMPORT_FILE_BYTES {
-                            return None;
-                        }
-                        buf
-                    };
-                    let mime = infer_mime_from_path(&candidate);
-                    let fname = candidate.file_name().and_then(|s| s.to_str());
-                    store
-                        .put_asset(&bytes, mime, fname)
-                        .ok()
-                        .map(|meta| meta.hash)
-                };
-                let mut parsed = parse_markdown_to_blocks(&md, &mut resolver);
-                clean_created_page_links(&store, &mut parsed.blocks);
-                if !parsed.blocks.is_empty() {
-                    let saved = store.save_page_blocks(SavePageBlocksInput {
-                        page_id: page.id.clone(),
-                        expected_version: page.version,
-                        blocks: parsed.blocks,
-                        source: SnapshotSource::Cli,
-                        snapshot_note: Some("cli: page create markdown".to_string()),
-                        force_snapshot: Some(false),
-                    })?;
-                    blocks_inserted = saved.saved_count;
-                    page = store.get_page(&page.id)?;
-                }
-            }
-
-            let (path, full_path) = compute_page_paths(&store, &page)?;
-            let summary = PageSummaryView::from_page(&page, path, full_path);
-
-            if json {
-                print_json(&PageCreateJsonOutput {
-                    page: summary,
-                    blocks_inserted,
-                })?;
-            } else {
-                println!(
-                    "Created page '{}' ({}) [{}] v{} ({} block(s))",
-                    summary.name, summary.id, summary.full_path, summary.version, blocks_inserted
-                );
-            }
-        }
+        PageAction::Create { .. } => unreachable!(),
 
         PageAction::Update {
             target,

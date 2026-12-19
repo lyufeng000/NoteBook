@@ -34,6 +34,9 @@ export interface PageHeaderProps {
   sidebarOpen: boolean
   tocOpen: boolean
   tocShortcutLabel: string
+  findShortcutLabel: string
+  navBackShortcutLabel: string
+  navForwardShortcutLabel: string
   canGoBack: boolean
   canGoForward: boolean
   savingState: 'idle' | 'saving' | 'saved' | 'error'
@@ -61,6 +64,9 @@ export function PageHeader({
   sidebarOpen,
   tocOpen,
   tocShortcutLabel,
+  findShortcutLabel,
+  navBackShortcutLabel,
+  navForwardShortcutLabel,
   canGoBack,
   canGoForward,
   savingState,
@@ -110,7 +116,7 @@ export function PageHeader({
             onClick={onGoBack}
             disabled={!canGoBack}
             aria-label="后退"
-            title="后退 (Alt+← 或鼠标后退键)"
+            title={`后退 (${navBackShortcutLabel} 或鼠标后退键)`}
             className="aspect-square! h-7! w-7! min-w-7! p-0!"
           >
             <ArrowLeft className="size-3.5" />
@@ -120,7 +126,7 @@ export function PageHeader({
             onClick={onGoForward}
             disabled={!canGoForward}
             aria-label="前进"
-            title="前进 (Alt+→ 或鼠标前进键)"
+            title={`前进 (${navForwardShortcutLabel} 或鼠标前进键)`}
             className="aspect-square! h-7! w-7! min-w-7! p-0!"
           >
             <ArrowRight className="size-3.5" />
@@ -227,7 +233,7 @@ export function PageHeader({
               <AdaptiveGlassButtonGroupItem
                 reveal="查找"
                 onClick={onOpenPageFind}
-                title="页内查找（穿透折叠块，Ctrl+F）"
+                title={`页内查找（穿透折叠块，${findShortcutLabel}）`}
               >
                 <Search className="size-3.5" />
               </AdaptiveGlassButtonGroupItem>
@@ -372,6 +378,7 @@ export function PageTitleBanner({
   page,
   glassEnabled = true,
   titleFocusSignal = null,
+  titleResetSeq = 0,
   onRename,
   onChangeIcon,
   onFocusEditor,
@@ -380,10 +387,11 @@ export function PageTitleBanner({
   page: Page
   glassEnabled?: boolean
   titleFocusSignal?: { pageId: string; seq: number } | null
-  onRename: (name: string) => Promise<void>
+  titleResetSeq?: number
+  onRename: (name: string) => Promise<boolean>
   onChangeIcon: (icon: string | null) => Promise<void>
   onFocusEditor: () => void
-  onRegisterFlushTitle?: (fn: (() => Promise<void>) | null) => void
+  onRegisterFlushTitle?: (fn: (() => Promise<boolean>) | null) => void
 }) {
   const [titleDraft, setTitleDraft] = useState(page.name)
   const [pickerOpen, setPickerOpen] = useState(false)
@@ -394,15 +402,19 @@ export function PageTitleBanner({
   const triggerRef = useRef<HTMLDivElement>(null)
   const popoverRef = useRef<HTMLDivElement>(null)
   const titleDraftRef = useRef(page.name)
+  const committedNameRef = useRef(page.name)
+  const inFlightCommitRef = useRef<{ value: string; promise: Promise<boolean> } | null>(null)
   const lastFocusedSeqRef = useRef(0)
   const skipNextBlurCommitRef = useRef(false)
   const onRenameRef = useRef(onRename)
   onRenameRef.current = onRename
 
   useEffect(() => {
+    committedNameRef.current = page.name
     titleDraftRef.current = page.name
+    inFlightCommitRef.current = null
     setTitleDraft(page.name)
-  }, [page.id, page.name])
+  }, [page.id, page.name, titleResetSeq])
 
   useEffect(() => {
     if (!pickerOpen) return
@@ -459,15 +471,47 @@ export function PageTitleBanner({
     return () => window.clearTimeout(timer)
   }, [titleFocusSignal, page.id])
 
-  const commitTitle = useCallback(async () => {
+  const commitTitle = useCallback(async (): Promise<boolean> => {
     const trimmed = titleDraftRef.current.trim() || '未命名页面'
-    if (trimmed !== page.name) {
-      await onRenameRef.current(trimmed)
-    } else {
-      titleDraftRef.current = page.name
-      setTitleDraft(page.name)
+    const currentInFlight = inFlightCommitRef.current
+    if (currentInFlight) {
+      if (currentInFlight.value === trimmed) {
+        return currentInFlight.promise
+      }
+      await currentInFlight.promise.catch(() => false)
     }
-  }, [page.name])
+    const latestTrimmed = titleDraftRef.current.trim() || '未命名页面'
+    if (latestTrimmed !== committedNameRef.current) {
+      const entry: { value: string; promise: Promise<boolean> } = {
+        value: latestTrimmed,
+        promise: Promise.resolve(false),
+      }
+      entry.promise = (async () => {
+        try {
+          const ok = await onRenameRef.current(latestTrimmed)
+          if (ok) {
+            committedNameRef.current = latestTrimmed
+            if ((titleDraftRef.current.trim() || '未命名页面') === latestTrimmed) {
+              titleDraftRef.current = latestTrimmed
+              setTitleDraft(latestTrimmed)
+            }
+          }
+          return ok
+        } catch {
+          return false
+        } finally {
+          if (inFlightCommitRef.current === entry) {
+            inFlightCommitRef.current = null
+          }
+        }
+      })()
+      inFlightCommitRef.current = entry
+      return entry.promise
+    }
+    titleDraftRef.current = committedNameRef.current
+    setTitleDraft(committedNameRef.current)
+    return true
+  }, [])
 
   useEffect(() => {
     if (!onRegisterFlushTitle) return
@@ -641,9 +685,14 @@ export function PageTitleBanner({
             if (e.nativeEvent.isComposing || e.keyCode === 229) return
             if (e.key === 'Enter') {
               e.preventDefault()
-              skipNextBlurCommitRef.current = true
-              void commitTitle()
-              onFocusEditor()
+              void commitTitle().then((ok) => {
+                if (ok) {
+                  if (document.activeElement === titleInputRef.current) {
+                    skipNextBlurCommitRef.current = true
+                  }
+                  onFocusEditor()
+                }
+              })
             }
           }}
           placeholder="无标题页面"

@@ -1,7 +1,7 @@
 import type { Editor, JSONContent } from '@tiptap/core'
 import { Fragment, type Node as ProseMirrorNode, type Schema } from '@tiptap/pm/model'
 import { TextSelection } from '@tiptap/pm/state'
-import type { BlockBgColor } from '@/lib/types'
+import type { Block, BlockBgColor } from '@/lib/types'
 import { generateShortId } from '@/lib/utils'
 import {
   buildToggleNodeJson,
@@ -569,14 +569,16 @@ export function convertBlockAtPos(editor: Editor, blockPos: number, target: Conv
 
   const isSourceToggle = node.type.name === 'toggleHeading' || node.type.name === 'toggleBlock'
   const isTargetToggle = target.kind === 'toggleHeading' || target.kind === 'toggleBlock'
-
-  // Guard: converting a lazy-unloaded collapsed toggle into a non-collapsible block MUST
-  // hydrate its disk children first via onLoadChildBlocks so zero nested blocks are lost!
-  if (
-    isSourceToggle &&
-    !isTargetToggle &&
+  const isSourceLazyCollapsible =
+    (node.type.name === 'callout' || node.type.name === 'blockquote') &&
     node.attrs.childrenLoaded === false &&
     Boolean(node.attrs.hasChildren)
+
+  // Guard: converting a lazy-unloaded collapsed toggle/callout/quote into another block MUST
+  // hydrate its disk children first via onLoadChildBlocks so zero nested blocks are lost!
+  if (
+    ((isSourceToggle && !isTargetToggle && node.attrs.childrenLoaded === false && Boolean(node.attrs.hasChildren)) ||
+      isSourceLazyCollapsible)
   ) {
     const blockId = typeof node.attrs.blockId === 'string' ? node.attrs.blockId : ''
     const bridge = toggleLazyRuntimeBridge.current
@@ -683,9 +685,22 @@ export function setBlockBgColorAtPos(editor: Editor, blockPos: number, bgColor: 
 const CONTAINER_NEEDING_CHILD = new Set(['callout', 'blockquote', 'tableCell', 'tableHeader'])
 const DISALLOWED_IN_LIST_OR_TABLE = new Set(['toggleHeading', 'toggleBlock', 'table', 'htmlEmbed'])
 
+const LAZY_COLLAPSIBLE_NODE_NAMES = new Set([
+  'toggleHeading',
+  'toggleBlock',
+  'callout',
+  'blockquote',
+])
+
 function stripBlockIdsRecursive(obj: Record<string, unknown>) {
   if (obj.attrs && typeof obj.attrs === 'object') {
-    ;(obj.attrs as Record<string, unknown>).blockId = generateShortId('blk')
+    const attrs = obj.attrs as Record<string, unknown>
+    if ('blockId' in attrs) {
+      attrs.blockId = generateShortId('blk')
+    }
+    if ('childrenLoaded' in attrs) {
+      attrs.childrenLoaded = true
+    }
   }
   if (Array.isArray(obj.content)) {
     for (const child of obj.content) {
@@ -694,12 +709,86 @@ function stripBlockIdsRecursive(obj: Record<string, unknown>) {
   }
 }
 
-function isLazyUnloadedToggle(node: ProseMirrorNode): boolean {
+function isLazyUnloadedCollapsible(node: ProseMirrorNode): boolean {
   return (
-    (node.type.name === 'toggleHeading' || node.type.name === 'toggleBlock') &&
+    LAZY_COLLAPSIBLE_NODE_NAMES.has(node.type.name) &&
     node.attrs.childrenLoaded === false &&
     Boolean(node.attrs.hasChildren)
   )
+}
+
+function collectLazyUnloadedBlockIds(root: ProseMirrorNode): string[] {
+  const ids: string[] = []
+  const seen = new Set<string>()
+  const visit = (n: ProseMirrorNode) => {
+    if (isLazyUnloadedCollapsible(n)) {
+      const id = typeof n.attrs.blockId === 'string' ? n.attrs.blockId : ''
+      if (id && !seen.has(id)) {
+        seen.add(id)
+        ids.push(id)
+      }
+      return
+    }
+    for (let i = 0; i < n.childCount; i++) {
+      visit(n.child(i))
+    }
+  }
+  visit(root)
+  return ids
+}
+
+function hydrateClonedJsonRecursive(
+  obj: Record<string, unknown>,
+  loadedByBlockId: Map<string, Block[]>
+): void {
+  const type = typeof obj.type === 'string' ? obj.type : ''
+  const attrs =
+    obj.attrs && typeof obj.attrs === 'object'
+      ? (obj.attrs as Record<string, unknown>)
+      : null
+  const blockId = attrs && typeof attrs.blockId === 'string' ? attrs.blockId : ''
+
+  if (blockId && loadedByBlockId.has(blockId)) {
+    const loadedBlocks = loadedByBlockId.get(blockId)!
+    const childTipTapNodes = loadedBlocks.length > 0 ? blocksToTipTapNodes(loadedBlocks) : []
+    if (attrs) {
+      attrs.childrenLoaded = true
+      attrs.hasChildren = loadedBlocks.length > 0
+      attrs.childrenCount = loadedBlocks.length
+    }
+
+    if (type === 'toggleHeading' || type === 'toggleBlock') {
+      const contentArr = Array.isArray(obj.content)
+        ? (obj.content as Array<Record<string, unknown>>)
+        : []
+      if (contentArr[0]?.attrs && typeof contentArr[0].attrs === 'object') {
+        const sumAttrs = contentArr[0].attrs as Record<string, unknown>
+        sumAttrs.childrenLoaded = true
+        sumAttrs.hiddenCount = loadedBlocks.length
+      }
+      if (contentArr[1]) {
+        contentArr[1].content = childTipTapNodes
+      }
+      return
+    }
+
+    if (type === 'callout' || type === 'blockquote') {
+      const existingContent = Array.isArray(obj.content)
+        ? (obj.content as Array<Record<string, unknown>>)
+        : []
+      const merged = [...existingContent, ...childTipTapNodes]
+      obj.content = merged.length > 0 ? merged : [createEmptyParagraphJson()]
+      return
+    }
+  }
+
+  if (Array.isArray(obj.content)) {
+    for (const child of obj.content) {
+      if (child && typeof child === 'object') {
+        hydrateClonedJsonRecursive(child as Record<string, unknown>, loadedByBlockId)
+      }
+    }
+  }
 }
 
 export function duplicateBlockAtPos(editor: Editor, blockPos: number): boolean {
@@ -707,33 +796,29 @@ export function duplicateBlockAtPos(editor: Editor, blockPos: number): boolean {
   const node = state.doc.nodeAt(blockPos)
   if (!node) return false
 
-  if (isLazyUnloadedToggle(node)) {
-    const blockId = typeof node.attrs.blockId === 'string' ? node.attrs.blockId : ''
+  const unloadedIds = collectLazyUnloadedBlockIds(node)
+  if (unloadedIds.length > 0) {
+    const rootBlockId = typeof node.attrs.blockId === 'string' ? node.attrs.blockId : ''
     const bridge = toggleLazyRuntimeBridge.current
-    if (!blockId || !bridge) return false
+    if (!rootBlockId || !bridge) return false
     void (async () => {
-      bridge.setBlockLoading(blockId, true)
+      bridge.setBlockLoading(rootBlockId, true)
+      for (const id of unloadedIds) {
+        if (id !== rootBlockId) bridge.setBlockLoading(id, true)
+      }
       try {
-        const loadedBlocks = await bridge.onLoadChildBlocks(blockId)
+        const loadedByBlockId = new Map<string, Block[]>()
+        await Promise.all(
+          unloadedIds.map(async (id) => {
+            const loadedBlocks = await bridge.onLoadChildBlocks(id, { recursiveAll: true })
+            loadedByBlockId.set(id, loadedBlocks)
+          })
+        )
         if (editor.isDestroyed) return
-        const fresh = findToggleNodeById(editor.state.doc, blockId)
+        const fresh = findToggleNodeById(editor.state.doc, rootBlockId)
         if (!fresh) return
         const clonedJson = JSON.parse(JSON.stringify(fresh.node.toJSON())) as Record<string, unknown>
-        const clonedAttrs = (clonedJson.attrs ??= {}) as Record<string, unknown>
-        clonedAttrs.childrenLoaded = true
-        clonedAttrs.hasChildren = loadedBlocks.length > 0
-        clonedAttrs.childrenCount = loadedBlocks.length
-        const contentArr = Array.isArray(clonedJson.content)
-          ? (clonedJson.content as Array<Record<string, unknown>>)
-          : []
-        if (contentArr[0]?.attrs && typeof contentArr[0].attrs === 'object') {
-          const sumAttrs = contentArr[0].attrs as Record<string, unknown>
-          sumAttrs.childrenLoaded = true
-          sumAttrs.hiddenCount = loadedBlocks.length
-        }
-        if (contentArr[1]) {
-          contentArr[1].content = loadedBlocks.length > 0 ? blocksToTipTapNodes(loadedBlocks) : []
-        }
+        hydrateClonedJsonRecursive(clonedJson, loadedByBlockId)
         stripBlockIdsRecursive(clonedJson)
         const cloned = editor.state.schema.nodeFromJSON(clonedJson)
         const insertAt = Math.min(fresh.pos + fresh.node.nodeSize, editor.state.doc.content.size)
@@ -744,7 +829,10 @@ export function duplicateBlockAtPos(editor: Editor, blockPos: number): boolean {
           'error'
         )
       } finally {
-        bridge.setBlockLoading(blockId, false)
+        bridge.setBlockLoading(rootBlockId, false)
+        for (const id of unloadedIds) {
+          if (id !== rootBlockId) bridge.setBlockLoading(id, false)
+        }
       }
     })()
     return true
@@ -764,7 +852,7 @@ export function deleteBlockAtPos(editor: Editor, blockPos: number): boolean {
   const node = state.doc.nodeAt(blockPos)
   if (!node) return false
 
-  if (isLazyUnloadedToggle(node)) {
+  if (isLazyUnloadedCollapsible(node)) {
     const blockId = typeof node.attrs.blockId === 'string' ? node.attrs.blockId : ''
     const bridge = toggleLazyRuntimeBridge.current
     if (!blockId || !bridge) return false

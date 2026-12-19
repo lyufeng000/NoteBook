@@ -21,7 +21,10 @@ export interface EditorContextValue {
   allPages: Page[]
   viewportSize: EditorViewportSize
   setBlockLoading: (blockId: string, loading: boolean) => void
-  onLoadChildBlocks: (parentBlockId: string) => Promise<Block[]>
+  onLoadChildBlocks: (
+    parentBlockId: string,
+    options?: { recursiveAll?: boolean }
+  ) => Promise<Block[]>
   onUploadAsset: (file: File) => Promise<AssetUploadResult>
   onGenerateHtmlTemplate: (req: HtmlTemplateRequest) => Promise<string>
   onNavigatePage: (pageId: string) => void
@@ -30,6 +33,8 @@ export interface EditorContextValue {
   onJumpToBlock: (blockId: string) => void
   onToggleFoldPersist: () => void
   onRequestInsertImage: () => void
+  registerDraftFlusher: (flusher: () => boolean, isPending?: () => boolean) => () => void
+  triggerSave: () => void
 }
 
 const EditorContext = createContext<EditorContextValue | null>(null)

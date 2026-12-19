@@ -664,6 +664,10 @@ pub struct VacuumArgs {
     #[arg(long, conflicts_with = "keep_snapshot_assets")]
     pub drop_snapshot_assets: bool,
 
+    /// Protect newly uploaded orphan assets younger than this many seconds (default 0)
+    #[arg(long, default_value_t = 0)]
+    pub min_age_secs: u64,
+
     #[command(flatten)]
     pub db_override: SubDbOverride,
 }
@@ -761,6 +765,14 @@ pub enum ExportAction {
         /// Exclude child pages when `--root` is specified (export only that single page)
         #[arg(long, requires = "root")]
         no_children: bool,
+
+        /// Allow overwriting existing files inside `dest` when path conflicts occur
+        #[arg(long)]
+        overwrite: bool,
+
+        /// Custom output filename (with or without `.md`) for single-page export (`--root ... --no-children`)
+        #[arg(long, requires = "no_children")]
+        filename: Option<String>,
     },
 
     /// Export a page, subtree, or notebook to a standalone offline HTML file
@@ -773,7 +785,7 @@ pub enum ExportAction {
         root: Option<String>,
 
         /// Exclude child pages when `--root` is specified (export only that single page)
-        #[arg(long)]
+        #[arg(long, requires = "root")]
         no_children: bool,
 
         /// Initial HTML theme (`light` or `dark`)

@@ -171,12 +171,14 @@ export interface GlobalSearchHit {
   block_type: BlockType | null
   snippet: string
   rank?: number
+  ancestor_block_ids?: string[]
 }
 
 export interface PageFindMatch {
   block_id: string
   ancestor_block_ids: string[]
-  plain_text: string
+  inside_collapsed: boolean
+  snippet: string
   match_start: number
   match_end: number
   match_index_in_block: number
@@ -227,6 +229,8 @@ export interface ExportRequest {
   root_page_id?: string | null
   include_children?: boolean
   output_path?: string | null
+  overwrite?: boolean
+  single_page_filename?: string | null
 }
 
 export interface ImportRequest {
@@ -241,6 +245,17 @@ export interface TransferResult {
   message: string
   output_path?: string
   imported_pages?: number
+  warnings?: string[]
+}
+
+export interface HtmlEmbedPreviewHandle {
+  token: string
+  url: string
+}
+
+export interface DownloadedUpdateInfo {
+  version: string
+  size_bytes: number
 }
 
 // ============================================================================
@@ -266,6 +281,7 @@ export type UpdateStage =
   | 'idle'
   | 'checking'
   | 'downloading'
+  | 'ready'
   | 'installing'
   | 'restarting'
   | 'error'
@@ -430,6 +446,8 @@ export type NotifyVariant = 'info' | 'success' | 'warning' | 'error'
 export interface NoteEditorHandle {
   expandAll: () => void
   collapseAll: () => void
+  /** Returns true when at least one collapsible block in the current document is collapsed. */
+  hasCollapsedFolds: () => boolean
   expandPathToBlock: (blockId: string, knownAncestors?: string[]) => Promise<void> | void
   scrollToBlock: (
     blockId: string,
@@ -438,8 +456,14 @@ export interface NoteEditorHandle {
   setFindHighlight: (query: string, activeMatch: PageFindMatch | null) => void
   focus: (position?: 'start' | 'end') => void
   focusOrAppendTrailingParagraph: () => void
-  /** Flush every pending editor save. Resolves true only when the document is clean on disk. */
+  /** True when the editor has unpersisted local changes, active node drafts, or an unresolved conflict/error. */
+  isDirty: () => boolean
+  /** Flush active node drafts into ProseMirror and serialize current document blocks for draft rescue. */
+  snapshotBlocks: () => Block[]
+  /** Flush every pending editor save (including active node drafts). Resolves true only when clean on disk. */
   flushSave: () => Promise<boolean>
+  /** Retry a failed non-conflict save manually. */
+  retrySave: () => Promise<boolean>
   /** Discard local conflicting edits and reload latest disk blocks into editor without polluting undo. */
   reloadFromDisk: (blocks?: Block[], version?: number) => void
   /** Force overwrite remote version with current local editor content. */
@@ -459,7 +483,12 @@ export interface NoteEditorProps {
   onSaved?: (pageId: string, version: number) => void
   /** Called when editor enters or leaves external conflict state. */
   onConflictChange?: (inConflict: boolean) => void
-  onLoadChildBlocks: (parentBlockId: string) => Promise<Block[]>
+  /** Called when persistent non-conflict save errors occur or clear. */
+  onSaveErrorChange?: (errorMessage: string | null) => void
+  onLoadChildBlocks: (
+    parentBlockId: string,
+    options?: { recursiveAll?: boolean }
+  ) => Promise<Block[]>
   onUploadAsset: (file: File) => Promise<AssetUploadResult>
   onGenerateHtmlTemplate: (req: HtmlTemplateRequest) => Promise<string>
   onNavigatePage: (pageId: string) => void

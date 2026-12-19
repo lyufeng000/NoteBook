@@ -3,7 +3,7 @@ use std::fs;
 use std::io::{Cursor, Read};
 use std::path::Path;
 
-use serde_json::Value;
+use serde_json::{json, Value};
 use walkdir::WalkDir;
 use zip::ZipArchive;
 
@@ -17,6 +17,7 @@ use crate::io::{
 use crate::models::{
     BlockUpsertInput, CreateGroupInput, CreatePageInput, SavePageBlocksInput, SnapshotSource,
 };
+use crate::repo::extract_plain_text;
 use crate::NotebookStore;
 
 /// Maximum number of entries (files + folders, including nested archives) accepted in a Notion ZIP import.
@@ -268,9 +269,7 @@ pub fn import_notion(
         }
 
         // Pass 1: Create all pages in depth order.
-        let mut key_to_page: HashMap<String, (String, String)> = HashMap::new(); // stem_or_dir -> (page_id, title)
-        let mut md_to_page: HashMap<String, (String, String)> = HashMap::new(); // exact md path -> (page_id, title)
-        let mut title_to_page: HashMap<String, (String, String)> = HashMap::new();
+        let mut link_index = ImportLinkIndex::default();
         let mut root_page_ids: Vec<String> = Vec::new();
         let mut imported_pages = 0_usize;
 
@@ -278,10 +277,10 @@ pub fn import_notion(
             let parent_page_id = if node.parent_dir_key.is_empty() {
                 root_parent_id.clone()
             } else {
-                key_to_page
-                    .get(&node.parent_dir_key)
-                    .or_else(|| key_to_page.get(&clean_notion_path(&node.parent_dir_key)))
-                    .map(|(id, _)| id.clone())
+                link_index
+                    .get_key(&node.parent_dir_key)
+                    .or_else(|| link_index.get_key(&clean_notion_path(&node.parent_dir_key)))
+                    .map(|e| e.page_id.clone())
                     .or_else(|| root_parent_id.clone())
             };
 
@@ -305,19 +304,21 @@ pub fn import_notion(
                 root_page_ids.push(page.id.clone());
             }
 
-            key_to_page.insert(node.key.clone(), (page.id.clone(), page.name.clone()));
-            key_to_page
-                .entry(clean_notion_path(&node.key))
-                .or_insert_with(|| (page.id.clone(), page.name.clone()));
+            let display_path = node
+                .md_path
+                .clone()
+                .unwrap_or_else(|| clean_notion_path(&node.key));
+            let entry = LinkTargetEntry {
+                page_id: page.id.clone(),
+                page_name: page.name.clone(),
+                display_path,
+            };
+            link_index.register_key(&node.key, entry.clone());
+            link_index.register_key(&clean_notion_path(&node.key), entry.clone());
             if let Some(ref md) = node.md_path {
-                md_to_page.insert(md.clone(), (page.id.clone(), page.name.clone()));
-                md_to_page
-                    .entry(md.to_ascii_lowercase())
-                    .or_insert_with(|| (page.id.clone(), page.name.clone()));
+                link_index.register_md(md, entry.clone());
             }
-            title_to_page
-                .entry(page.name.to_ascii_lowercase())
-                .or_insert_with(|| (page.id.clone(), page.name.clone()));
+            link_index.register_title(&page.name, entry);
         }
 
         // Import referenced assets (deduplicated) now that all pages exist.
@@ -335,16 +336,19 @@ pub fn import_notion(
         let mut imported_blocks = 0_usize;
 
         for prepared in &mut prepared_pages {
-            let Some((page_id, _)) = md_to_page.get(&prepared.md_path).cloned() else {
+            let Some(page_id) = link_index
+                .get_md(&prepared.md_path)
+                .map(|e| e.page_id.clone())
+            else {
                 continue;
             };
             // Rewrite internal Notion `.md` links and wikilinks into real page IDs.
             rewrite_internal_links(
                 &mut prepared.blocks,
+                &prepared.md_path,
                 &prepared.base_dir,
-                &md_to_page,
-                &key_to_page,
-                &title_to_page,
+                &link_index,
+                &mut warnings,
             );
 
             let page = store.get_page(&page_id)?;
@@ -664,55 +668,274 @@ pub(crate) fn resolve_relative_posix(base_dir: &str, rel: &str) -> String {
     parts.join("/")
 }
 
-pub(crate) fn rewrite_internal_links(
-    blocks: &mut [BlockUpsertInput],
-    base_dir: &str,
-    md_to_page: &HashMap<String, (String, String)>,
-    key_to_page: &HashMap<String, (String, String)>,
-    title_to_page: &HashMap<String, (String, String)>,
-) {
-    let lookup_target = |raw_target: &str| -> Option<(String, String)> {
+#[derive(Debug, Clone)]
+pub(crate) struct LinkTargetEntry {
+    pub page_id: String,
+    pub page_name: String,
+    pub display_path: String,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum LinkResolution {
+    Resolved(LinkTargetEntry),
+    Ambiguous(Vec<LinkTargetEntry>),
+    Unresolved,
+}
+
+/// Case-normalized, ambiguity-aware page link lookup table shared by Obsidian & Notion importers.
+#[derive(Default)]
+pub(crate) struct ImportLinkIndex {
+    md_to_page: HashMap<String, LinkTargetEntry>,
+    key_to_page: HashMap<String, LinkTargetEntry>,
+    title_to_pages: HashMap<String, Vec<LinkTargetEntry>>,
+}
+
+impl ImportLinkIndex {
+    pub fn register_md(&mut self, md_path: &str, entry: LinkTargetEntry) {
+        self.md_to_page
+            .entry(md_path.to_lowercase())
+            .or_insert(entry);
+    }
+
+    pub fn register_key(&mut self, key: &str, entry: LinkTargetEntry) {
+        self.key_to_page
+            .entry(key.to_lowercase())
+            .or_insert(entry);
+    }
+
+    pub fn register_title(&mut self, title: &str, entry: LinkTargetEntry) {
+        let bucket = self
+            .title_to_pages
+            .entry(title.to_lowercase())
+            .or_default();
+        if !bucket.iter().any(|existing| existing.page_id == entry.page_id) {
+            bucket.push(entry);
+        }
+    }
+
+    pub fn get_md(&self, md_path: &str) -> Option<&LinkTargetEntry> {
+        self.md_to_page.get(&md_path.to_lowercase())
+    }
+
+    pub fn get_key(&self, key: &str) -> Option<&LinkTargetEntry> {
+        self.key_to_page.get(&key.to_lowercase())
+    }
+
+    pub fn resolve(&self, base_dir: &str, raw_target: &str) -> LinkResolution {
         let no_frag_raw = raw_target.split('#').next().unwrap_or(raw_target);
         let decoded = percent_decode_path(no_frag_raw);
         let no_frag = decoded.trim();
         if no_frag.is_empty() {
-            return None;
+            return LinkResolution::Unresolved;
         }
-        let resolved_rel = resolve_relative_posix(base_dir, no_frag);
+
+        let norm_raw = no_frag.replace('\\', "/");
+        let has_explicit_dir = norm_raw.contains('/');
+
+        let resolved_rel = resolve_relative_posix(base_dir, &norm_raw);
         let stem_rel = strip_md_ext(&resolved_rel);
         let cleaned_rel = clean_notion_path(stem_rel);
-        let stem_only = strip_md_ext(no_frag);
-        let cleaned_leaf = strip_notion_hex_id(stem_only.rsplit('/').next().unwrap_or(stem_only));
 
-        md_to_page
-            .get(&resolved_rel)
-            .or_else(|| md_to_page.get(&resolved_rel.to_ascii_lowercase()))
-            .or_else(|| key_to_page.get(stem_rel))
-            .or_else(|| key_to_page.get(&cleaned_rel))
-            .or_else(|| key_to_page.get(stem_only))
-            .or_else(|| key_to_page.get(&clean_notion_path(stem_only)))
-            .or_else(|| title_to_page.get(&cleaned_leaf.to_ascii_lowercase()))
-            .cloned()
+        // 1. Same-directory / relative exact path lookup (case-normalized).
+        if let Some(hit) = self
+            .get_md(&resolved_rel)
+            .or_else(|| self.get_key(stem_rel))
+            .or_else(|| self.get_key(&cleaned_rel))
+        {
+            return LinkResolution::Resolved(hit.clone());
+        }
+
+        // 2. When an explicit directory path was provided (e.g. `a/same` or `x/same`), also check
+        //    vault-root relative paths, then STOP: never fall back to leaf title matching in other dirs.
+        if has_explicit_dir {
+            let root_rel = resolve_relative_posix("", &norm_raw);
+            let stem_root = strip_md_ext(&root_rel);
+            let cleaned_root = clean_notion_path(stem_root);
+            if let Some(hit) = self
+                .get_md(&root_rel)
+                .or_else(|| self.get_key(stem_root))
+                .or_else(|| self.get_key(&cleaned_root))
+            {
+                return LinkResolution::Resolved(hit.clone());
+            }
+            return LinkResolution::Unresolved;
+        }
+
+        // 3. Bare title/filename (`[[same]]` or `[Same](same.md)`) with no same-directory hit:
+        //    bind ONLY when there is a single unambiguous candidate across the vault.
+        let stem_only = strip_md_ext(&norm_raw);
+        let cleaned_leaf = strip_notion_hex_id(stem_only);
+        let candidates = self
+            .title_to_pages
+            .get(&cleaned_leaf.to_lowercase())
+            .or_else(|| self.title_to_pages.get(&stem_only.to_lowercase()));
+
+        match candidates.map(Vec::as_slice) {
+            Some([only]) => LinkResolution::Resolved(only.clone()),
+            Some(many) if many.len() >= 2 => LinkResolution::Ambiguous(many.to_vec()),
+            _ => LinkResolution::Unresolved,
+        }
+    }
+}
+
+pub(crate) fn rewrite_internal_links(
+    blocks: &mut [BlockUpsertInput],
+    source_path: &str,
+    base_dir: &str,
+    index: &ImportLinkIndex,
+    warnings: &mut Vec<String>,
+) {
+    let resolver = |raw_target: &str| index.resolve(base_dir, raw_target);
+    rewrite_internal_links_with_resolver(blocks, source_path, &resolver, warnings);
+}
+
+/// Rewrite parsed Markdown `subpage_link` placeholders and inline `nb-wikilink://` / `nb-mdlink://`
+/// marks against an existing `NotebookStore` (used by `nb page create --markdown/--markdown-file`).
+/// Unresolved or ambiguous links never persist `nb-wikilink://` / `nb-mdlink://` or broken
+/// `subpage_link` blocks; they preserve the original wikilink text as plain text and return warnings.
+pub fn rewrite_markdown_links_against_store(
+    store: &NotebookStore,
+    blocks: &mut [BlockUpsertInput],
+    source_label: &str,
+) -> Vec<String> {
+    let mut warnings = Vec::new();
+    let resolver = |raw: &str| -> LinkResolution {
+        let cleaned = raw.split('#').next().unwrap_or(raw).trim();
+        if cleaned.is_empty() {
+            return LinkResolution::Unresolved;
+        }
+        let decoded = percent_decode_path(cleaned);
+        let cand = strip_md_ext(&decoded);
+        let res = match store.resolve_page(cand) {
+            Ok(p) => Ok(p),
+            Err(CoreError::AmbiguousPage { query, candidates }) => {
+                Err(CoreError::AmbiguousPage { query, candidates })
+            }
+            Err(_) => store.resolve_page(cleaned),
+        };
+        match res {
+            Ok(p) => LinkResolution::Resolved(LinkTargetEntry {
+                page_id: p.id,
+                page_name: p.name.clone(),
+                display_path: p.name,
+            }),
+            Err(CoreError::AmbiguousPage { candidates, .. }) => LinkResolution::Ambiguous(
+                candidates
+                    .into_iter()
+                    .map(|c| LinkTargetEntry {
+                        page_id: c.id,
+                        page_name: c.name,
+                        display_path: c.full_path,
+                    })
+                    .collect(),
+            ),
+            Err(_) => LinkResolution::Unresolved,
+        }
     };
+    rewrite_internal_links_with_resolver(blocks, source_label, &resolver, &mut warnings);
+    warnings
+}
 
+fn format_wikilink_literal(target: &str, label: &str) -> String {
+    let t = target.trim();
+    let l = label.trim();
+    if l.is_empty() || l == t {
+        format!("[[{t}]]")
+    } else {
+        format!("[[{t}|{l}]]")
+    }
+}
+
+fn push_link_warning(
+    warnings: &mut Vec<String>,
+    source_path: &str,
+    link_display: &str,
+    resolution: &LinkResolution,
+) {
+    match resolution {
+        LinkResolution::Ambiguous(cands) => {
+            let paths: Vec<&str> = cands.iter().map(|c| c.display_path.as_str()).collect();
+            warnings.push(format!(
+                "Ambiguous link '{link_display}' in '{source_path}': matched multiple pages ({}); kept as plain text",
+                paths.join(", ")
+            ));
+        }
+        LinkResolution::Unresolved => {
+            warnings.push(format!(
+                "Unresolved link '{link_display}' in '{source_path}': target not found; kept as plain text"
+            ));
+        }
+        LinkResolution::Resolved(_) => {}
+    }
+}
+
+fn rewrite_internal_links_with_resolver(
+    blocks: &mut [BlockUpsertInput],
+    source_path: &str,
+    lookup: &dyn Fn(&str) -> LinkResolution,
+    warnings: &mut Vec<String>,
+) {
     for block in blocks.iter_mut() {
         // Rewrite standalone `subpage_link` blocks created from `.md` or `[[wikilink]]` lines.
         if block.block_type == "subpage_link" {
             if let Ok(mut props) = serde_json::from_str::<Value>(&block.props_json) {
                 if let Some(obj) = props.as_object_mut() {
-                    let pending = obj
-                        .remove("pending_mdlink")
-                        .or_else(|| obj.remove("pending_wikilink"))
+                    let pending_raw = obj
+                        .remove("pending_raw")
                         .and_then(|v| v.as_str().map(String::from));
-                    if let Some(target) = pending {
-                        if let Some((pid, pname)) = lookup_target(&target) {
-                            obj.insert("target_page_id".to_string(), Value::String(pid));
-                            if !obj.contains_key("target_page_name") {
-                                obj.insert("target_page_name".to_string(), Value::String(pname));
+                    let pending_wiki = obj
+                        .remove("pending_wikilink")
+                        .and_then(|v| v.as_str().map(String::from));
+                    let pending_md = obj
+                        .remove("pending_mdlink")
+                        .and_then(|v| v.as_str().map(String::from));
+
+                    let pending = match (pending_wiki, pending_md) {
+                        (Some(t), _) => Some((t, true)),
+                        (None, Some(t)) => Some((t, false)),
+                        (None, None) => None,
+                    };
+
+                    if let Some((target, is_wiki)) = pending {
+                        let resolution = lookup(&target);
+                        match resolution {
+                            LinkResolution::Resolved(entry) => {
+                                obj.insert(
+                                    "target_page_id".to_string(),
+                                    Value::String(entry.page_id),
+                                );
+                                if !obj.contains_key("target_page_name") {
+                                    obj.insert(
+                                        "target_page_name".to_string(),
+                                        Value::String(entry.page_name),
+                                    );
+                                }
+                                block.props_json = props.to_string();
+                            }
+                            other => {
+                                let label = obj
+                                    .get("target_page_name")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or(&target);
+                                let fallback_text = pending_raw.unwrap_or_else(|| {
+                                    if is_wiki {
+                                        format_wikilink_literal(&target, label)
+                                    } else {
+                                        format!("[{label}]({target})")
+                                    }
+                                });
+                                push_link_warning(warnings, source_path, &fallback_text, &other);
+                                block.block_type = "paragraph".to_string();
+                                block.props_json = "{}".to_string();
+                                block.content_json =
+                                    json!([{ "type": "text", "text": fallback_text }]).to_string();
+                                block.plain_text = Some(fallback_text);
+                                continue;
                             }
                         }
+                    } else {
+                        block.props_json = props.to_string();
                     }
-                    block.props_json = props.to_string();
                 }
             }
         }
@@ -722,33 +945,112 @@ pub(crate) fn rewrite_internal_links(
             || block.content_json.contains("nb-wikilink://")
         {
             if let Ok(mut val) = serde_json::from_str::<Value>(&block.content_json) {
-                rewrite_links_in_json(&mut val, &lookup_target);
+                let mut text_changed = false;
+                rewrite_links_in_json(
+                    &mut val,
+                    source_path,
+                    lookup,
+                    warnings,
+                    &mut text_changed,
+                );
                 block.content_json = val.to_string();
+                if text_changed {
+                    block.plain_text = Some(extract_plain_text(
+                        &block.block_type,
+                        &block.props_json,
+                        &block.content_json,
+                    ));
+                }
             }
         }
     }
 }
 
-fn rewrite_links_in_json(val: &mut Value, lookup: &dyn Fn(&str) -> Option<(String, String)>) {
+fn rewrite_links_in_json(
+    val: &mut Value,
+    source_path: &str,
+    lookup: &dyn Fn(&str) -> LinkResolution,
+    warnings: &mut Vec<String>,
+    text_changed: &mut bool,
+) {
     match val {
         Value::Array(arr) => {
             for item in arr {
-                rewrite_links_in_json(item, lookup);
+                rewrite_links_in_json(item, source_path, lookup, warnings, text_changed);
             }
         }
         Value::Object(map) => {
-            if let Some(Value::String(href)) = map.get_mut("href") {
-                if let Some(raw) = href
-                    .strip_prefix("nb-mdlink://")
-                    .or_else(|| href.strip_prefix("nb-wikilink://"))
-                {
-                    if let Some((pid, _)) = lookup(raw) {
-                        *href = format!("nb-page://{pid}");
+            let current_text = map
+                .get("text")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let mut replacement_text: Option<String> = None;
+            let mut drop_empty_marks = false;
+
+            if let Some(Value::Array(marks)) = map.get_mut("marks") {
+                marks.retain_mut(|m| {
+                    let is_link = m.get("type").and_then(Value::as_str) == Some("link");
+                    if !is_link {
+                        return true;
                     }
-                }
+                    let Some(href) = m
+                        .get("attrs")
+                        .and_then(|a| a.get("href"))
+                        .and_then(Value::as_str)
+                        .map(String::from)
+                    else {
+                        return true;
+                    };
+
+                    let (raw_target, is_wiki) = if let Some(raw) = href.strip_prefix("nb-wikilink://") {
+                        (raw, true)
+                    } else if let Some(raw) = href.strip_prefix("nb-mdlink://") {
+                        (raw, false)
+                    } else {
+                        return true;
+                    };
+
+                    match lookup(raw_target) {
+                        LinkResolution::Resolved(entry) => {
+                            if let Some(attrs) = m.get_mut("attrs").and_then(Value::as_object_mut) {
+                                attrs.insert(
+                                    "href".to_string(),
+                                    Value::String(format!("nb-page://{}", entry.page_id)),
+                                );
+                            }
+                            true
+                        }
+                        other => {
+                            if is_wiki {
+                                let literal = format_wikilink_literal(raw_target, &current_text);
+                                push_link_warning(warnings, source_path, &literal, &other);
+                                replacement_text = Some(literal);
+                            } else {
+                                let display = if current_text.is_empty() {
+                                    raw_target.to_string()
+                                } else {
+                                    format!("[{current_text}]({raw_target})")
+                                };
+                                push_link_warning(warnings, source_path, &display, &other);
+                            }
+                            false
+                        }
+                    }
+                });
+                drop_empty_marks = marks.is_empty();
             }
+
+            if drop_empty_marks {
+                map.remove("marks");
+            }
+            if let Some(new_text) = replacement_text {
+                map.insert("text".to_string(), Value::String(new_text));
+                *text_changed = true;
+            }
+
             for (_, v) in map.iter_mut() {
-                rewrite_links_in_json(v, lookup);
+                rewrite_links_in_json(v, source_path, lookup, warnings, text_changed);
             }
         }
         _ => {}

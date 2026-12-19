@@ -65,6 +65,7 @@ nb block delete <block_id> --expected-version <N> --json
 ```
 
 常用块类型：`paragraph`、`heading`、`toggle_heading`、`toggle`、`bullet_list`、`ordered_list`、`quote`、`callout`、`divider`、`code_block`、`math_block`、`table`、`image`、`subpage_link`、`toc`、`html_embed`。
+- 注意：已有子块的容器（`toggle`、`toggle_heading`、`callout`、`quote`）禁止通过 `nb block update --type` 降级为非容器块；`table` 块不支持 `--text`，须传合法 TipTap `tableRow` 的 `--content-json`、`props_json.table_data` 或通过 `nb page create --markdown` 导入。
 
 ## 5. 响应式 HTML 挂载块闭环
 
@@ -119,9 +120,11 @@ nb block delete <block_id> --expected-version <N> --json
 - **导出与导入**：
   ```bash
   nb export nb <dest.nb> [--root <target>] [--no-children] --json
-  nb export md <dest_dir> [--root <target>] [--no-children] --json
+  nb export md <dest_dir> [--root <target>] [--no-children] [--filename <name>] [--overwrite] --json
   nb export html <dest.html> [--root <target>] [--no-children] [--theme light|dark] --json
   nb import notion <zip_or_dir> [--group "<分组>"] [--parent <target>] --json
   nb import obsidian <vault_dir> [--group "<分组>"] [--parent <target>] --json
   nb import nb <other.nb> [--group "<分组>"] [--parent <target>] --json
   ```
+  - `--no-children` 必须搭配非空 `--root` 使用；`nb export md` 遇到目标目录已有同名文件时默认返回 `FILE_CONFLICT` 且不改写目录，确认覆盖时显式传 `--overwrite`；单页 Markdown 导出（`--root <target> --no-children`）可用 `--filename <name>` 自定义导出文件名。
+  - `nb html template --out` 与各类导出命令均禁止覆盖当前 `.nb` 数据库、其 `-wal`/`-shm`/`-journal` 伴随文件、`config.json` 或已有目录。

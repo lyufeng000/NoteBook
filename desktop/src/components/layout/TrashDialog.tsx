@@ -18,6 +18,8 @@ export interface TrashDialogProps {
   onOpenChange: (open: boolean) => void
   onChanged: () => Promise<void>
   onNotify: (msg: string, variant?: 'info' | 'success' | 'warning' | 'error') => void
+  /** Flush pending editor edits before emptying trash + running asset GC; false aborts. */
+  beforeAction?: () => Promise<boolean>
 }
 
 export function TrashDialog({
@@ -27,6 +29,7 @@ export function TrashDialog({
   onOpenChange,
   onChanged,
   onNotify,
+  beforeAction,
 }: TrashDialogProps) {
   const [items, setItems] = useState<TrashItem[]>([])
   const [loading, setLoading] = useState(false)
@@ -109,12 +112,23 @@ export function TrashDialog({
 
   const handleEmptyTrash = async () => {
     try {
+      if (beforeAction) {
+        const flushed = await beforeAction().catch(() => false)
+        if (!flushed) {
+          const msg = '当前页面保存失败或存在版本冲突，已取消清空回收站，以免刚粘贴的附件被误清理'
+          onNotify(msg, 'error')
+          throw new Error(msg)
+        }
+      }
       const res = await notebookApi.emptyTrash()
       await load()
       await onChanged()
       onNotify(`已清空回收站（清理 ${res.purged_count} 项并整理孤立附件空间）`, 'success')
     } catch (err) {
-      onNotify(`清空回收站失败：${String(err)}`, 'error')
+      const msg = err instanceof Error ? err.message : String(err)
+      if (!msg.includes('已取消清空回收站')) {
+        onNotify(`清空回收站失败：${msg}`, 'error')
+      }
       throw err
     }
   }

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { Node, mergeAttributes } from '@tiptap/core'
 import { NodeViewWrapper, ReactNodeViewRenderer, type NodeViewProps } from '@tiptap/react'
 import { Image as ImageIcon, Trash2, Upload } from 'lucide-react'
@@ -34,6 +34,10 @@ function ImageBlockNodeView({ node, updateAttributes, editor, selected, deleteNo
   const [uploading, setUploading] = useState(false)
   const [imgError, setImgError] = useState(false)
   const [captionDraft, setCaptionDraft] = useState(caption)
+  const captionDraftRef = useRef(captionDraft)
+  captionDraftRef.current = captionDraft
+  const captionRef = useRef(caption)
+  captionRef.current = caption
   const [hovered, setHovered] = useState(false)
   const glassEnabled = ctx.config.appearance.liquid_glass_enabled
 
@@ -44,6 +48,21 @@ function ImageBlockNodeView({ node, updateAttributes, editor, selected, deleteNo
   useEffect(() => {
     setCaptionDraft(caption)
   }, [caption])
+
+  const flushCaptionDraft = useCallback((): boolean => {
+    if (!editor.isEditable || editor.isDestroyed) return false
+    if (captionDraftRef.current === captionRef.current) return false
+    updateAttributes({ caption: captionDraftRef.current })
+    return true
+  }, [editor, updateAttributes])
+
+  const hasPendingCaptionDraft = useCallback((): boolean => {
+    return captionDraftRef.current !== captionRef.current
+  }, [])
+
+  useEffect(() => {
+    return ctx.registerDraftFlusher(flushCaptionDraft, hasPendingCaptionDraft)
+  }, [ctx.registerDraftFlusher, flushCaptionDraft, hasPendingCaptionDraft])
 
   useEffect(() => () => dragCleanupRef.current?.(), [])
 
@@ -251,6 +270,14 @@ function ImageBlockNodeView({ node, updateAttributes, editor, selected, deleteNo
             onKeyDown={(e) => {
               e.stopPropagation()
               if (e.nativeEvent.isComposing || e.keyCode === 229) return
+              if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
+                e.preventDefault()
+                if (editor.isEditable && captionDraft !== caption) {
+                  updateAttributes({ caption: captionDraft })
+                }
+                ctx.triggerSave()
+                return
+              }
               if (e.key === 'Enter') {
                 e.preventDefault()
                 if (editor.isEditable && captionDraft !== caption) {

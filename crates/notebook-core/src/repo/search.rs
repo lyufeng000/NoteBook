@@ -355,6 +355,7 @@ pub fn search_in_page(
         });
     }
 
+    const IN_PAGE_SNIPPET_RADIUS: usize = 48;
     let mut matches = Vec::new();
 
     for b in &all_blocks {
@@ -369,7 +370,9 @@ pub fn search_in_page(
             continue;
         }
 
-        // Compute ancestor chain & collapsed status lazily only when a block matches.
+        // Lazily computed once per matching block in O(N) time so UTF-16 offset lookup per
+        // match is O(1) instead of O(N^2), and full `plain_text` is never cloned per match.
+        let mut utf16_prefix: Option<Vec<usize>> = None;
         let mut ancestors_cache: Option<(Vec<String>, bool)> = None;
         let mut idx = 0_usize;
         let mut match_in_block = 0_usize;
@@ -377,6 +380,19 @@ pub fn search_in_page(
             if let Some((orig_start, orig_end)) =
                 aligned_casefold_match(&folded_hay, idx, &needle_chars)
             {
+                let prefix = utf16_prefix.get_or_insert_with(|| {
+                    let mut out = Vec::with_capacity(orig_chars.len() + 1);
+                    let mut acc = 0_usize;
+                    out.push(0);
+                    for &ch in &orig_chars {
+                        acc += ch.len_utf16();
+                        out.push(acc);
+                    }
+                    out
+                });
+                let utf16_start = prefix[orig_start];
+                let utf16_end = prefix[orig_end];
+
                 let (ancestors, inside_collapsed) = ancestors_cache.get_or_insert_with(|| {
                     let mut ancs = Vec::new();
                     let mut any_collapsed = false;
@@ -400,9 +416,9 @@ pub fn search_in_page(
                     (ancs, any_collapsed)
                 });
 
-                let snip_start = orig_start.saturating_sub(24);
-                let snip_end = (orig_end + 24).min(orig_chars.len());
-                let mut snippet = String::new();
+                let snip_start = orig_start.saturating_sub(IN_PAGE_SNIPPET_RADIUS);
+                let snip_end = (orig_end + IN_PAGE_SNIPPET_RADIUS).min(orig_chars.len());
+                let mut snippet = String::with_capacity((snip_end - snip_start) * 2 + 6);
                 if snip_start > 0 {
                     snippet.push_str("...");
                 }
@@ -416,10 +432,11 @@ pub fn search_in_page(
                 matches.push(InPageMatch {
                     block_id: b.id.clone(),
                     block_type: b.block_type.clone(),
-                    plain_text: b.plain_text.clone(),
                     match_index_in_block: match_in_block,
                     char_start: orig_start,
                     char_end: orig_end,
+                    utf16_start,
+                    utf16_end,
                     snippet,
                     ancestor_block_ids: ancestors.clone(),
                     inside_collapsed: *inside_collapsed,

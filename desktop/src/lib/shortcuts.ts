@@ -51,6 +51,7 @@ export function isFunctionKey(key: string): boolean {
 }
 
 const RESERVED_SHORTCUTS = new Set([
+  'Mod+S',
   'Mod+C',
   'Mod+V',
   'Mod+X',

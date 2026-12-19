@@ -286,6 +286,7 @@ export function SettingsDialog({
       open={open}
       onOpenChange={onOpenChange}
       glassEnabled={glassEnabled}
+      dismissible={!updateInstalling}
       title="偏好设置"
       description="配置实时写入同目录 data/config.json；底层维护参数可通过 nb config 调整。"
       maxWidthClass="w-[min(46rem,calc(100vw-2rem))]"
@@ -295,6 +296,7 @@ export function SettingsDialog({
           material="tinted"
           size="sm"
           pull={true}
+          disabled={updateInstalling}
           onClick={() => onOpenChange(false)}
           className="bg-white text-neutral-900 dark:bg-neutral-800 dark:text-neutral-100"
         >
@@ -834,6 +836,8 @@ function formatUpdateStage(progress: UpdateProgressEvent | null): string {
       return '正在校验更新包…'
     case 'downloading':
       return '正在下载新版本安装包…'
+    case 'ready':
+      return '更新包下载完成，正在准备安装…'
     case 'installing':
       return '正在落盘数据库并安装更新…'
     case 'restarting':

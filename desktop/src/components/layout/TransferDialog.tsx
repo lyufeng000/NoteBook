@@ -24,6 +24,7 @@ import {
 
 export interface TransferDialogProps {
   open: boolean
+  initialTab?: 'export' | 'import'
   glassEnabled: boolean
   activePage: Page | null
   pages: Page[]
@@ -33,6 +34,11 @@ export interface TransferDialogProps {
   onNotify: (msg: string, variant?: 'info' | 'success' | 'warning' | 'error') => void
   /** Flush pending editor edits before exporting; false aborts the action. */
   beforeAction?: () => Promise<boolean>
+}
+
+interface PendingOverwriteState {
+  req: ExportRequest
+  conflicts: string[]
 }
 
 type ExportScope = 'page' | 'subtree' | 'all'
@@ -118,6 +124,7 @@ function sanitizeFilename(name: string, fallback: string): string {
 
 export function TransferDialog({
   open,
+  initialTab = 'export',
   glassEnabled,
   activePage,
   pages,
@@ -127,7 +134,7 @@ export function TransferDialog({
   onNotify,
   beforeAction,
 }: TransferDialogProps) {
-  const [tab, setTab] = useState<'export' | 'import'>('export')
+  const [tab, setTab] = useState<'export' | 'import'>(initialTab)
   const [busy, setBusy] = useState(false)
   const [exportScope, setExportScope] = useState<ExportScope>('page')
   const [selectedPageId, setSelectedPageId] = useState<string>('')
@@ -135,6 +142,7 @@ export function TransferDialog({
   const [targetGroupId, setTargetGroupId] = useState<string>(groups[0]?.id ?? '')
   const [importUnderActive, setImportUnderActive] = useState(false)
   const [lastResult, setLastResult] = useState<TransferResult | null>(null)
+  const [pendingOverwrite, setPendingOverwrite] = useState<PendingOverwriteState | null>(null)
   const wasOpenRef = useRef(false)
 
   const pageOptions = useMemo(() => buildExportPageOptions(pages, groups), [pages, groups])
@@ -142,38 +150,45 @@ export function TransferDialog({
     () => pageOptions.map((o) => ({ value: o.value, label: o.label })),
     [pageOptions]
   )
-  const selectedPage = useMemo(() => {
-    if (!selectedPageId) return activePage
-    return pageOptions.find((o) => o.value === selectedPageId)?.page ?? (activePage?.id === selectedPageId ? activePage : null)
-  }, [selectedPageId, pageOptions, activePage])
+  const selectedPageOption = useMemo(
+    () => pageOptions.find((o) => o.value === selectedPageId) ?? null,
+    [pageOptions, selectedPageId]
+  )
+  const selectedPage = selectedPageOption?.page ?? null
+  const selectedPageMissing =
+    exportScope !== 'all' && (!selectedPageId || !selectedPageOption)
+
+  const previewBaseName = useMemo(
+    () =>
+      sanitizeFilename(
+        exportPrefix.trim() || (exportScope === 'all' ? 'notebook' : selectedPage?.name || 'notebook'),
+        'notebook'
+      ),
+    [exportPrefix, exportScope, selectedPage?.name]
+  )
 
   useEffect(() => {
     const justOpened = open && !wasOpenRef.current
     wasOpenRef.current = open
-    if (!open) return
+    if (!open) {
+      setPendingOverwrite(null)
+      return
+    }
 
     if (justOpened) {
+      setTab(initialTab ?? 'export')
       setLastResult(null)
+      setPendingOverwrite(null)
       setExportPrefix('')
-      const defaultPageId = activePage?.id ?? pageOptions[0]?.value ?? ''
+      const activeExists = activePage && pageOptions.some((o) => o.value === activePage.id)
+      const defaultPageId = activeExists ? activePage.id : (pageOptions[0]?.value ?? '')
       setSelectedPageId(defaultPageId)
       setExportScope(defaultPageId ? 'page' : 'all')
     }
     if (groups.length > 0 && !groups.some((g) => g.id === targetGroupId)) {
       setTargetGroupId(activePage?.group_id ?? groups[0].id)
     }
-  }, [open, groups, targetGroupId, activePage?.id, activePage?.group_id, pageOptions])
-
-  useEffect(() => {
-    if (pageOptions.length === 0) {
-      if (selectedPageId !== '') setSelectedPageId('')
-      if (exportScope !== 'all') setExportScope('all')
-      return
-    }
-    if (!pageOptions.some((o) => o.value === selectedPageId)) {
-      setSelectedPageId(activePage?.id ?? pageOptions[0].value)
-    }
-  }, [pageOptions, selectedPageId, activePage?.id, exportScope])
+  }, [open, initialTab, groups, targetGroupId, activePage?.id, activePage?.group_id, pageOptions])
 
   const groupSelectOptions = useMemo(
     () => groups.map((g) => ({ value: g.id, label: g.name })),
@@ -183,6 +198,8 @@ export function TransferDialog({
   const runExport = async (kind: 'nb' | 'markdown' | 'html') => {
     setBusy(true)
     setLastResult(null)
+    setPendingOverwrite(null)
+    let pendingReq: ExportRequest | null = null
     try {
       if (beforeAction) {
         const saved = await beforeAction().catch(() => false)
@@ -191,8 +208,8 @@ export function TransferDialog({
       const isAll = exportScope === 'all'
       const includeChildren = exportScope === 'subtree'
       const targetPage = isAll ? null : selectedPage
-      if (!isAll && !targetPage) {
-        throw new Error('请先选择要导出的笔记页')
+      if (!isAll && (!targetPage || selectedPageMissing)) {
+        throw new Error('当前选中的目标笔记页已不存在，请重新选择或切换导出范围')
       }
       const format: ExportRequest['format'] =
         kind === 'nb' ? (isAll ? 'nb_full' : 'nb_subtree') : kind
@@ -257,20 +274,75 @@ export function TransferDialog({
         }
       }
 
-      const res = await notebookApi.exportNotebook({
+      const req: ExportRequest = {
         format,
         root_page_id: rootPageId,
         include_children: isAll ? true : includeChildren,
         output_path: outputPath,
-      })
+        overwrite: false,
+        ...(kind === 'markdown' && exportScope === 'page'
+          ? { single_page_filename: baseName }
+          : {}),
+      }
+      pendingReq = req
+
+      if (kind === 'markdown') {
+        const conflicts = await notebookApi.checkMarkdownExportConflicts(req)
+        if (conflicts.length > 0) {
+          setPendingOverwrite({ req, conflicts })
+          onNotify(`目标目录存在 ${conflicts.length} 个同名文件，请确认是否覆盖导出`, 'warning')
+          return { __nbCancelled: true } as unknown as void
+        }
+      }
+
+      const res = await notebookApi.exportNotebook(req)
+      if (kind === 'markdown' && !res.ok && res.message.includes('[FILE_CONFLICT]')) {
+        const lateConflicts = await notebookApi.checkMarkdownExportConflicts(req).catch(() => [])
+        setPendingOverwrite({
+          req,
+          conflicts: lateConflicts.length > 0 ? lateConflicts : [res.message],
+        })
+        onNotify('目标目录存在同名文件，请确认是否覆盖导出', 'warning')
+        return { __nbCancelled: true } as unknown as void
+      }
       setLastResult(res)
       onNotify(res.message, res.ok ? 'success' : 'error')
       if (!res.ok) throw new Error(res.message)
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err)
+      if (kind === 'markdown' && pendingReq && msg.includes('[FILE_CONFLICT]')) {
+        const lateConflicts = await notebookApi
+          .checkMarkdownExportConflicts(pendingReq)
+          .catch(() => [])
+        setPendingOverwrite({
+          req: pendingReq,
+          conflicts: lateConflicts.length > 0 ? lateConflicts : [msg],
+        })
+        onNotify('目标目录存在同名文件，请确认是否覆盖导出', 'warning')
+        return { __nbCancelled: true } as unknown as void
+      }
       setLastResult({ ok: false, message: msg })
       onNotify(msg, 'error')
       throw err
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const handleConfirmOverwrite = async () => {
+    if (!pendingOverwrite || busy) return
+    const reqToRun: ExportRequest = { ...pendingOverwrite.req, overwrite: true }
+    setBusy(true)
+    setLastResult(null)
+    try {
+      const res = await notebookApi.exportNotebook(reqToRun)
+      setPendingOverwrite(null)
+      setLastResult(res)
+      onNotify(res.message, res.ok ? 'success' : 'error')
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      setLastResult({ ok: false, message: msg })
+      onNotify(msg, 'error')
     } finally {
       setBusy(false)
     }
@@ -365,6 +437,7 @@ export function TransferDialog({
           onValueChange={(next) => {
             setTab(next)
             setLastResult(null)
+            setPendingOverwrite(null)
           }}
           options={[
             { value: 'export', label: '导出备份与分享', icon: <Download className="size-3.5" /> },
@@ -376,28 +449,98 @@ export function TransferDialog({
       {lastResult && (
         <div
           className={cn(
-            'mb-3.5 flex items-start gap-2 rounded-2xl border px-3.5 py-2.5 text-xs',
+            'mb-3.5 flex flex-col gap-2 rounded-2xl border px-3.5 py-2.5 text-xs',
             lastResult.ok
               ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
               : 'border-red-500/30 bg-red-500/10 text-[var(--nb-danger)]'
           )}
         >
-          {lastResult.ok ? (
-            <CheckCircle2 className="mt-0.5 size-4 shrink-0" />
-          ) : (
-            <AlertCircle className="mt-0.5 size-4 shrink-0" />
-          )}
-          <div className="min-w-0 flex-1 break-all">
-            <div>{lastResult.message}</div>
-            {lastResult.output_path && (
-              <div className="mt-1 font-mono text-[11px] opacity-80">{lastResult.output_path}</div>
+          <div className="flex items-start gap-2">
+            {lastResult.ok ? (
+              <CheckCircle2 className="mt-0.5 size-4 shrink-0" />
+            ) : (
+              <AlertCircle className="mt-0.5 size-4 shrink-0" />
             )}
+            <div className="min-w-0 flex-1 break-all">
+              <div>{lastResult.message}</div>
+              {lastResult.output_path && (
+                <div className="mt-1 font-mono text-[11px] opacity-80">{lastResult.output_path}</div>
+              )}
+            </div>
           </div>
+          {lastResult.warnings && lastResult.warnings.length > 0 && (
+            <details
+              open={lastResult.warnings.length <= 5}
+              className="rounded-xl border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-[11.5px] text-amber-800 dark:text-amber-300"
+            >
+              <summary className="cursor-pointer font-medium select-none">
+                导入/导出警告（共 {lastResult.warnings.length} 条，点击展开或收起）
+              </summary>
+              <ul className="nb-scroll mt-1.5 max-h-36 list-disc space-y-1 overflow-y-auto pl-4 break-words">
+                {lastResult.warnings.map((warning, idx) => (
+                  <li key={`${idx}-${warning.slice(0, 24)}`}>{warning}</li>
+                ))}
+              </ul>
+            </details>
+          )}
         </div>
       )}
 
       {tab === 'export' ? (
         <div className="space-y-3">
+          {pendingOverwrite && (
+            <div
+              role="alert"
+              className="space-y-2.5 rounded-2xl border border-amber-500/35 bg-amber-500/10 p-3.5 text-xs text-amber-900 dark:text-amber-200"
+            >
+              <div className="flex items-start gap-2">
+                <AlertCircle className="mt-0.5 size-4 shrink-0 text-amber-600 dark:text-amber-400" />
+                <div className="min-w-0 flex-1">
+                  <div className="font-semibold">
+                    目标目录已存在 {pendingOverwrite.conflicts.length} 个同名文件，是否覆盖导出？
+                  </div>
+                  <p className="mt-0.5 text-[11.5px] opacity-85">
+                    取消不会修改目标目录中的任何文件；确认覆盖将直接替换以下同名文件：
+                  </p>
+                </div>
+              </div>
+              <ul className="space-y-1 rounded-xl border border-amber-500/20 bg-white/70 px-3 py-2 font-mono text-[11px] text-[var(--nb-text)] dark:bg-black/25">
+                {pendingOverwrite.conflicts.slice(0, 8).map((file, idx) => (
+                  <li key={`${idx}-${file}`} className="truncate" title={file}>
+                    {file}
+                  </li>
+                ))}
+                {pendingOverwrite.conflicts.length > 8 && (
+                  <li className="font-sans text-[11px] text-[var(--nb-muted)]">
+                    … 以及其余 {pendingOverwrite.conflicts.length - 8} 个文件（共{' '}
+                    {pendingOverwrite.conflicts.length} 个）
+                  </li>
+                )}
+              </ul>
+              <div className="flex flex-wrap items-center justify-end gap-2">
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => {
+                    setPendingOverwrite(null)
+                    onNotify('已取消覆盖导出，未修改目标目录任何文件', 'info')
+                  }}
+                  className="h-8 cursor-pointer rounded-full border border-[var(--nb-border)] bg-[var(--nb-bg)] px-3.5 text-xs font-medium text-[var(--nb-text)] hover:bg-[var(--nb-surface-hover)] disabled:opacity-50"
+                >
+                  拒绝覆盖（取消）
+                </button>
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => void handleConfirmOverwrite()}
+                  className="h-8 cursor-pointer rounded-full bg-amber-600 px-3.5 text-xs font-semibold text-white hover:brightness-110 disabled:opacity-50"
+                >
+                  {busy ? '覆盖导出中…' : '确认覆盖导出'}
+                </button>
+              </div>
+            </div>
+          )}
+
           <div className="space-y-2.5 rounded-2xl border border-black/8 bg-[#f5f7fb] p-3.5 text-xs dark:border-white/10 dark:bg-[#1e222b]">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <span className="font-medium text-[var(--nb-text)]">导出范围</span>
@@ -407,8 +550,12 @@ export function TransferDialog({
                 size="sm"
                 value={exportScope}
                 onValueChange={(v) => {
+                  setPendingOverwrite(null)
                   if (v !== 'all' && pageOptions.length === 0) return
                   setExportScope(v)
+                  if (v !== 'all' && !selectedPageId && pageOptions[0]) {
+                    setSelectedPageId(pageOptions[0].value)
+                  }
                 }}
                 options={[
                   { value: 'page', label: '仅单页' },
@@ -422,28 +569,54 @@ export function TransferDialog({
               <AdaptiveGlassSelect
                 glassEnabled={glassEnabled}
                 label="目标笔记页"
-                value={selectedPageId || pageSelectOptions[0]?.value}
-                onValueChange={(v) => v && setSelectedPageId(v)}
+                placeholder="请选择目标笔记页"
+                value={selectedPageOption ? selectedPageId : ''}
+                onValueChange={(v) => {
+                  if (v) {
+                    setSelectedPageId(v)
+                    setPendingOverwrite(null)
+                  }
+                }}
                 options={pageSelectOptions}
                 className="w-full"
               />
             )}
+
+            {selectedPageMissing && (
+              <div
+                role="alert"
+                className="flex items-center gap-2 rounded-xl border border-amber-500/35 bg-amber-500/12 px-3 py-2 text-[11.5px] font-medium text-amber-800 dark:text-amber-300"
+              >
+                <AlertCircle className="size-3.5 shrink-0" />
+                <span>当前选中的目标笔记页已不存在，请重新选择或切换导出范围</span>
+              </div>
+            )}
           </div>
 
           {/* Official Liquid GlassInput for optional export file prefix */}
-          <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-black/8 bg-[#f5f7fb] px-3.5 py-2.5 dark:border-white/10 dark:bg-[#1e222b]">
-            <span className="text-xs font-medium text-[var(--nb-text)]">默认导出文件名</span>
-            <AdaptiveGlassInput
-              glassEnabled={glassEnabled}
-              material="tinted"
-              size="sm"
-              clearable
-              clearLabel="清空文件名"
-              value={exportPrefix}
-              onValueChange={(val) => setExportPrefix(val)}
-              placeholder={exportScope === 'all' ? 'notebook' : selectedPage?.name || 'notebook'}
-              className="w-60 bg-white text-neutral-900 dark:bg-neutral-800 dark:text-neutral-100"
-            />
+          <div className="space-y-1.5 rounded-2xl border border-black/8 bg-[#f5f7fb] px-3.5 py-2.5 dark:border-white/10 dark:bg-[#1e222b]">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <span className="text-xs font-medium text-[var(--nb-text)]">默认导出文件名</span>
+              <AdaptiveGlassInput
+                glassEnabled={glassEnabled}
+                material="tinted"
+                size="sm"
+                clearable
+                clearLabel="清空文件名"
+                value={exportPrefix}
+                onValueChange={(val) => {
+                  setExportPrefix(val)
+                  setPendingOverwrite(null)
+                }}
+                placeholder={exportScope === 'all' ? 'notebook' : selectedPage?.name || 'notebook'}
+                className="w-60 bg-white text-neutral-900 dark:bg-neutral-800 dark:text-neutral-100"
+              />
+            </div>
+            <p className="text-[11px] text-[var(--nb-muted)]">
+              {exportScope === 'page'
+                ? `单页 HTML / 单页 Markdown（${previewBaseName}.md）/ .nb 文件将使用此名称`
+                : '单页 HTML / 单页 Markdown / .nb 文件将使用此名称（子树与整库 Markdown 目录按页面层级命名）'}
+            </p>
           </div>
 
           <div className="grid gap-2.5">
@@ -469,7 +642,7 @@ export function TransferDialog({
                     ? '导出子树 HTML'
                     : '导出单页 HTML'
               }
-              disabled={busy || (exportScope !== 'all' && !selectedPage)}
+              disabled={busy || Boolean(pendingOverwrite) || selectedPageMissing || (exportScope !== 'all' && !selectedPage)}
               onAction={() => runExport('html')}
             />
             <TransferActionRow
@@ -484,7 +657,7 @@ export function TransferDialog({
                       ? `选择目标文件夹，导出「${selectedPage.name}」及其子页面的层级 Markdown 与 assets/ 目录。`
                       : '请先选择一篇笔记页'
                     : selectedPage
-                      ? `选择目标文件夹，仅导出「${selectedPage.name}.md」及该页引用的 assets/ 图片。`
+                      ? `选择目标文件夹，仅导出「${previewBaseName}.md」（含附件时同目录导出 assets/）。`
                       : '请先选择一篇笔记页'
               }
               actionLabel={
@@ -494,7 +667,7 @@ export function TransferDialog({
                     ? '导出子树 MD'
                     : '导出单页 MD'
               }
-              disabled={busy || (exportScope !== 'all' && !selectedPage)}
+              disabled={busy || Boolean(pendingOverwrite) || selectedPageMissing || (exportScope !== 'all' && !selectedPage)}
               onAction={() => runExport('markdown')}
             />
             <TransferActionRow
@@ -525,7 +698,7 @@ export function TransferDialog({
                     ? '导出子树 .nb'
                     : '导出单页 .nb'
               }
-              disabled={busy || (exportScope !== 'all' && !selectedPage)}
+              disabled={busy || Boolean(pendingOverwrite) || selectedPageMissing || (exportScope !== 'all' && !selectedPage)}
               onAction={() => runExport('nb')}
             />
           </div>

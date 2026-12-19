@@ -152,6 +152,15 @@ pub(crate) fn compute_page_path_segments(
     segs
 }
 
+fn looks_like_page_id(s: &str) -> bool {
+    match s.strip_prefix("pg_") {
+        Some(rest) => {
+            rest.len() >= 6 && rest.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        }
+        None => false,
+    }
+}
+
 /// Dual-identifier page resolver supporting:
 /// 1. Exact immutable short `id` match (e.g. `pg_k9x2m4q1`).
 /// 2. Hierarchy path disambiguation (`父页面/子页面` or `分组名/父页面/子页面`, exact or suffix).
@@ -173,23 +182,35 @@ pub fn resolve_page(
 
     // 1. Exact immutable ID match first.
     if let Ok(page) = get_page_by_id(conn, trimmed) {
-        if include_deleted || page.deleted_at.is_none() {
-            // Also verify owning group is not deleted when include_deleted is false.
-            if include_deleted {
-                return Ok(page);
-            }
-            let group_deleted: Option<i64> = conn
-                .query_row(
-                    "SELECT deleted_at FROM groups WHERE id = ?1",
-                    [&page.group_id],
-                    |row| row.get(0),
-                )
-                .optional()?
-                .flatten();
-            if group_deleted.is_none() {
-                return Ok(page);
-            }
+        if include_deleted {
+            return Ok(page);
         }
+        if page.deleted_at.is_some() {
+            return Err(CoreError::PageNotFound {
+                query: identifier.to_string(),
+            });
+        }
+        let group_deleted: Option<i64> = conn
+            .query_row(
+                "SELECT deleted_at FROM groups WHERE id = ?1",
+                [&page.group_id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .flatten();
+        if group_deleted.is_some() {
+            return Err(CoreError::PageNotFound {
+                query: identifier.to_string(),
+            });
+        }
+        return Ok(page);
+    }
+
+    // Never fall through to title lookup when the query is shaped like an immutable page ID.
+    if looks_like_page_id(trimmed) {
+        return Err(CoreError::PageNotFound {
+            query: identifier.to_string(),
+        });
     }
 
     let all_pages = list_pages(conn, include_deleted)?;

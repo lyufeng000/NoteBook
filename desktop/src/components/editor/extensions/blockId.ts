@@ -60,7 +60,10 @@ export const BlockIdExtension = Extension.create({
           const protectedOwners = new Map<string, number>()
           newState.doc.descendants((node, pos) => {
             if (
-              (node.type.name === 'toggleHeading' || node.type.name === 'toggleBlock') &&
+              (node.type.name === 'toggleHeading' ||
+                node.type.name === 'toggleBlock' ||
+                node.type.name === 'callout' ||
+                node.type.name === 'blockquote') &&
               node.attrs.childrenLoaded === false &&
               typeof node.attrs.blockId === 'string' &&
               node.attrs.blockId

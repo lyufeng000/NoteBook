@@ -26,6 +26,7 @@ import { generateShortId } from '@/lib/utils'
 import { useEditorContext } from '../EditorContext'
 import { FloatingGlassSurface } from '../FloatingGlassSurface'
 import { insertToggleAtSelection } from '../extensions/toggleBlocks'
+import { requestOpenSubpagePicker } from '../extensions/subpageLink'
 import { insertPastedBlockNodes } from '../pasteInsertion'
 import { createDefaultHtmlEmbedProps } from '../serializer'
 
@@ -513,18 +514,20 @@ export function SlashCommandMenu({ editor }: SlashCommandMenuProps) {
               return
             } catch (err) {
               ctx.onNotify?.(`创建子页面失败：${err instanceof Error ? err.message : String(err)}`, 'error')
+              return
             }
           }
           if (ed.isDestroyed || pageIdRef.current !== originPageId) return
-          const fallback = ctx.allPages.find((p) => p.id !== ctx.pageId && p.deleted_at === null)
+          const newBlockId = generateShortId('blk')
+          requestOpenSubpagePicker(newBlockId)
           insertBlockJsonSafely(
             ed,
             {
               type: 'subpageLink',
               attrs: {
-                blockId: generateShortId('blk'),
-                targetPageId: fallback?.id ?? '',
-                targetPageName: fallback?.name ?? '选择目标页面',
+                blockId: newBlockId,
+                targetPageId: '',
+                targetPageName: '点击选择关联页面',
               },
             },
             targetPos
@@ -539,13 +542,14 @@ export function SlashCommandMenu({ editor }: SlashCommandMenuProps) {
         keywords: ['link', 'page', 'ref', 'yemian', '页面链接'],
         icon: <Link2 className="h-4 w-4" />,
         action: (ed) => {
-          const target = ctx.allPages.find((p) => p.id !== ctx.pageId && p.deleted_at === null)
+          const newBlockId = generateShortId('blk')
+          requestOpenSubpagePicker(newBlockId)
           insertBlockJsonSafely(ed, {
             type: 'subpageLink',
             attrs: {
-              blockId: generateShortId('blk'),
-              targetPageId: target?.id ?? '',
-              targetPageName: target?.name ?? '点击选择关联页面',
+              blockId: newBlockId,
+              targetPageId: '',
+              targetPageName: '点击选择关联页面',
             },
           })
         },

@@ -3,6 +3,7 @@ pub mod fonts;
 pub mod protocol;
 pub mod watcher;
 
+use std::collections::{HashMap, HashSet};
 #[cfg(any(debug_assertions, test))]
 use std::path::Path;
 use std::path::PathBuf;
@@ -318,6 +319,16 @@ impl CloseState {
     }
 }
 
+/// Maximum age of an uncommitted uploaded asset hash protected from concurrent trash GC.
+const PENDING_ASSET_TTL: Duration = Duration::from_secs(10 * 60);
+
+/// Downloaded and signature-verified update package held between `download_update`
+/// and `apply_downloaded_update` while the renderer flushes final edits.
+pub struct PendingUpdate {
+    pub update: tauri_plugin_updater::Update,
+    pub bytes: Vec<u8>,
+}
+
 /// Shared desktop host state owned by Tauri.
 #[derive(Clone)]
 pub struct AppState {
@@ -326,6 +337,9 @@ pub struct AppState {
     watcher: Arc<Mutex<Option<DbWatcher>>>,
     close: Arc<Mutex<CloseState>>,
     pub update_installing: Arc<AtomicBool>,
+    pub pending_assets: Arc<Mutex<HashMap<String, Instant>>>,
+    pub embed_previews: Arc<protocol::HtmlEmbedPreviewStore>,
+    pub pending_update: Arc<Mutex<Option<PendingUpdate>>>,
     #[cfg(target_os = "windows")]
     window_icons: Arc<Mutex<Option<WindowsWindowIcons>>>,
 }
@@ -338,22 +352,76 @@ impl AppState {
             watcher: Arc::new(Mutex::new(None)),
             close: Arc::new(Mutex::new(CloseState::default())),
             update_installing: Arc::new(AtomicBool::new(false)),
+            pending_assets: Arc::new(Mutex::new(HashMap::new())),
+            embed_previews: Arc::new(protocol::HtmlEmbedPreviewStore::new()),
+            pending_update: Arc::new(Mutex::new(None)),
             #[cfg(target_os = "windows")]
             window_icons: Arc::new(Mutex::new(None)),
         }
     }
 
     #[cfg(test)]
-    fn new(paths: PortablePaths, store: NotebookStore) -> Self {
+    pub(crate) fn new(paths: PortablePaths, store: NotebookStore) -> Self {
         Self {
             paths,
             store: Arc::new(Mutex::new(Some(store))),
             watcher: Arc::new(Mutex::new(None)),
             close: Arc::new(Mutex::new(CloseState::default())),
             update_installing: Arc::new(AtomicBool::new(false)),
+            pending_assets: Arc::new(Mutex::new(HashMap::new())),
+            embed_previews: Arc::new(protocol::HtmlEmbedPreviewStore::new()),
+            pending_update: Arc::new(Mutex::new(None)),
             #[cfg(target_os = "windows")]
             window_icons: Arc::new(Mutex::new(None)),
         }
+    }
+
+    fn record_pending_asset_at(&self, hash: &str, now: Instant) {
+        let normalized = hash.trim().to_ascii_lowercase();
+        if normalized.is_empty() {
+            return;
+        }
+        if let Ok(mut map) = self.pending_assets.lock() {
+            map.retain(|_, ts| now.saturating_duration_since(*ts) < PENDING_ASSET_TTL);
+            map.insert(normalized, now);
+        }
+    }
+
+    /// Protect an uploaded asset hash from concurrent trash GC until blocks referencing it are
+    /// flushed (or for up to 10 minutes).
+    pub fn record_pending_asset(&self, hash: &str) {
+        self.record_pending_asset_at(hash, Instant::now());
+    }
+
+    /// Remove hashes that have been durably persisted into page blocks.
+    pub fn clear_pending_assets_in(&self, hashes: &[String]) {
+        if hashes.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        if let Ok(mut map) = self.pending_assets.lock() {
+            map.retain(|_, ts| now.saturating_duration_since(*ts) < PENDING_ASSET_TTL);
+            for hash in hashes {
+                let normalized = hash.trim().to_ascii_lowercase();
+                if !normalized.is_empty() {
+                    map.remove(&normalized);
+                }
+            }
+        }
+    }
+
+    fn active_pending_assets_at(&self, now: Instant) -> HashSet<String> {
+        if let Ok(mut map) = self.pending_assets.lock() {
+            map.retain(|_, ts| now.saturating_duration_since(*ts) < PENDING_ASSET_TTL);
+            map.keys().cloned().collect()
+        } else {
+            HashSet::new()
+        }
+    }
+
+    /// Return all non-expired pending uploaded asset hashes, purging entries older than 10 minutes.
+    pub fn active_pending_assets(&self) -> HashSet<String> {
+        self.active_pending_assets_at(Instant::now())
     }
 
     /// Record a native close request and decide whether to notify the renderer, coalesce it, or
@@ -581,6 +649,20 @@ fn show_fatal_error(title: &str, message: &str) {
     }
 }
 
+fn is_embed_preview_url(url: &Url) -> bool {
+    if url.scheme().eq_ignore_ascii_case(protocol::EMBED_PROTOCOL) {
+        return true;
+    }
+    if matches!(url.scheme(), "http" | "https") {
+        if let Some(host) = url.host_str() {
+            if host.eq_ignore_ascii_case("nb-embed.localhost") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn is_internal_app_url(url: &Url) -> bool {
     let scheme = url.scheme();
     if matches!(scheme, "tauri" | "nb-asset" | "ipc" | "about" | "blob" | "data") {
@@ -647,6 +729,7 @@ pub fn run() {
 
     let app_state = AppState::new_pending(paths.clone());
     let protocol_store = Arc::clone(&app_state.store);
+    let embed_previews = Arc::clone(&app_state.embed_previews);
     let setup_state = app_state.clone();
     let window_data_dir = webview_cache_dir.clone();
 
@@ -672,6 +755,9 @@ pub fn run() {
                 });
             },
         )
+        .register_uri_scheme_protocol(protocol::EMBED_PROTOCOL, move |_ctx, request| {
+            protocol::handle_embed_request(&embed_previews, request)
+        })
         .setup(move |app| {
             // Open SQLite AFTER single_instance lock succeeds so a second instance exits cleanly
             // without racing on `.nb` / WAL sidecars.
@@ -717,6 +803,10 @@ pub fn run() {
             // Create the main window programmatically so `data_directory(...)` is explicitly
             // pinned to `<base>/cache/webview/` and initial native title bar theme matches config
             // from frame 1 without dark-bar flash (tauri.conf.json keeps `app.windows: []`).
+            //
+            // Explicitly disable Tauri's native OS drag-and-drop handler: on Windows WebView2,
+            // Tauri's default handler replaces `IDropTarget` and intercepts frontend HTML5
+            // drag-and-drop (breaking sidebar page drag-reordering and editor image drop uploads).
             let window_builder = WebviewWindowBuilder::new(
                 app,
                 "main",
@@ -729,8 +819,13 @@ pub fn run() {
             .center()
             .theme(to_tauri_theme(initial_theme))
             .data_directory(window_data_dir.clone())
+            .disable_drag_drop_handler()
             .on_navigation(|url| {
-                if is_internal_app_url(url) {
+                if is_embed_preview_url(url) {
+                    // Never allow top-level navigation to an untrusted `nb-embed` document,
+                    // and never send internal `nb-embed` URLs to the external browser.
+                    false
+                } else if is_internal_app_url(url) {
                     true
                 } else {
                     open_external_url_safely(url);
@@ -738,7 +833,7 @@ pub fn run() {
                 }
             })
             .on_new_window(|url, _features| {
-                if !is_internal_app_url(&url) {
+                if !is_internal_app_url(&url) && !is_embed_preview_url(&url) {
                     open_external_url_safely(&url);
                 }
                 NewWindowResponse::Deny
@@ -838,18 +933,25 @@ pub fn run() {
             commands::get_config,
             commands::reload_config,
             commands::update_config,
+            commands::patch_config,
             commands::reset_config,
             commands::set_window_theme,
             commands::list_system_fonts,
             commands::generate_html_template,
+            commands::register_html_embed_preview,
+            commands::unregister_html_embed_preview,
             commands::pick_file,
             commands::pick_directory,
             commands::pick_save_path,
+            commands::check_markdown_export_conflicts,
             commands::export_notebook,
             commands::import_notebook,
             commands::get_runtime_paths,
             commands::get_app_info,
             commands::check_for_updates,
+            commands::download_update,
+            commands::apply_downloaded_update,
+            commands::cancel_downloaded_update,
             commands::install_update,
             commands::confirm_close,
             commands::cancel_close,
@@ -1207,5 +1309,66 @@ mod tests {
 
         state.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pending_assets_record_clear_and_expire_after_ttl() {
+        let store = NotebookStore::open_in_memory().unwrap();
+        let state = AppState::new(PortablePaths::from_base_dir("."), store);
+        let t0 = Instant::now();
+        let h1 = "ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789";
+        let h2 = "1111111111111111111111111111111111111111111111111111111111111111";
+
+        state.record_pending_asset_at(h1, t0);
+        state.record_pending_asset_at(h2, t0 + Duration::from_secs(60));
+
+        let active = state.active_pending_assets_at(t0 + Duration::from_secs(120));
+        assert!(active.contains(&h1.to_ascii_lowercase()));
+        assert!(active.contains(h2));
+
+        state.clear_pending_assets_in(&[h1.to_string()]);
+        let after_clear = state.active_pending_assets_at(t0 + Duration::from_secs(120));
+        assert!(!after_clear.contains(&h1.to_ascii_lowercase()));
+        assert!(after_clear.contains(h2));
+
+        // After 10 minutes past h2's timestamp, h2 expires automatically.
+        let after_ttl = state.active_pending_assets_at(t0 + Duration::from_secs(60) + PENDING_ASSET_TTL);
+        assert!(after_ttl.is_empty());
+    }
+
+    #[test]
+    fn embed_preview_urls_are_isolated_from_internal_and_external_navigation() {
+        let win_embed = Url::parse("http://nb-embed.localhost/0123456789abcdef0123456789abcdef").unwrap();
+        let unix_embed = Url::parse("nb-embed://localhost/0123456789abcdef0123456789abcdef").unwrap();
+        let external = Url::parse("https://example.com").unwrap();
+        let internal = Url::parse("http://tauri.localhost/index.html").unwrap();
+
+        assert!(is_embed_preview_url(&win_embed));
+        assert!(is_embed_preview_url(&unix_embed));
+        assert!(!is_internal_app_url(&win_embed));
+        assert!(!is_internal_app_url(&unix_embed));
+        assert!(!is_embed_preview_url(&external));
+        assert!(!is_embed_preview_url(&internal));
+        assert!(is_internal_app_url(&internal));
+    }
+
+    #[test]
+    fn tauri_conf_keeps_strict_script_src_and_allows_nb_embed_frames() {
+        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let conf_raw = std::fs::read_to_string(manifest_dir.join("tauri.conf.json"))
+            .expect("tauri.conf.json must be readable");
+        let conf: serde_json::Value =
+            serde_json::from_str(&conf_raw).expect("tauri.conf.json must be valid JSON");
+        let csp = conf["app"]["security"]["csp"]
+            .as_str()
+            .expect("app.security.csp must be configured");
+        assert!(
+            csp.contains("script-src 'self';"),
+            "main window CSP must keep strict script-src 'self': {csp}"
+        );
+        assert!(
+            csp.contains("frame-src 'self' nb-embed: http://nb-embed.localhost data: blob:;"),
+            "main window CSP must permit nb-embed iframe origins: {csp}"
+        );
     }
 }

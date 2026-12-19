@@ -22,7 +22,7 @@ import {
   resolveBlockBgVars,
   resolveReadableAccentHex,
 } from '@/lib/colors'
-import { notebookApi } from '@/lib/ipc'
+import { isTauriEnv, notebookApi } from '@/lib/ipc'
 import { formatShortcutDisplay, matchesShortcut } from '@/lib/shortcuts'
 import {
   DEFAULT_APP_CONFIG,
@@ -41,7 +41,110 @@ import {
   type UpdateCheckResult,
   type UpdateProgressEvent,
 } from '@/lib/types'
-import { cn } from '@/lib/utils'
+import { cn, generateShortId } from '@/lib/utils'
+
+interface RescuedDraft {
+  title: string
+  icon: string | null
+  fullWidth: boolean
+  groupId: string
+  blocks: Block[]
+  deletedAt: number
+}
+
+type ConfigPatch = {
+  appearance?: Partial<AppConfig['appearance']>
+  block_colors?: Partial<AppConfig['block_colors']>
+  editor?: Partial<AppConfig['editor']>
+  shortcuts?: Partial<AppConfig['shortcuts']>
+  advanced?: Partial<AppConfig['advanced']>
+}
+
+const CONFIG_SECTIONS = ['appearance', 'block_colors', 'editor', 'shortcuts', 'advanced'] as const
+
+function diffAppConfig(prev: AppConfig, next: AppConfig): ConfigPatch {
+  const delta: ConfigPatch = {}
+  for (const sec of CONFIG_SECTIONS) {
+    const prevSec = prev[sec] as unknown as Record<string, unknown>
+    const nextSec = next[sec] as unknown as Record<string, unknown>
+    const bucket: Record<string, unknown> = {}
+    for (const key of Object.keys(nextSec)) {
+      if (nextSec[key] !== prevSec[key]) {
+        bucket[key] = nextSec[key]
+      }
+    }
+    if (Object.keys(bucket).length > 0) {
+      delta[sec] = bucket as never
+    }
+  }
+  return delta
+}
+
+function mergeConfigPatch(base: ConfigPatch, incoming: ConfigPatch): ConfigPatch {
+  const out: ConfigPatch = { ...base }
+  for (const sec of CONFIG_SECTIONS) {
+    const inc = incoming[sec]
+    if (!inc || Object.keys(inc).length === 0) continue
+    out[sec] = {
+      ...(out[sec] ?? {}),
+      ...inc,
+    } as never
+  }
+  return out
+}
+
+function isConfigPatchEmpty(patch: ConfigPatch): boolean {
+  return CONFIG_SECTIONS.every((sec) => !patch[sec] || Object.keys(patch[sec]!).length === 0)
+}
+
+function applyConfigPatch(base: AppConfig, patch: ConfigPatch): AppConfig {
+  return {
+    appearance: { ...base.appearance, ...(patch.appearance ?? {}) },
+    block_colors: { ...base.block_colors, ...(patch.block_colors ?? {}) },
+    editor: { ...base.editor, ...(patch.editor ?? {}) },
+    shortcuts: { ...base.shortcuts, ...(patch.shortcuts ?? {}) },
+    advanced: { ...base.advanced, ...(patch.advanced ?? {}) },
+  }
+}
+
+function isVersionConflictError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err)
+  return msg.includes('[VERSION_CONFLICT]') || msg.toLowerCase().includes('version mismatch')
+}
+
+function cloneBlocksForNewPage(blocks: Block[], newPageId: string): Block[] {
+  const idMap = new Map<string, string>()
+  const assignIds = (list: Block[]) => {
+    for (const blk of list) {
+      if (!idMap.has(blk.id)) {
+        idMap.set(blk.id, generateShortId('blk'))
+      }
+      if (blk.children?.length) {
+        assignIds(blk.children)
+      }
+    }
+  }
+  assignIds(blocks)
+
+  const remap = (list: Block[], parentId: string | null): Block[] =>
+    list.map((blk) => {
+      const nextId = idMap.get(blk.id) ?? generateShortId('blk')
+      const nextProps = { ...blk.props }
+      delete nextProps.preserve_unloaded_children
+      const remappedParent =
+        parentId ?? (blk.parent_block_id ? (idMap.get(blk.parent_block_id) ?? null) : null)
+      return {
+        ...blk,
+        id: nextId,
+        page_id: newPageId,
+        parent_block_id: remappedParent,
+        props: nextProps,
+        children: blk.children ? remap(blk.children, nextId) : undefined,
+      }
+    })
+
+  return remap(blocks, null)
+}
 
 interface FallbackToastItem {
   id: string
@@ -52,7 +155,7 @@ interface FallbackToastItem {
 }
 
 const DEFAULT_APP_INFO: AppInfo = {
-  version: '0.1.10',
+  version: '0.1.11',
   update_endpoint:
     'https://github.com/lyufeng000/NoteBook/releases/latest/download/latest.json',
   repo_url: 'https://github.com/lyufeng000/NoteBook',
@@ -265,10 +368,16 @@ export function App() {
   const bootstrapGenerationRef = useRef(0)
   const [loadingPage, setLoadingPage] = useState(false)
   const [savingState, setSavingState] = useState<'idle' | 'saving' | 'saved' | 'error'>('idle')
+  const [saveErrorMessage, setSaveErrorMessage] = useState<string | null>(null)
+  const saveErrorMessageRef = useRef<string | null>(null)
+  saveErrorMessageRef.current = saveErrorMessage
   const [conflictVersion, setConflictVersion] = useState<number | null>(null)
   const conflictVersionRef = useRef<number | null>(null)
   conflictVersionRef.current = conflictVersion
-  const flushPendingTitleRef = useRef<(() => Promise<void>) | null>(null)
+  const [titleResetSeq, setTitleResetSeq] = useState(0)
+  const [rescuedDraft, setRescuedDraft] = useState<RescuedDraft | null>(null)
+  const [savingRescuedDraft, setSavingRescuedDraft] = useState(false)
+  const flushPendingTitleRef = useRef<(() => Promise<boolean>) | null>(null)
   const [viewportWidth, setViewportWidth] = useState<number>(() =>
     typeof window !== 'undefined' ? window.innerWidth : 1280
   )
@@ -281,7 +390,6 @@ export function App() {
   const [tocOpen, setTocOpen] = useState(initialLayout.tocOpen)
   const [tocItems, setTocItems] = useState<TocItem[]>([])
   const [activeTocBlockId, setActiveTocBlockId] = useState<string | null>(null)
-  const [allExpandedHint, setAllExpandedHint] = useState(false)
 
   // Browser-like navigation history
   const [history, setHistory] = useState<string[]>([])
@@ -301,6 +409,7 @@ export function App() {
   const [snapshotsOpen, setSnapshotsOpen] = useState(false)
   const [trashOpen, setTrashOpen] = useState(false)
   const [transferOpen, setTransferOpen] = useState(false)
+  const [transferInitialTab, setTransferInitialTab] = useState<'export' | 'import'>('export')
 
   // Auto-update state
   const [appInfo, setAppInfo] = useState<AppInfo>(DEFAULT_APP_INFO)
@@ -331,24 +440,18 @@ export function App() {
 
   const editorRef = useRef<NoteEditorHandle | null>(null)
   const mainScrollRef = useRef<HTMLElement | null>(null)
-  const pendingScrollBlockRef = useRef<string | null>(null)
+  const pendingScrollBlockRef = useRef<{ blockId: string; ancestorBlockIds?: string[] } | null>(null)
   const pendingScrollTimerRef = useRef<number | null>(null)
   const resizeCleanupRef = useRef<(() => void) | null>(null)
   const configSaveTimerRef = useRef<number | null>(null)
   const configRevisionRef = useRef(0)
-  const pendingConfigRef = useRef<{ config: AppConfig; revision: number } | null>(null)
+  const pendingConfigPatchRef = useRef<{ patch: ConfigPatch; revision: number } | null>(null)
   const configWriteChainRef = useRef<Promise<boolean>>(Promise.resolve(true))
   const configRef = useRef(config)
   configRef.current = config
   const configLoadedRef = useRef(configLoaded)
   configLoadedRef.current = configLoaded
-  const preBootConfigPatchRef = useRef<{
-    appearance?: Partial<AppConfig['appearance']>
-    editor?: Partial<AppConfig['editor']>
-    block_colors?: Partial<AppConfig['block_colors']>
-    shortcuts?: Partial<AppConfig['shortcuts']>
-    advanced?: Partial<AppConfig['advanced']>
-  }>({})
+  const preBootConfigPatchRef = useRef<ConfigPatch>({})
   const closingRef = useRef(false)
   const metaRequestSeqRef = useRef<Record<string, Record<string, number>>>({})
 
@@ -543,11 +646,17 @@ export function App() {
   const flushCurrentEditor = useCallback(
     async (options?: { skipTitle?: boolean }): Promise<boolean> => {
       if (!options?.skipTitle && flushPendingTitleRef.current) {
-        await flushPendingTitleRef.current().catch(() => {})
+        try {
+          const titleOk = await flushPendingTitleRef.current()
+          if (!titleOk) return false
+        } catch (err) {
+          notify(`保存页面标题失败：${String(err)}`, 'error')
+          return false
+        }
       }
       return flushBlocksOnly()
     },
-    [flushBlocksOnly]
+    [flushBlocksOnly, notify]
   )
 
   const applyPageDetail = useCallback((detail: PageDetail) => {
@@ -562,17 +671,22 @@ export function App() {
     setActivePageDetail(detail)
     setPages((prev) => prev.map((p) => (p.id === detail.page.id ? detail.page : p)))
     setSavingState('idle')
-    if (prevId !== detail.page.id) setConflictVersion(null)
+    saveErrorMessageRef.current = null
+    setSaveErrorMessage(null)
+    if (prevId !== detail.page.id) {
+      conflictVersionRef.current = null
+      setConflictVersion(null)
+    }
     setLoadingPage(false)
     if (pendingScrollBlockRef.current) {
-      const targetId = pendingScrollBlockRef.current
+      const { blockId: targetId, ancestorBlockIds } = pendingScrollBlockRef.current
       const pageId = detail.page.id
       pendingScrollBlockRef.current = null
       pendingScrollTimerRef.current = window.setTimeout(() => {
         pendingScrollTimerRef.current = null
         void (async () => {
           if (activePageIdRef.current !== pageId) return
-          await editorRef.current?.expandPathToBlock(targetId)
+          await editorRef.current?.expandPathToBlock(targetId, ancestorBlockIds)
           if (activePageIdRef.current !== pageId) return
           await editorRef.current?.scrollToBlock(targetId, { highlight: true })
         })()
@@ -665,6 +779,7 @@ export function App() {
         const flushedAgain = await flushCurrentEditor()
         if (!isCurrentRequest()) return 'stale'
         if (!flushedAgain) {
+          setLoadingPage(false)
           if (!options?.quiet) {
             notify('当前页面保存失败，已保留在当前页面，请先处理保存问题后再切换', 'error')
           }
@@ -686,7 +801,10 @@ export function App() {
   )
 
   const navigateToPage = useCallback(
-    async (pageId: string, options?: { pushHistory?: boolean; blockId?: string | null }): Promise<boolean> => {
+    async (
+      pageId: string,
+      options?: { pushHistory?: boolean; blockId?: string | null; ancestorBlockIds?: string[] }
+    ): Promise<boolean> => {
       const pushHistory = options?.pushHistory ?? true
       if (
         pageId === activePageIdRef.current &&
@@ -696,13 +814,15 @@ export function App() {
         pageRequestSeqRef.current += 1
         setLoadingPage(false)
         if (options?.blockId) {
-          await editorRef.current?.expandPathToBlock(options.blockId)
+          await editorRef.current?.expandPathToBlock(options.blockId, options.ancestorBlockIds)
           await editorRef.current?.scrollToBlock(options.blockId, { highlight: true })
         }
         return true
       }
 
-      pendingScrollBlockRef.current = options?.blockId ?? null
+      pendingScrollBlockRef.current = options?.blockId
+        ? { blockId: options.blockId, ancestorBlockIds: options.ancestorBlockIds }
+        : null
       const status = await openPageTransactional(pageId)
       if (status !== 'ok') {
         if (status !== 'stale') pendingScrollBlockRef.current = null
@@ -726,6 +846,9 @@ export function App() {
       if (activePageIdRef.current !== pageId) return
       editorRef.current?.reloadFromDisk(detail.blocks, detail.page.version)
       setConflictVersion(null)
+      conflictVersionRef.current = null
+      setSaveErrorMessage(null)
+      setTitleResetSeq((n) => n + 1)
       applyPageDetail(detail)
       notify('已放弃冲突修改并重载磁盘最新版本', 'info')
     } catch (err) {
@@ -742,6 +865,11 @@ export function App() {
       const ok = await editorRef.current.forceOverwrite(latest.page.version)
       if (ok) {
         setConflictVersion(null)
+        conflictVersionRef.current = null
+        setSaveErrorMessage(null)
+        if (flushPendingTitleRef.current) {
+          await flushPendingTitleRef.current().catch(() => false)
+        }
         notify('已使用本地编辑强制覆盖磁盘版本', 'success')
       }
     } catch (err) {
@@ -749,9 +877,74 @@ export function App() {
     }
   }, [notify])
 
-  const openSettingsAt = useCallback((tab: SettingsTab = 'appearance') => {
-    setSettingsInitialTab(tab)
-    setSettingsOpen(true)
+  // ==========================================================================
+  // Debounced, serialized incremental config persistence (awaitable before close / update)
+  // ==========================================================================
+  const flushConfigSave = useCallback(async (): Promise<boolean> => {
+    while (true) {
+      if (configSaveTimerRef.current !== null) {
+        window.clearTimeout(configSaveTimerRef.current)
+        configSaveTimerRef.current = null
+      }
+      const pending = pendingConfigPatchRef.current
+      if (pending) {
+        pendingConfigPatchRef.current = null
+        if (!isConfigPatchEmpty(pending.patch)) {
+          const nextWrite = configWriteChainRef.current.then(async () => {
+            try {
+              const fresh = await notebookApi.patchConfig(
+                pending.patch as Record<string, unknown>
+              )
+              const merged = pendingConfigPatchRef.current
+                ? applyConfigPatch(fresh, pendingConfigPatchRef.current.patch)
+                : fresh
+              configRef.current = merged
+              setConfig(merged)
+              return true
+            } catch (err) {
+              pendingConfigPatchRef.current = pendingConfigPatchRef.current
+                ? {
+                    patch: mergeConfigPatch(pending.patch, pendingConfigPatchRef.current.patch),
+                    revision: pendingConfigPatchRef.current.revision,
+                  }
+                : pending
+              notify(`保存配置失败：${String(err)}`, 'error')
+              return false
+            }
+          })
+          configWriteChainRef.current = nextWrite
+        }
+      }
+      const ok = await configWriteChainRef.current
+      if (!ok) return false
+      if (!pendingConfigPatchRef.current) return true
+    }
+  }, [notify])
+
+  const openSettingsAt = useCallback(
+    (tab: SettingsTab = 'appearance') => {
+      setSettingsInitialTab(tab)
+      setSettingsOpen(true)
+      void (async () => {
+        try {
+          await flushConfigSave()
+          const fresh = await notebookApi.reloadConfig()
+          const merged = pendingConfigPatchRef.current
+            ? applyConfigPatch(fresh, pendingConfigPatchRef.current.patch)
+            : fresh
+          configRef.current = merged
+          setConfig(merged)
+        } catch {
+          // keep current in-memory config if reload fails
+        }
+      })()
+    },
+    [flushConfigSave]
+  )
+
+  const openTransferAt = useCallback((tab: 'export' | 'import' = 'export') => {
+    setTransferInitialTab(tab)
+    setTransferOpen(true)
   }, [])
 
   const notifyUpdateAvailable = useCallback(
@@ -807,66 +1000,22 @@ export function App() {
     }
   }, [notify])
 
-  // ==========================================================================
-  // Debounced, serialized config persistence (awaitable before close / update)
-  // ==========================================================================
-  const flushConfigSave = useCallback(async (): Promise<boolean> => {
-    while (true) {
-      if (configSaveTimerRef.current !== null) {
-        window.clearTimeout(configSaveTimerRef.current)
-        configSaveTimerRef.current = null
-      }
-      const pending = pendingConfigRef.current
-      if (pending) {
-        pendingConfigRef.current = null
-        if (pending.revision === configRevisionRef.current) {
-          const nextWrite = configWriteChainRef.current.then(async () => {
-            try {
-              await notebookApi.updateConfig(pending.config)
-              return true
-            } catch (err) {
-              if (
-                configRevisionRef.current === pending.revision &&
-                pendingConfigRef.current === null
-              ) {
-                pendingConfigRef.current = pending
-              }
-              notify(`保存配置失败：${String(err)}`, 'error')
-              return false
-            }
-          })
-          configWriteChainRef.current = nextWrite
-        }
-      }
-      const ok = await configWriteChainRef.current
-      if (!ok) return false
-      if (!pendingConfigRef.current) return true
-    }
-  }, [notify])
-
   const handleChangeConfig = useCallback(
     (next: AppConfig) => {
+      const delta = diffAppConfig(configRef.current, next)
+      if (isConfigPatchEmpty(delta)) return
       const revision = ++configRevisionRef.current
       if (!configLoadedRef.current) {
-        const prev = configRef.current
-        const sections = ['appearance', 'editor', 'block_colors', 'shortcuts', 'advanced'] as const
-        for (const sec of sections) {
-          const prevSec = prev[sec] as unknown as Record<string, unknown>
-          const nextSec = next[sec] as unknown as Record<string, unknown>
-          const bucket = (preBootConfigPatchRef.current[sec] ?? {}) as Record<string, unknown>
-          for (const key of Object.keys(nextSec)) {
-            if (nextSec[key] !== prevSec[key]) {
-              bucket[key] = nextSec[key]
-            }
-          }
-          if (Object.keys(bucket).length > 0) {
-            preBootConfigPatchRef.current[sec] = bucket as never
-          }
-        }
+        preBootConfigPatchRef.current = mergeConfigPatch(preBootConfigPatchRef.current, delta)
       }
       configRef.current = next
       setConfig(next)
-      pendingConfigRef.current = { config: next, revision }
+      pendingConfigPatchRef.current = pendingConfigPatchRef.current
+        ? {
+            patch: mergeConfigPatch(pendingConfigPatchRef.current.patch, delta),
+            revision,
+          }
+        : { patch: delta, revision }
       if (configSaveTimerRef.current !== null) {
         window.clearTimeout(configSaveTimerRef.current)
       }
@@ -887,7 +1036,8 @@ export function App() {
     }
     // Drop debounced pre-reset updates; an already in-flight update stays ahead of reset in the
     // serialized write chain so it can never land after the reset response.
-    pendingConfigRef.current = null
+    pendingConfigPatchRef.current = null
+    preBootConfigPatchRef.current = {}
     const resetTask = configWriteChainRef.current.then(async () => {
       try {
         const fresh = await notebookApi.resetConfig()
@@ -915,30 +1065,52 @@ export function App() {
     if (updateInstalling) return
     setUpdateInstalling(true)
     setUpdateProgress({ downloaded: 0, total: null, stage: 'downloading', message: '正在保存当前笔记并下载更新…' })
+    let downloadedReady = false
     try {
-      // Never checkpoint/restart the updater while the current page or config is unsaved.
+      // Phase 1: Flush editor and config before downloading the update package.
       const flushed = await flushCurrentEditor()
       if (!flushed) {
-        setUpdateInstalling(false)
-        const msg = '当前页面保存失败，已取消安装更新'
-        setUpdateProgress({ downloaded: 0, total: null, stage: 'error', message: msg })
-        notify(msg, 'error')
-        throw new Error(msg)
+        throw new Error('当前页面保存失败，已取消安装更新')
       }
       const configSaved = await flushConfigSave()
       if (!configSaved) {
-        setUpdateInstalling(false)
-        const msg = '配置保存失败，已取消安装更新'
-        setUpdateProgress({ downloaded: 0, total: null, stage: 'error', message: msg })
-        notify(msg, 'error')
-        throw new Error(msg)
+        throw new Error('配置保存失败，已取消安装更新')
       }
-      await notebookApi.installUpdate()
+
+      const downloaded = await notebookApi.downloadUpdate()
+      downloadedReady = Boolean(downloaded)
+
+      // Phase 2: Re-flush editor and config before closing DB and restarting into the update.
+      setUpdateProgress({
+        downloaded: downloaded?.size_bytes ?? 0,
+        total: downloaded?.size_bytes ?? null,
+        stage: 'installing',
+        message: '下载完成，正在最终保存笔记与配置…',
+      })
+      const flushedAfter = await flushCurrentEditor()
+      const configSavedAfter = flushedAfter ? await flushConfigSave() : false
+      if (!flushedAfter || !configSavedAfter) {
+        await notebookApi.cancelDownloadedUpdate()
+        downloadedReady = false
+        throw new Error(
+          !flushedAfter
+            ? '更新下载完成后最终保存页面失败，已安全中止安装'
+            : '更新下载完成后最终保存配置失败，已安全中止安装'
+        )
+      }
+
+      await notebookApi.applyDownloadedUpdate()
+      if (!isTauriEnv()) {
+        setUpdateInstalling(false)
+      }
     } catch (err) {
+      if (downloadedReady) {
+        await notebookApi.cancelDownloadedUpdate()
+      }
       setUpdateInstalling(false)
       const msg = err instanceof Error ? err.message : String(err)
       setUpdateProgress({ downloaded: 0, total: null, stage: 'error', message: msg })
-      notify(`安装更新失败：${msg}`, 'error')
+      notify(msg.startsWith('安装更新失败') ? msg : `安装更新失败：${msg}`, 'error')
       throw err
     }
   }, [updateInstalling, notify, flushCurrentEditor, flushConfigSave])
@@ -963,19 +1135,20 @@ export function App() {
           setConfig(cfg)
         } else {
           const patch = preBootConfigPatchRef.current
-          const merged: AppConfig = {
-            appearance: { ...cfg.appearance, ...(patch.appearance ?? {}) },
-            editor: { ...cfg.editor, ...(patch.editor ?? {}) },
-            block_colors: { ...cfg.block_colors, ...(patch.block_colors ?? {}) },
-            shortcuts: { ...cfg.shortcuts, ...(patch.shortcuts ?? {}) },
-            advanced: { ...cfg.advanced, ...(patch.advanced ?? {}) },
-          }
           preBootConfigPatchRef.current = {}
-          const rev = ++configRevisionRef.current
+          const merged = applyConfigPatch(cfg, patch)
           configRef.current = merged
           setConfig(merged)
-          pendingConfigRef.current = { config: merged, revision: rev }
-          void flushConfigSave()
+          if (!isConfigPatchEmpty(patch)) {
+            const rev = ++configRevisionRef.current
+            pendingConfigPatchRef.current = pendingConfigPatchRef.current
+              ? {
+                  patch: mergeConfigPatch(patch, pendingConfigPatchRef.current.patch),
+                  revision: rev,
+                }
+              : { patch, revision: rev }
+            void flushConfigSave()
+          }
         }
         configLoadedRef.current = true
         setConfigLoaded(true)
@@ -1072,6 +1245,40 @@ export function App() {
         if (cancelled) return
         const targetPageId = activePageIdRef.current
         if (targetPageId && !tree.pages.some((p) => p.id === targetPageId)) {
+          const currentDetail = activePageDetailRef.current
+          const liveTitleEl =
+            typeof document !== 'undefined'
+              ? document.querySelector<HTMLInputElement>('input[aria-label="页面标题"]')
+              : null
+          const liveTitle = liveTitleEl?.value.trim() || currentDetail?.page.name || '未命名页面'
+          const titleDirty =
+            Boolean(currentDetail && liveTitleEl) &&
+            (liveTitleEl!.value.trim() || '未命名页面') !== currentDetail!.page.name
+          const hasUnsaved = Boolean(
+            editorRef.current?.isDirty?.() ||
+              conflictVersionRef.current !== null ||
+              saveErrorMessageRef.current !== null ||
+              titleDirty
+          )
+          let rescued = false
+          if (hasUnsaved && currentDetail && currentDetail.page.id === targetPageId) {
+            let rescuedBlocks: Block[] = currentDetail.blocks
+            try {
+              const snap = editorRef.current?.snapshotBlocks()
+              if (snap && snap.length > 0) rescuedBlocks = snap
+            } catch {
+              // fallback to last known blocks
+            }
+            setRescuedDraft({
+              title: liveTitle,
+              icon: currentDetail.page.icon,
+              fullWidth: currentDetail.page.full_width,
+              groupId: currentDetail.page.group_id,
+              blocks: rescuedBlocks,
+              deletedAt: Date.now(),
+            })
+            rescued = true
+          }
           await recoverAfterDeletionRef.current(
             new Set([targetPageId]),
             previousPages,
@@ -1079,7 +1286,12 @@ export function App() {
             tree.pages
           )
           if (!cancelled) {
-            notify('当前页面已在外部删除，已自动切换', 'warning')
+            notify(
+              rescued
+                ? '当前页面已在外部删除，已保留未保存草稿，可在顶部另存为新页面'
+                : '当前页面已在外部删除，已自动切换',
+              'warning'
+            )
           }
           return
         }
@@ -1213,18 +1425,21 @@ export function App() {
       // Other modals own their keyboard handling; never navigate/toggle underneath them.
       if (settingsOpen || snapshotsOpen || trashOpen || transferOpen) return
 
+      // Reserved save shortcut always takes precedence over customizable actions.
+      if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 's') {
+        e.preventDefault()
+        if (!searchOpen) {
+          void flushCurrentEditor()
+        }
+        return
+      }
+
       if (matchesShortcut(e, config.shortcuts.global_search)) {
         e.preventDefault()
         setSearchOpen((v) => !v)
         return
       }
       if (searchOpen) return
-
-      if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 's') {
-        e.preventDefault()
-        void flushCurrentEditor()
-        return
-      }
 
       const hasGlobalModifier =
         e.ctrlKey || e.metaKey || e.altKey || /^F([1-9]|1[0-9]|2[0-4])$/.test(e.key)
@@ -1257,12 +1472,10 @@ export function App() {
       }
       if (matchesShortcut(e, config.shortcuts.toggle_all_folds)) {
         e.preventDefault()
-        if (allExpandedHint) {
-          editorRef.current?.collapseAll()
-          setAllExpandedHint(false)
+        if (editorRef.current?.hasCollapsedFolds()) {
+          editorRef.current.expandAll()
         } else {
-          editorRef.current?.expandAll()
-          setAllExpandedHint(true)
+          editorRef.current?.collapseAll()
         }
       }
     }
@@ -1293,7 +1506,6 @@ export function App() {
     transferOpen,
     goBack,
     goForward,
-    allExpandedHint,
     openPageFind,
     flushCurrentEditor,
   ])
@@ -1568,7 +1780,7 @@ export function App() {
       if (!isCurrentActive && !inBreadcrumbs) {
         return
       }
-      setActivePageDetail((prev) => {
+      const computeNextDetail = (prev: PageDetail | null): PageDetail | null => {
         if (!prev) return prev
         const patchIsActive = prev.page.id === pageId
         const nextPage = patchIsActive ? mergePage(prev.page) : prev.page
@@ -1588,7 +1800,9 @@ export function App() {
           }
         }
         return { ...prev, page: nextPage, breadcrumbs: nextBreadcrumbs }
-      })
+      }
+      activePageDetailRef.current = computeNextDetail(activePageDetailRef.current)
+      setActivePageDetail(computeNextDetail)
     },
     []
   )
@@ -1612,6 +1826,9 @@ export function App() {
     setFindMatches([])
     setFindLoading(false)
     setSavingState('idle')
+    saveErrorMessageRef.current = null
+    setSaveErrorMessage(null)
+    conflictVersionRef.current = null
     setConflictVersion(null)
     setLoadingPage(false)
   }, [])
@@ -1811,29 +2028,87 @@ export function App() {
     }
   }
 
-  const handleRenamePage = async (id: string, name: string) => {
+  const handleSaveRescuedDraft = useCallback(async () => {
+    if (!rescuedDraft || savingRescuedDraft) return
+    setSavingRescuedDraft(true)
+    try {
+      let targetGroupId = groupsRef.current.some((g) => g.id === rescuedDraft.groupId)
+        ? rescuedDraft.groupId
+        : (groupsRef.current[0]?.id ?? null)
+      if (!targetGroupId) {
+        const createdGroup = await notebookApi.createGroup('恢复草稿')
+        targetGroupId = createdGroup.id
+      }
+      const baseTitle = rescuedDraft.title.trim() || '未命名页面'
+      const created = await notebookApi.createPage({
+        name: `${baseTitle}（恢复草稿）`,
+        group_id: targetGroupId,
+        parent_id: null,
+        icon: rescuedDraft.icon,
+        full_width: rescuedDraft.fullWidth,
+      })
+      const remappedBlocks = cloneBlocksForNewPage(rescuedDraft.blocks, created.id)
+      if (remappedBlocks.length > 0) {
+        await notebookApi.savePageBlocks({
+          page_id: created.id,
+          expected_version: created.version,
+          blocks: remappedBlocks,
+          source: 'manual',
+        })
+      }
+      setRescuedDraft(null)
+      await loadWorkspaceTree()
+      await navigateToPage(created.id)
+      notify(`已将未保存草稿另存为「${created.name}」`, 'success')
+    } catch (err) {
+      notify(`另存草稿失败：${String(err)}`, 'error')
+    } finally {
+      setSavingRescuedDraft(false)
+    }
+  }, [rescuedDraft, savingRescuedDraft, loadWorkspaceTree, navigateToPage, notify])
+
+  const handleRenamePage = async (id: string, name: string): Promise<boolean> => {
+    const trimmed = name.trim()
+    if (!trimmed) return false
     if (id === activePageIdRef.current) {
       if (conflictVersionRef.current !== null) {
         notify('当前页面存在外部版本冲突，请先处理冲突后再重命名', 'warning')
-        return
+        return false
       }
       const saved = await flushBlocksOnly()
-      if (!saved || conflictVersionRef.current !== null) return
+      if (!saved || conflictVersionRef.current !== null) return false
     }
+    const activeDetail =
+      id === activePageDetailRef.current?.page.id ? activePageDetailRef.current : null
     const requestId = nextMetaRequest(id, 'name')
     try {
-      const updated = await notebookApi.updatePage({ id, name })
-      if (updated.id !== id || !isLatestMetaRequest(id, 'name', requestId)) return
+      const updated = await notebookApi.updatePage({
+        id,
+        name: trimmed,
+        ...(activeDetail ? { expected_version: activeDetail.page.version } : {}),
+      })
+      if (updated.id !== id || !isLatestMetaRequest(id, 'name', requestId)) return false
       // Merge only this field; newer responses for other fields must not be overwritten.
       applyPagePatch(id, {
         name: updated.name,
         version: updated.version,
         updated_at: updated.updated_at,
       })
+      return true
     } catch (err) {
       if (isLatestMetaRequest(id, 'name', requestId)) {
-        notify(`重命名页面失败：${String(err)}`, 'error')
+        if (isVersionConflictError(err)) {
+          if (id === activePageIdRef.current) {
+            const ver = activePageDetailRef.current?.page.version ?? 0
+            conflictVersionRef.current = ver
+            setConflictVersion(ver)
+          }
+          notify('重命名失败：页面已被外部修改（版本冲突），请先重载或覆盖保存', 'error')
+        } else {
+          notify(`重命名页面失败：${String(err)}`, 'error')
+        }
       }
+      return false
     }
   }
 
@@ -1846,10 +2121,16 @@ export function App() {
     }
     const saved = await flushBlocksOnly()
     if (!saved || conflictVersionRef.current !== null) return
-    const pageId = target.page.id
+    const latestDetail = activePageDetailRef.current
+    if (!latestDetail || latestDetail.page.id !== target.page.id) return
+    const pageId = latestDetail.page.id
     const requestId = nextMetaRequest(pageId, 'icon')
     try {
-      const updated = await notebookApi.updatePage({ id: pageId, icon })
+      const updated = await notebookApi.updatePage({
+        id: pageId,
+        icon,
+        expected_version: latestDetail.page.version,
+      })
       if (updated.id !== pageId || !isLatestMetaRequest(pageId, 'icon', requestId)) return
       applyPagePatch(pageId, {
         icon: updated.icon,
@@ -1858,7 +2139,16 @@ export function App() {
       })
     } catch (err) {
       if (isLatestMetaRequest(pageId, 'icon', requestId)) {
-        notify(`更新页面图标失败：${String(err)}`, 'error')
+        if (isVersionConflictError(err)) {
+          if (pageId === activePageIdRef.current) {
+            const ver = activePageDetailRef.current?.page.version ?? 0
+            conflictVersionRef.current = ver
+            setConflictVersion(ver)
+          }
+          notify('更新页面图标失败：页面已被外部修改（版本冲突），请先重载或覆盖保存', 'error')
+        } else {
+          notify(`更新页面图标失败：${String(err)}`, 'error')
+        }
       }
     }
   }
@@ -1878,7 +2168,11 @@ export function App() {
     const next = !latestDetail.page.full_width
     const requestId = nextMetaRequest(pageId, 'full_width')
     try {
-      const updated = await notebookApi.updatePage({ id: pageId, full_width: next })
+      const updated = await notebookApi.updatePage({
+        id: pageId,
+        full_width: next,
+        expected_version: latestDetail.page.version,
+      })
       if (updated.id !== pageId || !isLatestMetaRequest(pageId, 'full_width', requestId)) return
       applyPagePatch(pageId, {
         full_width: updated.full_width,
@@ -1887,7 +2181,16 @@ export function App() {
       })
     } catch (err) {
       if (isLatestMetaRequest(pageId, 'full_width', requestId)) {
-        notify(`切换页面宽幅失败：${String(err)}`, 'error')
+        if (isVersionConflictError(err)) {
+          if (pageId === activePageIdRef.current) {
+            const ver = activePageDetailRef.current?.page.version ?? 0
+            conflictVersionRef.current = ver
+            setConflictVersion(ver)
+          }
+          notify('切换页面宽幅失败：页面已被外部修改（版本冲突），请先重载或覆盖保存', 'error')
+        } else {
+          notify(`切换页面宽幅失败：${String(err)}`, 'error')
+        }
       }
     }
   }
@@ -1916,6 +2219,22 @@ export function App() {
     target_parent_id: string | null
     target_sort_order: number
   }) => {
+    if (params.id === activePageDetailRef.current?.page.id) {
+      if (conflictVersionRef.current !== null) {
+        notify('当前页面存在外部版本冲突，请先处理冲突后再移动页面', 'warning')
+        return
+      }
+      const flushed = await flushBlocksOnly()
+      if (!flushed || conflictVersionRef.current !== null) {
+        notify(
+          conflictVersionRef.current !== null
+            ? '当前页面存在外部版本冲突，请先处理冲突后再移动页面'
+            : '当前页面保存失败，已取消移动页面',
+          conflictVersionRef.current !== null ? 'warning' : 'error'
+        )
+        return
+      }
+    }
     const requestId = nextMetaRequest(params.id, 'move')
     try {
       await notebookApi.movePage(params)
@@ -1966,6 +2285,20 @@ export function App() {
         // Only patch the page that acknowledged this save. Never clobber a newer external
         // version with a late/stale acknowledgement, and keep `blocks` identity untouched so
         // NoteEditor can distinguish metadata/ack bumps from external content replacements.
+        if (
+          activePageDetailRef.current &&
+          activePageDetailRef.current.page.id === pageId &&
+          res.version >= activePageDetailRef.current.page.version
+        ) {
+          activePageDetailRef.current = {
+            ...activePageDetailRef.current,
+            page: {
+              ...activePageDetailRef.current.page,
+              version: res.version,
+              updated_at: Math.max(activePageDetailRef.current.page.updated_at, res.updated_at),
+            },
+          }
+        }
         setActivePageDetail((prev) => {
           if (!prev || prev.page.id !== pageId) return prev
           if (res.version < prev.page.version) return prev
@@ -1985,7 +2318,10 @@ export function App() {
             return { ...p, version: res.version, updated_at: Math.max(p.updated_at, res.updated_at) }
           })
         )
-        if (activePageIdRef.current === pageId) setSavingState('idle')
+        if (activePageIdRef.current === pageId) {
+          setSavingState('idle')
+          setSaveErrorMessage(null)
+        }
         return res
       } catch (err) {
         if (activePageIdRef.current === pageId) setSavingState('error')
@@ -1995,10 +2331,10 @@ export function App() {
     []
   )
   const handleLoadChildBlocks = useCallback(
-    async (parentBlockId: string) => {
+    async (parentBlockId: string, options?: { recursiveAll?: boolean }) => {
       const pageId = activePageIdRef.current
       if (!pageId) return []
-      return notebookApi.getChildBlocks(pageId, parentBlockId)
+      return notebookApi.getChildBlocks(pageId, parentBlockId, Boolean(options?.recursiveAll))
     },
     []
   )
@@ -2031,7 +2367,7 @@ export function App() {
 
   const handleSelectTocHeading = useCallback(async (item: TocItem) => {
     setActiveTocBlockId(item.blockId)
-    await editorRef.current?.expandPathToBlock(item.blockId)
+    await editorRef.current?.expandPathToBlock(item.blockId, item.ancestorIds)
     await editorRef.current?.scrollToBlock(item.blockId, { highlight: true })
   }, [])
 
@@ -2146,7 +2482,7 @@ export function App() {
         onMovePage={handleMovePage}
         onOpenSearch={() => setSearchOpen(true)}
         onOpenTrash={() => setTrashOpen(true)}
-        onOpenTransfer={() => setTransferOpen(true)}
+        onOpenTransfer={() => openTransferAt('export')}
         onOpenSettings={() => openSettingsAt('appearance')}
         onOpenUpdate={() => openSettingsAt('shortcuts')}
         availableUpdateVersion={updateInfo?.available ? updateInfo.latest_version : null}
@@ -2171,6 +2507,9 @@ export function App() {
           sidebarOpen={sidebarOpen}
           tocOpen={tocOpen}
           tocShortcutLabel={formatShortcutDisplay(config.shortcuts.toggle_toc)}
+          findShortcutLabel={formatShortcutDisplay(config.shortcuts.page_find)}
+          navBackShortcutLabel={formatShortcutDisplay(config.shortcuts.nav_back)}
+          navForwardShortcutLabel={formatShortcutDisplay(config.shortcuts.nav_forward)}
           canGoBack={canGoBack}
           canGoForward={canGoForward}
           savingState={savingState}
@@ -2185,17 +2524,15 @@ export function App() {
           onToggleFullWidth={() => void handleToggleFullWidth()}
           onExpandAll={() => {
             editorRef.current?.expandAll()
-            setAllExpandedHint(true)
           }}
           onCollapseAll={() => {
             editorRef.current?.collapseAll()
-            setAllExpandedHint(false)
           }}
           onOpenPageFind={() => {
             void openPageFind()
           }}
           onOpenSnapshots={() => setSnapshotsOpen(true)}
-          onOpenTransfer={() => setTransferOpen(true)}
+          onOpenTransfer={() => openTransferAt('export')}
         />
 
         {/* Floating In-page Find Bar (Liquid Glass) */}
@@ -2212,6 +2549,53 @@ export function App() {
           onNext={() => void jumpToFindIndex(findIndex + 1)}
           onClose={handleCloseFind}
         />
+
+        {rescuedDraft && (
+          <div
+            role="alert"
+            className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-amber-500/30 bg-amber-500/12 px-4 py-2 text-xs text-amber-900 dark:text-amber-200"
+          >
+            <span className="min-w-0 flex-1 truncate font-medium">
+              原页面「{rescuedDraft.title}」已在外部删除，已保留您的未保存草稿（{rescuedDraft.blocks.length} 个块）
+            </span>
+            <div className="flex shrink-0 items-center gap-2">
+              <button
+                type="button"
+                disabled={savingRescuedDraft}
+                onClick={() => void handleSaveRescuedDraft()}
+                className="cursor-pointer rounded-full bg-amber-600 px-3 py-1 text-[11px] font-semibold text-white transition-[filter] hover:brightness-110 disabled:opacity-50"
+              >
+                {savingRescuedDraft ? '正在保存…' : '另存为新页面'}
+              </button>
+              <button
+                type="button"
+                disabled={savingRescuedDraft}
+                onClick={() => setRescuedDraft(null)}
+                className="cursor-pointer rounded-full border border-amber-600/30 bg-white/80 px-2.5 py-1 text-[11px] font-medium text-amber-900 hover:bg-white disabled:opacity-50 dark:bg-neutral-800 dark:text-amber-200 dark:hover:bg-neutral-700"
+              >
+                放弃草稿
+              </button>
+            </div>
+          </div>
+        )}
+
+        {activePageDetail && saveErrorMessage && conflictVersion === null && (
+          <div
+            role="alert"
+            className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-red-500/25 bg-red-500/10 px-4 py-2 text-xs text-[var(--nb-danger)]"
+          >
+            <span className="min-w-0 flex-1 truncate font-medium" title={saveErrorMessage}>
+              保存失败：{saveErrorMessage}
+            </span>
+            <button
+              type="button"
+              onClick={() => void editorRef.current?.retrySave()}
+              className="shrink-0 cursor-pointer rounded-full bg-red-600 px-3 py-1 text-[11px] font-semibold text-white transition-[filter] hover:brightness-110"
+            >
+              立即重试
+            </button>
+          </div>
+        )}
 
         <main
           ref={mainScrollRef}
@@ -2242,6 +2626,7 @@ export function App() {
                   page={activePageDetail.page}
                   glassEnabled={glassEnabled}
                   titleFocusSignal={titleFocusSignal}
+                  titleResetSeq={titleResetSeq}
                   onRename={(name) => handleRenamePage(activePageDetail.page.id, name)}
                   onChangeIcon={handleChangePageIcon}
                   onFocusEditor={() => editorRef.current?.focus('start')}
@@ -2269,9 +2654,15 @@ export function App() {
                 onNavigatePage={(id) => void navigateToPage(id)}
                 onCreateSubpage={handleCreateSubpageFromEditor}
                 onTocChange={setTocItems}
-                onConflictChange={(inConflict) =>
-                  setConflictVersion(inConflict ? (activePageDetailRef.current?.page.version ?? 0) : null)
-                }
+                onConflictChange={(inConflict) => {
+                  const next = inConflict ? (activePageDetailRef.current?.page.version ?? 0) : null
+                  conflictVersionRef.current = next
+                  setConflictVersion(next)
+                }}
+                onSaveErrorChange={(msg) => {
+                  saveErrorMessageRef.current = msg
+                  setSaveErrorMessage(msg)
+                }}
                 onNotify={notify}
               />
             </div>
@@ -2329,8 +2720,8 @@ export function App() {
         retentionDays={config.advanced.trash_retention_days}
         beforeSearch={flushCurrentEditor}
         onClose={() => setSearchOpen(false)}
-        onSelectHit={(pageId, blockId) => {
-          void navigateToPage(pageId, { blockId })
+        onSelectHit={(pageId, blockId, ancestorBlockIds) => {
+          void navigateToPage(pageId, { blockId, ancestorBlockIds })
         }}
         onQuickAction={(action) => {
           if (action === 'new_page' && groups[0]) {
@@ -2386,7 +2777,9 @@ export function App() {
             activePageDetailRef.current = detail
             setActivePageDetail(detail)
             setSavingState('idle')
+            setSaveErrorMessage(null)
             setConflictVersion(null)
+            setTitleResetSeq((n) => n + 1)
             findRevisionRef.current += 1
             setFindRevision(findRevisionRef.current)
           }
@@ -2400,6 +2793,7 @@ export function App() {
         glassEnabled={glassEnabled}
         retentionDays={config.advanced.trash_retention_days}
         onOpenChange={setTrashOpen}
+        beforeAction={flushCurrentEditor}
         onChanged={async () => {
           await loadWorkspaceTree()
         }}
@@ -2408,6 +2802,7 @@ export function App() {
 
       <TransferDialog
         open={transferOpen}
+        initialTab={transferInitialTab}
         glassEnabled={glassEnabled}
         activePage={activePageDetail?.page ?? null}
         pages={pages}
