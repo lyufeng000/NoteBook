@@ -23,8 +23,15 @@ pub fn run_export(
     };
 
     match &cmd.action {
-        ExportAction::Nb { dest, root } => {
+        ExportAction::Nb {
+            dest,
+            root,
+            no_children,
+        } => {
             let res = match root.as_deref() {
+                Some(root_identifier) if *no_children => {
+                    store.export_single_page(root_identifier, dest)?
+                }
                 Some(root_identifier) => store.export_subtree(root_identifier, dest)?,
                 None => store.export_full_notebook(dest)?,
             };
@@ -41,9 +48,14 @@ pub fn run_export(
                 );
             }
         }
-        ExportAction::Md { dest, root } => {
+        ExportAction::Md {
+            dest,
+            root,
+            no_children,
+        } => {
             let opts = MarkdownExportOptions {
                 root_page_identifier: root.clone(),
+                include_children: !*no_children,
             };
             let res = store.export_markdown(dest, &opts)?;
             if json_out {

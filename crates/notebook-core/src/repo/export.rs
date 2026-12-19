@@ -173,13 +173,38 @@ pub fn export_subtree(
     root_page_identifier: &str,
     dest_path: &Path,
 ) -> CoreResult<ExportResult> {
+    export_page_tree(conn, current_db_path, root_page_identifier, true, dest_path)
+}
+
+/// Export a single page (without descendant sub-pages, plus its referenced assets)
+/// into a standalone defragmented `.nb` file via staging in-memory DB + SQLite `VACUUM INTO`.
+pub fn export_single_page(
+    conn: &Connection,
+    current_db_path: Option<&Path>,
+    page_identifier: &str,
+    dest_path: &Path,
+) -> CoreResult<ExportResult> {
+    export_page_tree(conn, current_db_path, page_identifier, false, dest_path)
+}
+
+fn export_page_tree(
+    conn: &Connection,
+    current_db_path: Option<&Path>,
+    root_page_identifier: &str,
+    include_children: bool,
+    dest_path: &Path,
+) -> CoreResult<ExportResult> {
     let dest_str = validate_export_destination(current_db_path, dest_path)?;
 
     let root_page = resolve_page(conn, root_page_identifier, false)?;
     let group = get_group(conn, &root_page.group_id)?;
 
-    // Collect root page + all active descendant pages in BFS/topological parent-before-child order.
-    let descendant_ids = collect_descendant_page_ids(conn, &root_page.id, true)?;
+    // Collect root page (+ active descendant pages when `include_children` is true).
+    let descendant_ids = if include_children {
+        collect_descendant_page_ids(conn, &root_page.id, true)?
+    } else {
+        Vec::new()
+    };
     let mut subtree_pages: Vec<Page> = Vec::with_capacity(1 + descendant_ids.len());
     subtree_pages.push(root_page.clone());
     for did in descendant_ids {

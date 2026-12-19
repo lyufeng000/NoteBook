@@ -33,16 +33,21 @@ pub fn export_markdown(
     let planned: Vec<(Page, String)> = match opts.root_page_identifier.as_deref() {
         Some(ident) if !ident.trim().is_empty() => {
             let root = store.resolve_page(ident.trim())?;
-            let desc_ids = collect_descendant_page_ids(store.db().conn(), &root.id, true)?;
-            let mut sub_pages = vec![root.clone()];
-            for id in desc_ids {
-                sub_pages.push(store.get_page(&id)?);
+            if opts.include_children {
+                let desc_ids = collect_descendant_page_ids(store.db().conn(), &root.id, true)?;
+                let mut sub_pages = vec![root.clone()];
+                for id in desc_ids {
+                    sub_pages.push(store.get_page(&id)?);
+                }
+                let tree = build_subtree_nodes(&root.id, &sub_pages);
+                let mut out = Vec::new();
+                let mut used = HashSet::new();
+                plan_tree_paths(&tree, "", &mut used, &mut out);
+                out
+            } else {
+                let filename = format!("{}.md", sanitize_filename(&root.name));
+                vec![(root, filename)]
             }
-            let tree = build_subtree_nodes(&root.id, &sub_pages);
-            let mut out = Vec::new();
-            let mut used = HashSet::new();
-            plan_tree_paths(&tree, "", &mut used, &mut out);
-            out
         }
         _ => {
             let workspace = store.get_workspace_tree()?;

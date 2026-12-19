@@ -985,6 +985,75 @@ fn m4_import_export_cli_end_to_end() {
     assert_eq!(imp_nb["imported_pages"], json!(1));
     assert_ne!(imp_nb["root_page_ids"][0], json!(seed_id));
 
+    // 4b. `--no-children` exports only the target single page across html/md/nb
+    let single_html_out = tmp.path().join("single_only.html");
+    let exp_single_html = parse_stdout_json(&run_nb(
+        &[
+            "--file",
+            db_str,
+            "--json",
+            "export",
+            "html",
+            single_html_out.to_str().unwrap(),
+            "--root",
+            &seed_id,
+            "--no-children",
+        ],
+        None,
+    ));
+    assert_eq!(exp_single_html["page_count"], json!(1));
+    let single_html_text = fs::read_to_string(&single_html_out).unwrap();
+    assert!(!single_html_text.contains("<aside class=\"nb-sidebar\""));
+    assert!(!single_html_text.contains("class=\"nb-shell has-sidebar\""));
+
+    let single_md_out = tmp.path().join("single_only_md");
+    let exp_single_md = parse_stdout_json(&run_nb(
+        &[
+            "--file",
+            db_str,
+            "--json",
+            "export",
+            "md",
+            single_md_out.to_str().unwrap(),
+            "--root",
+            &seed_id,
+            "--no-children",
+        ],
+        None,
+    ));
+    assert_eq!(exp_single_md["page_count"], json!(1));
+
+    let single_nb_out = tmp.path().join("single_only.nb");
+    let exp_single_nb = parse_stdout_json(&run_nb(
+        &[
+            "--file",
+            db_str,
+            "--json",
+            "export",
+            "nb",
+            single_nb_out.to_str().unwrap(),
+            "--root",
+            &seed_id,
+            "--no-children",
+        ],
+        None,
+    ));
+    assert_eq!(exp_single_nb["page_count"], json!(1));
+
+    let missing_root_md = run_nb(
+        &[
+            "--file",
+            db_str,
+            "--json",
+            "export",
+            "md",
+            single_md_out.to_str().unwrap(),
+            "--no-children",
+        ],
+        None,
+    );
+    assert!(!missing_root_md.status.success());
+
     // 5. `nb import obsidian` from a synthetic Vault directory
     let vault = tmp.path().join("obsidian_vault");
     fs::create_dir_all(vault.join("概率论")).unwrap();

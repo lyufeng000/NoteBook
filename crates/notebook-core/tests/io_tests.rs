@@ -622,6 +622,7 @@ fn export_markdown_and_standalone_offline_html_preserve_all_blocks_assets_and_em
             &md_dir,
             &MarkdownExportOptions {
                 root_page_identifier: Some("信号与系统".into()),
+                include_children: true,
             },
         )
         .unwrap();
@@ -671,6 +672,78 @@ fn export_markdown_and_standalone_offline_html_preserve_all_blocks_assets_and_em
     assert!(html_content.contains(r#"sandbox="allow-scripts allow-forms allow-popups""#));
     assert!(html_content.contains("srcdoc="));
     assert!(!html_content.contains("allow-same-origin"));
+
+    // 3. Single-page export (exclude descendant pages) for Markdown, HTML, and `.nb`.
+    let child_png = b"\x89PNG\r\n\x1a\nCHILD_ONLY_IMAGE_DATA";
+    let child_asset = store
+        .put_asset(child_png, "image/png", Some("child_only.png"))
+        .unwrap();
+    store
+        .save_page_blocks(SavePageBlocksInput {
+            page_id: child.id.clone(),
+            expected_version: child.version,
+            blocks: vec![BlockUpsertInput {
+                id: Some("bk_child_img".into()),
+                parent_block_id: None,
+                block_type: "image".into(),
+                sort_order: 1000.0,
+                props_json: json!({ "asset_hash": child_asset.hash, "caption": "仅子页图" })
+                    .to_string(),
+                content_json: "[]".into(),
+                plain_text: Some("仅子页图".into()),
+            }],
+            source: SnapshotSource::Manual,
+            snapshot_note: None,
+            force_snapshot: Some(false),
+        })
+        .unwrap();
+
+    let single_md_dir = dir.path().join("single_md_export");
+    let single_md_res = store
+        .export_markdown(
+            &single_md_dir,
+            &MarkdownExportOptions {
+                root_page_identifier: Some("信号与系统".into()),
+                include_children: false,
+            },
+        )
+        .unwrap();
+    assert_eq!(single_md_res.page_count, 1);
+    assert_eq!(single_md_res.asset_count, 1);
+    assert!(single_md_dir.join("信号与系统.md").is_file());
+    assert!(!single_md_dir.join("信号与系统").exists());
+
+    let single_html_file = dir.path().join("single_html_export/signal_only.html");
+    let single_html_res = store
+        .export_html(
+            &single_html_file,
+            &HtmlExportOptions {
+                root_page_identifier: Some("信号与系统".into()),
+                include_children: false,
+                initial_theme: Some("light".into()),
+                title: None,
+            },
+        )
+        .unwrap();
+    assert_eq!(single_html_res.page_count, 1);
+    assert_eq!(single_html_res.asset_count, 1);
+    let single_html = fs::read_to_string(&single_html_file).unwrap();
+    assert!(!single_html.contains("<aside class=\"nb-sidebar\""));
+    assert!(!single_html.contains("class=\"nb-shell has-sidebar\""));
+    assert!(!single_html.contains("仅子页图"));
+    assert_eq!(single_html.matches("<article class=\"nb-article").count(), 1);
+    assert!(single_html.contains("<title>信号与系统</title>"));
+
+    let single_nb_file = dir.path().join("single_page.nb");
+    let single_nb_res = store
+        .export_single_page(&root.id, &single_nb_file)
+        .unwrap();
+    assert_eq!(single_nb_res.page_count, 1);
+    assert_eq!(single_nb_res.asset_count, 1);
+    let single_nb_store = NotebookStore::open_file_read_only(&single_nb_file).unwrap();
+    let exported_pages = single_nb_store.list_pages(false).unwrap();
+    assert_eq!(exported_pages.len(), 1);
+    assert_eq!(exported_pages[0].name, "信号与系统");
 }
 
 /// Synthesize a 100KB+ postgraduate math / linear algebra long note (200+ LaTeX formulas,

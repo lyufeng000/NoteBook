@@ -658,6 +658,7 @@ fn markdown_roundtrip_nested_lists_escapes_fences_underline_embed_and_assets() {
             &md_dir,
             &MarkdownExportOptions {
                 root_page_identifier: Some("Round Trip".into()),
+                include_children: true,
             },
         )
         .unwrap();

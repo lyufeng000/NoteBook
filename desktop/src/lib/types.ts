@@ -225,6 +225,7 @@ export interface HtmlTemplateRequest {
 export interface ExportRequest {
   format: 'nb_full' | 'nb_subtree' | 'markdown' | 'html'
   root_page_id?: string | null
+  include_children?: boolean
   output_path?: string | null
 }
 

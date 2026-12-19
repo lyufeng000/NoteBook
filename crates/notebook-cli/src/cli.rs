@@ -735,17 +735,21 @@ pub struct ExportCmd {
 
 #[derive(Debug, Subcommand)]
 pub enum ExportAction {
-    /// Export full notebook or a page subtree as a clean single `.nb` file (`VACUUM INTO`)
+    /// Export full notebook, a page subtree, or a single page as a clean `.nb` file (`VACUUM INTO`)
     Nb {
         /// Destination `.nb` file path
         dest: PathBuf,
 
-        /// Optional root page (`id`, `name`, or path) to export only its subtree
+        /// Optional root page (`id`, `name`, or path) to export only its subtree or single page
         #[arg(long)]
         root: Option<String>,
+
+        /// Exclude child pages when `--root` is specified (export only that single page)
+        #[arg(long, requires = "root")]
+        no_children: bool,
     },
 
-    /// Export full notebook or a page subtree to standard Markdown + `assets/` directory
+    /// Export full notebook, a page subtree, or a single page to standard Markdown + `assets/` directory
     Md {
         /// Destination directory path
         dest: PathBuf,
@@ -753,6 +757,10 @@ pub enum ExportAction {
         /// Optional root page (`id`, `name`, or path)
         #[arg(long)]
         root: Option<String>,
+
+        /// Exclude child pages when `--root` is specified (export only that single page)
+        #[arg(long, requires = "root")]
+        no_children: bool,
     },
 
     /// Export a page, subtree, or notebook to a standalone offline HTML file

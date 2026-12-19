@@ -9,9 +9,9 @@ import {
   FolderOpen,
   Upload,
 } from 'lucide-react'
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { isTauriEnv, notebookApi } from '@/lib/ipc'
-import type { Group, Page, TransferResult } from '@/lib/types'
+import type { ExportRequest, Group, Page, TransferResult } from '@/lib/types'
 import { cn } from '@/lib/utils'
 import {
   AdaptiveGlassActionButton,
@@ -26,12 +26,85 @@ export interface TransferDialogProps {
   open: boolean
   glassEnabled: boolean
   activePage: Page | null
+  pages: Page[]
   groups: Group[]
   onOpenChange: (open: boolean) => void
   onImported: () => Promise<void>
   onNotify: (msg: string, variant?: 'info' | 'success' | 'warning' | 'error') => void
   /** Flush pending editor edits before exporting; false aborts the action. */
   beforeAction?: () => Promise<boolean>
+}
+
+type ExportScope = 'page' | 'subtree' | 'all'
+
+interface ExportPageOption {
+  value: string
+  label: string
+  page: Page
+}
+
+function buildExportPageOptions(pages: Page[], groups: Group[]): ExportPageOption[] {
+  const activePages = pages.filter((p) => p.deleted_at === null)
+  if (activePages.length === 0) return []
+
+  const sortedGroups = [...groups].sort(
+    (a, b) => a.sort_order - b.sort_order || a.id.localeCompare(b.id)
+  )
+  const groupById = new Map(sortedGroups.map((g) => [g.id, g]))
+  const activeGroupIds = new Set(activePages.map((p) => p.group_id))
+  const showGroupPrefix = activeGroupIds.size > 1
+
+  const out: ExportPageOption[] = []
+  const visited = new Set<string>()
+
+  const appendGroupPages = (groupId: string, groupLabel: string | null) => {
+    const groupPages = activePages
+      .filter((p) => p.group_id === groupId)
+      .sort((a, b) => a.sort_order - b.sort_order || a.id.localeCompare(b.id))
+    if (groupPages.length === 0) return
+
+    const idSet = new Set(groupPages.map((p) => p.id))
+    const byParent = new Map<string | null, Page[]>()
+    for (const p of groupPages) {
+      const key = p.parent_id && idSet.has(p.parent_id) ? p.parent_id : null
+      const list = byParent.get(key)
+      if (list) list.push(p)
+      else byParent.set(key, [p])
+    }
+
+    const walk = (parentId: string | null, ancestors: string[]) => {
+      const kids = byParent.get(parentId)
+      if (!kids) return
+      for (const page of kids) {
+        if (visited.has(page.id)) continue
+        visited.add(page.id)
+        const pathParts = [...ancestors, page.name]
+        const label = groupLabel ? `${groupLabel} / ${pathParts.join(' / ')}` : pathParts.join(' / ')
+        out.push({ value: page.id, label, page })
+        walk(page.id, pathParts)
+      }
+    }
+
+    walk(null, [])
+    // Include any disconnected cycle entries without dropping them.
+    for (const page of groupPages) {
+      if (visited.has(page.id)) continue
+      visited.add(page.id)
+      const label = groupLabel ? `${groupLabel} / ${page.name}` : page.name
+      out.push({ value: page.id, label, page })
+    }
+  }
+
+  for (const g of sortedGroups) {
+    appendGroupPages(g.id, showGroupPrefix ? g.name : null)
+  }
+  for (const gid of activeGroupIds) {
+    if (!groupById.has(gid)) {
+      appendGroupPages(gid, null)
+    }
+  }
+
+  return out
 }
 
 function sanitizeFilename(name: string, fallback: string): string {
@@ -47,6 +120,7 @@ export function TransferDialog({
   open,
   glassEnabled,
   activePage,
+  pages,
   groups,
   onOpenChange,
   onImported,
@@ -55,32 +129,58 @@ export function TransferDialog({
 }: TransferDialogProps) {
   const [tab, setTab] = useState<'export' | 'import'>('export')
   const [busy, setBusy] = useState(false)
-  const [exportScope, setExportScope] = useState<'all' | 'subtree'>('all')
+  const [exportScope, setExportScope] = useState<ExportScope>('page')
+  const [selectedPageId, setSelectedPageId] = useState<string>('')
   const [exportPrefix, setExportPrefix] = useState('')
   const [targetGroupId, setTargetGroupId] = useState<string>(groups[0]?.id ?? '')
   const [importUnderActive, setImportUnderActive] = useState(false)
   const [lastResult, setLastResult] = useState<TransferResult | null>(null)
+  const wasOpenRef = useRef(false)
+
+  const pageOptions = useMemo(() => buildExportPageOptions(pages, groups), [pages, groups])
+  const pageSelectOptions = useMemo(
+    () => pageOptions.map((o) => ({ value: o.value, label: o.label })),
+    [pageOptions]
+  )
+  const selectedPage = useMemo(() => {
+    if (!selectedPageId) return activePage
+    return pageOptions.find((o) => o.value === selectedPageId)?.page ?? (activePage?.id === selectedPageId ? activePage : null)
+  }, [selectedPageId, pageOptions, activePage])
 
   useEffect(() => {
+    const justOpened = open && !wasOpenRef.current
+    wasOpenRef.current = open
     if (!open) return
-    setLastResult(null)
+
+    if (justOpened) {
+      setLastResult(null)
+      setExportPrefix('')
+      const defaultPageId = activePage?.id ?? pageOptions[0]?.value ?? ''
+      setSelectedPageId(defaultPageId)
+      setExportScope(defaultPageId ? 'page' : 'all')
+    }
     if (groups.length > 0 && !groups.some((g) => g.id === targetGroupId)) {
       setTargetGroupId(activePage?.group_id ?? groups[0].id)
     }
-  }, [open, groups, targetGroupId, activePage?.group_id])
+  }, [open, groups, targetGroupId, activePage?.id, activePage?.group_id, pageOptions])
 
   useEffect(() => {
-    if (!activePage && exportScope === 'subtree') {
-      setExportScope('all')
+    if (pageOptions.length === 0) {
+      if (selectedPageId !== '') setSelectedPageId('')
+      if (exportScope !== 'all') setExportScope('all')
+      return
     }
-  }, [activePage, exportScope])
+    if (!pageOptions.some((o) => o.value === selectedPageId)) {
+      setSelectedPageId(activePage?.id ?? pageOptions[0].value)
+    }
+  }, [pageOptions, selectedPageId, activePage?.id, exportScope])
 
   const groupSelectOptions = useMemo(
     () => groups.map((g) => ({ value: g.id, label: g.name })),
     [groups]
   )
 
-  const runExport = async (format: 'nb_full' | 'nb_subtree' | 'markdown' | 'html') => {
+  const runExport = async (kind: 'nb' | 'markdown' | 'html') => {
     setBusy(true)
     setLastResult(null)
     try {
@@ -88,46 +188,63 @@ export function TransferDialog({
         const saved = await beforeAction().catch(() => false)
         if (!saved) throw new Error('当前编辑尚未保存，已取消导出')
       }
-      const useSubtree =
-        format === 'nb_subtree' ||
-        ((format === 'markdown' || format === 'html') && exportScope === 'subtree')
-      const rootPageId = useSubtree ? (activePage?.id ?? null) : null
+      const isAll = exportScope === 'all'
+      const includeChildren = exportScope === 'subtree'
+      const targetPage = isAll ? null : selectedPage
+      if (!isAll && !targetPage) {
+        throw new Error('请先选择要导出的笔记页')
+      }
+      const format: ExportRequest['format'] =
+        kind === 'nb' ? (isAll ? 'nb_full' : 'nb_subtree') : kind
+      const rootPageId = targetPage ? targetPage.id : null
       const baseName = sanitizeFilename(
-        exportPrefix.trim() || (useSubtree ? activePage?.name || 'subtree' : 'notebook'),
+        exportPrefix.trim() || (targetPage ? targetPage.name : 'notebook'),
         'notebook'
       )
 
       let outputPath: string | null = null
       if (isTauriEnv()) {
-        if (format === 'markdown') {
+        if (kind === 'markdown') {
           outputPath = await notebookApi.pickDirectory(
-            useSubtree ? '选择当前子树 Markdown 导出目录' : '选择整库 Markdown 导出目录'
+            isAll
+              ? '选择整库 Markdown 导出目录'
+              : includeChildren
+                ? '选择子页面树 Markdown 导出目录'
+                : '选择单页 Markdown 导出目录'
           )
         } else {
-          const filePresets: Record<
-            'nb_full' | 'nb_subtree' | 'html',
-            { title: string; name: string; ext: string; filterName: string }
-          > = {
-            nb_full: {
-              title: '保存完整单文件副本 (.nb)',
-              name: `${baseName}-backup.nb`,
-              ext: 'nb',
-              filterName: 'NoteBook 单文件',
-            },
-            nb_subtree: {
-              title: '保存子页面树单文件 (.nb)',
-              name: `${baseName}.nb`,
-              ext: 'nb',
-              filterName: 'NoteBook 子树文件',
-            },
-            html: {
-              title: '保存独立静态 HTML 网页',
-              name: `${baseName}.html`,
-              ext: 'html',
-              filterName: '静态 HTML 网页',
-            },
-          }
-          const preset = filePresets[format]
+          const preset =
+            kind === 'nb'
+              ? isAll
+                ? {
+                    title: '保存完整单文件副本 (.nb)',
+                    name: `${baseName}-backup.nb`,
+                    ext: 'nb',
+                    filterName: 'NoteBook 单文件',
+                  }
+                : includeChildren
+                  ? {
+                      title: '保存子页面树单文件 (.nb)',
+                      name: `${baseName}.nb`,
+                      ext: 'nb',
+                      filterName: 'NoteBook 子树文件',
+                    }
+                  : {
+                      title: '保存单页笔记文件 (.nb)',
+                      name: `${baseName}.nb`,
+                      ext: 'nb',
+                      filterName: 'NoteBook 单页文件',
+                    }
+              : {
+                  title: isAll
+                    ? '保存整库离线 HTML 网页'
+                    : includeChildren
+                      ? '保存子页面树 HTML 网页'
+                      : '保存单页离线 HTML 网页',
+                  name: `${baseName}.html`,
+                  ext: 'html',
+                  filterName: '静态 HTML 网页',
+                }
           outputPath = await notebookApi.pickSavePath({
             title: preset.title,
             default_name: preset.name,
@@ -143,6 +260,7 @@ export function TransferDialog({
       const res = await notebookApi.exportNotebook({
         format,
         root_page_id: rootPageId,
+        include_children: isAll ? true : includeChildren,
         output_path: outputPath,
       })
       setLastResult(res)
@@ -223,7 +341,7 @@ export function TransferDialog({
       glassEnabled={glassEnabled}
       dismissible={!busy}
       title="导入与导出"
-      description="支持单文件 .nb 无损备份与子树分享（VACUUM INTO）、Markdown 目录 / 独立静态 HTML 导出，以及 Notion / Obsidian 迁移。"
+      description="默认仅导出所选单个笔记页，也可按需切换为含子页面或整个笔记本；支持离线 HTML、Markdown 目录与 .nb 文件。"
       maxWidthClass="w-[min(42rem,calc(100vw-2rem))]"
       footer={
         <AdaptiveGlassButton
@@ -280,6 +398,38 @@ export function TransferDialog({
 
       {tab === 'export' ? (
         <div className="space-y-3">
+          <div className="space-y-2.5 rounded-2xl border border-black/8 bg-[#f5f7fb] p-3.5 text-xs dark:border-white/10 dark:bg-[#1e222b]">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="font-medium text-[var(--nb-text)]">导出范围</span>
+              <AdaptiveGlassTabs<ExportScope>
+                glassEnabled={glassEnabled}
+                aria-label="导出范围"
+                size="sm"
+                value={exportScope}
+                onValueChange={(v) => {
+                  if (v !== 'all' && pageOptions.length === 0) return
+                  setExportScope(v)
+                }}
+                options={[
+                  { value: 'page', label: '仅单页' },
+                  { value: 'subtree', label: '含子页面' },
+                  { value: 'all', label: '整个笔记本' },
+                ]}
+              />
+            </div>
+
+            {exportScope !== 'all' && pageSelectOptions.length > 0 && (
+              <AdaptiveGlassSelect
+                glassEnabled={glassEnabled}
+                label="目标笔记页"
+                value={selectedPageId || pageSelectOptions[0]?.value}
+                onValueChange={(v) => v && setSelectedPageId(v)}
+                options={pageSelectOptions}
+                className="w-full"
+              />
+            )}
+          </div>
+
           {/* Official Liquid GlassInput for optional export file prefix */}
           <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-black/8 bg-[#f5f7fb] px-3.5 py-2.5 dark:border-white/10 dark:bg-[#1e222b]">
             <span className="text-xs font-medium text-[var(--nb-text)]">默认导出文件名</span>
@@ -291,7 +441,7 @@ export function TransferDialog({
               clearLabel="清空文件名"
               value={exportPrefix}
               onValueChange={(val) => setExportPrefix(val)}
-              placeholder={activePage?.name || 'notebook'}
+              placeholder={exportScope === 'all' ? 'notebook' : selectedPage?.name || 'notebook'}
               className="w-60 bg-white text-neutral-900 dark:bg-neutral-800 dark:text-neutral-100"
             />
           </div>
@@ -299,64 +449,84 @@ export function TransferDialog({
           <div className="grid gap-2.5">
             <TransferActionRow
               glassEnabled={glassEnabled}
-              icon={<FileArchive className="size-4" />}
-              title="导出完整单文件副本（.nb）"
-              desc="通过 SQLite VACUUM INTO 导出整理过碎片的完整单文件备份。"
-              actionLabel="导出 .nb"
-              disabled={busy}
-              onAction={() => runExport('nb_full')}
-            />
-            <TransferActionRow
-              glassEnabled={glassEnabled}
-              icon={<FileArchive className="size-4" />}
-              title="导出当前页及子页面树（.nb）"
+              icon={<FileCode2 className="size-4" />}
+              title="导出独立静态 HTML 网页"
               desc={
-                activePage
-                  ? `仅打包「${activePage.name}」及其全部嵌套子页面与关联附件。`
-                  : '请先选择一篇页面'
+                exportScope === 'all'
+                  ? '将整个笔记本所有页面打包为一个带侧栏目录的离线 HTML 文件。'
+                  : exportScope === 'subtree'
+                    ? selectedPage
+                      ? `导出「${selectedPage.name}」及其全部嵌套子页面为单个离线 HTML 文件。`
+                      : '请先选择一篇笔记页'
+                    : selectedPage
+                      ? `仅导出「${selectedPage.name}」这一页为单个离线 HTML 文件（不含其他页面与侧栏）。`
+                      : '请先选择一篇笔记页'
               }
-              actionLabel="导出子树"
-              disabled={busy || !activePage}
-              onAction={() => runExport('nb_subtree')}
+              actionLabel={
+                exportScope === 'all'
+                  ? '导出整库 HTML'
+                  : exportScope === 'subtree'
+                    ? '导出子树 HTML'
+                    : '导出单页 HTML'
+              }
+              disabled={busy || (exportScope !== 'all' && !selectedPage)}
+              onAction={() => runExport('html')}
             />
-          </div>
-
-          <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-black/8 px-3.5 py-2 text-xs dark:border-white/10">
-            <span className="font-medium text-[var(--nb-text)]">Markdown / HTML 导出范围</span>
-            <AdaptiveGlassTabs<'all' | 'subtree'>
-              glassEnabled={glassEnabled}
-              aria-label="导出范围"
-              size="sm"
-              value={exportScope}
-              onValueChange={(v) => {
-                if (v === 'subtree' && !activePage) return
-                setExportScope(v)
-              }}
-              options={[
-                { value: 'all', label: '整个笔记本' },
-                { value: 'subtree', label: '仅当前页及子树' },
-              ]}
-            />
-          </div>
-
-          <div className="grid gap-2.5">
             <TransferActionRow
               glassEnabled={glassEnabled}
               icon={<FileText className="size-4" />}
               title="导出标准 Markdown + 附件目录"
-              desc="选择目标文件夹，输出层级 Markdown 文件及相对路径 assets/ 图片目录。"
-              actionLabel="选目录导出"
-              disabled={busy}
+              desc={
+                exportScope === 'all'
+                  ? '选择目标文件夹，导出整个笔记本的层级 Markdown 文件及相对路径 assets/ 图片目录。'
+                  : exportScope === 'subtree'
+                    ? selectedPage
+                      ? `选择目标文件夹，导出「${selectedPage.name}」及其子页面的层级 Markdown 与 assets/ 目录。`
+                      : '请先选择一篇笔记页'
+                    : selectedPage
+                      ? `选择目标文件夹，仅导出「${selectedPage.name}.md」及该页引用的 assets/ 图片。`
+                      : '请先选择一篇笔记页'
+              }
+              actionLabel={
+                exportScope === 'all'
+                  ? '选目录导出'
+                  : exportScope === 'subtree'
+                    ? '导出子树 MD'
+                    : '导出单页 MD'
+              }
+              disabled={busy || (exportScope !== 'all' && !selectedPage)}
               onAction={() => runExport('markdown')}
             />
             <TransferActionRow
               glassEnabled={glassEnabled}
-              icon={<FileCode2 className="size-4" />}
-              title="导出独立静态 HTML 网页"
-              desc="输出浏览器离线直开的单文件 HTML（含折叠交互、KaTeX 公式与 HTML 挂载块）。"
-              actionLabel="导出 HTML"
-              disabled={busy}
-              onAction={() => runExport('html')}
+              icon={<FileArchive className="size-4" />}
+              title={
+                exportScope === 'all'
+                  ? '导出完整单文件副本（.nb）'
+                  : exportScope === 'subtree'
+                    ? '导出所选页及子页面树（.nb）'
+                    : '导出所选单页（.nb）'
+              }
+              desc={
+                exportScope === 'all'
+                  ? '通过 SQLite VACUUM INTO 导出整理过碎片的完整单文件备份。'
+                  : exportScope === 'subtree'
+                    ? selectedPage
+                      ? `仅打包「${selectedPage.name}」及其全部嵌套子页面与关联附件。`
+                      : '请先选择一篇笔记页'
+                    : selectedPage
+                      ? `仅打包「${selectedPage.name}」与该页引用附件为独立 .nb 文件（不含子页面）。`
+                      : '请先选择一篇笔记页'
+              }
+              actionLabel={
+                exportScope === 'all'
+                  ? '导出整库 .nb'
+                  : exportScope === 'subtree'
+                    ? '导出子树 .nb'
+                    : '导出单页 .nb'
+              }
+              disabled={busy || (exportScope !== 'all' && !selectedPage)}
+              onAction={() => runExport('nb')}
             />
           </div>
         </div>

@@ -52,7 +52,7 @@ interface FallbackToastItem {
 }
 
 const DEFAULT_APP_INFO: AppInfo = {
-  version: '0.1.9',
+  version: '0.1.10',
   update_endpoint:
     'https://github.com/lyufeng000/NoteBook/releases/latest/download/latest.json',
   repo_url: 'https://github.com/lyufeng000/NoteBook',
@@ -2410,6 +2410,7 @@ export function App() {
         open={transferOpen}
         glassEnabled={glassEnabled}
         activePage={activePageDetail?.page ?? null}
+        pages={pages}
         groups={groups}
         onOpenChange={setTransferOpen}
         beforeAction={flushCurrentEditor}

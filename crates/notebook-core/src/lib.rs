@@ -570,6 +570,19 @@ impl NotebookStore {
         )
     }
 
+    pub fn export_single_page(
+        &self,
+        page_identifier: &str,
+        dest_path: impl AsRef<Path>,
+    ) -> CoreResult<ExportResult> {
+        repo::export::export_single_page(
+            self.db.conn(),
+            self.db.path(),
+            page_identifier,
+            dest_path.as_ref(),
+        )
+    }
+
     pub fn export_markdown(
         &self,
         dest_dir: impl AsRef<Path>,

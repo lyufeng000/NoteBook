@@ -2312,7 +2312,7 @@ dependencies = [
 
 [[package]]
 name = "notebook-cli"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "chrono",
  "clap",
@@ -2326,7 +2326,7 @@ dependencies = [
 
 [[package]]
 name = "notebook-core"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -2346,7 +2346,7 @@ dependencies = [
 
 [[package]]
 name = "notebook-desktop"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "notebook-core",
  "serde",

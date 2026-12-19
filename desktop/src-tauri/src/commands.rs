@@ -162,6 +162,8 @@ pub struct FileFilterDto {
 pub struct ExportRequestDto {
     pub format: String,
     pub root_page_id: Option<String>,
+    #[serde(default)]
+    pub include_children: Option<bool>,
     pub output_path: Option<String>,
 }
 
@@ -1289,6 +1291,8 @@ fn execute_export_notebook(
         .filter(|s| !s.is_empty())
         .map(str::to_string);
 
+    let include_children = req.include_children.unwrap_or(true);
+
     match req.format.as_str() {
         "nb_full" => {
             let res = store.export_full_notebook(&dest).map_err(map_err)?;
@@ -1305,12 +1309,21 @@ fn execute_export_notebook(
         "nb_subtree" => {
             let root = root_id
                 .as_deref()
-                .ok_or_else(|| "[VALIDATION_ERROR] 子树导出需要指定根页面".to_string())?;
-            let res = store.export_subtree(root, &dest).map_err(map_err)?;
+                .ok_or_else(|| "[VALIDATION_ERROR] 页面导出需要指定目标页面".to_string())?;
+            let res = if include_children {
+                store.export_subtree(root, &dest).map_err(map_err)?
+            } else {
+                store.export_single_page(root, &dest).map_err(map_err)?
+            };
+            let label = if include_children {
+                "已导出子页面树单文件"
+            } else {
+                "已导出单页 .nb 文件"
+            };
             Ok(TransferResultDto {
                 ok: true,
                 message: format!(
-                    "已导出子页面树单文件（{} 页，{} 块，{} 附件，{} 字节）",
+                    "{label}（{} 页，{} 块，{} 附件，{} 字节）",
                     res.page_count, res.block_count, res.asset_count, res.file_size_bytes
                 ),
                 output_path: Some(res.output_path),
@@ -1318,18 +1331,25 @@ fn execute_export_notebook(
             })
         }
         "markdown" => {
+            let single_page = root_id.is_some() && !include_children;
             let res = store
                 .export_markdown(
                     &dest,
                     &MarkdownExportOptions {
                         root_page_identifier: root_id,
+                        include_children,
                     },
                 )
                 .map_err(map_err)?;
+            let label = if single_page {
+                "已导出单页 Markdown 与附件"
+            } else {
+                "已导出 Markdown 与附件目录"
+            };
             Ok(TransferResultDto {
                 ok: true,
                 message: format!(
-                    "已导出 Markdown 与附件目录（{} 页，{} 块，{} 附件，{} 字节）",
+                    "{label}（{} 页，{} 块，{} 附件，{} 字节）",
                     res.page_count, res.block_count, res.asset_count, res.total_bytes
                 ),
                 output_path: Some(res.output_path),
@@ -1337,6 +1357,7 @@ fn execute_export_notebook(
             })
         }
         "html" => {
+            let single_page = root_id.is_some() && !include_children;
             let initial_theme = match store.config().appearance.theme {
                 ThemeMode::Dark => Some("dark".to_string()),
                 _ => Some("light".to_string()),
@@ -1346,16 +1367,21 @@ fn execute_export_notebook(
                     &dest,
                     &HtmlExportOptions {
                         root_page_identifier: root_id,
-                        include_children: true,
+                        include_children,
                         initial_theme,
                         title: None,
                     },
                 )
                 .map_err(map_err)?;
+            let label = if single_page {
+                "已导出单页离线 HTML"
+            } else {
+                "已导出离线静态 HTML"
+            };
             Ok(TransferResultDto {
                 ok: true,
                 message: format!(
-                    "已导出离线静态 HTML（{} 页，{} 块，{} 附件，{} 字节）",
+                    "{label}（{} 页，{} 块，{} 附件，{} 字节）",
                     res.page_count, res.block_count, res.asset_count, res.total_bytes
                 ),
                 output_path: Some(res.output_path),
@@ -1818,6 +1844,7 @@ mod tests {
             &ExportRequestDto {
                 format: "markdown".to_string(),
                 root_page_id: None,
+                include_children: None,
                 output_path: Some(md_dir.to_string_lossy().to_string()),
             },
         )
@@ -1832,6 +1859,7 @@ mod tests {
             &ExportRequestDto {
                 format: "html".to_string(),
                 root_page_id: None,
+                include_children: None,
                 output_path: Some(html_file.to_string_lossy().to_string()),
             },
         )
@@ -1846,6 +1874,7 @@ mod tests {
             &ExportRequestDto {
                 format: "nb_full".to_string(),
                 root_page_id: None,
+                include_children: None,
                 output_path: Some(nb_file.to_string_lossy().to_string()),
             },
         )
@@ -1892,6 +1921,66 @@ mod tests {
         .unwrap();
         assert!(imp_notion.ok);
         assert!(imp_notion.imported_pages.unwrap_or(0) >= 1);
+
+        // 5. Single-page export with `include_children: Some(false)` omits descendant pages
+        let parent_page = store.list_pages(false).unwrap()[0].clone();
+        let child_page = store
+            .create_page(notebook_core::CreatePageInput {
+                name: "ChildOnlyHidden".to_string(),
+                group_id: parent_page.group_id.clone(),
+                parent_id: Some(parent_page.id.clone()),
+                sort_order: None,
+                icon: None,
+                full_width: None,
+            })
+            .unwrap();
+        let single_html = dir.join("single_page.html");
+        let s_html_res = execute_export_notebook(
+            &store,
+            &ExportRequestDto {
+                format: "html".to_string(),
+                root_page_id: Some(parent_page.id.clone()),
+                include_children: Some(false),
+                output_path: Some(single_html.to_string_lossy().to_string()),
+            },
+        )
+        .unwrap();
+        assert!(s_html_res.ok);
+        assert!(s_html_res.message.contains("单页离线 HTML"));
+        assert!(s_html_res.message.contains("1 页"));
+        let single_html_text = std::fs::read_to_string(&single_html).unwrap();
+        assert!(!single_html_text.contains("<aside class=\"nb-sidebar\""));
+        assert!(!single_html_text.contains("class=\"nb-shell has-sidebar\""));
+        assert!(!single_html_text.contains(&child_page.name));
+
+        let single_md_dir = dir.join("single_md_out");
+        let s_md_res = execute_export_notebook(
+            &store,
+            &ExportRequestDto {
+                format: "markdown".to_string(),
+                root_page_id: Some(parent_page.id.clone()),
+                include_children: Some(false),
+                output_path: Some(single_md_dir.to_string_lossy().to_string()),
+            },
+        )
+        .unwrap();
+        assert!(s_md_res.ok);
+        assert!(s_md_res.message.contains("1 页"));
+
+        let single_nb = dir.join("single_page.nb");
+        let s_nb_res = execute_export_notebook(
+            &store,
+            &ExportRequestDto {
+                format: "nb_subtree".to_string(),
+                root_page_id: Some(parent_page.id),
+                include_children: Some(false),
+                output_path: Some(single_nb.to_string_lossy().to_string()),
+            },
+        )
+        .unwrap();
+        assert!(s_nb_res.ok);
+        assert!(s_nb_res.message.contains("单页 .nb 文件"));
+        assert!(s_nb_res.message.contains("1 页"));
 
         drop(store);
         let _ = std::fs::remove_dir_all(&dir);

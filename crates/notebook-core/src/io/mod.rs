@@ -130,11 +130,23 @@ pub struct ImportResult {
 }
 
 /// Options for Markdown directory export.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MarkdownExportOptions {
-    /// Export only a specific page and its sub-page tree (supports `id`, `name`, or path).
-    /// When `None`, exports all active groups and pages.
+    /// Export only a specific page (and its sub-page tree when `include_children` is true;
+    /// supports `id`, `name`, or path). When `None`, exports all active groups and pages.
     pub root_page_identifier: Option<String>,
+    /// Include descendant subpages when `root_page_identifier` is provided (default `true`).
+    #[serde(default = "default_true")]
+    pub include_children: bool,
+}
+
+impl Default for MarkdownExportOptions {
+    fn default() -> Self {
+        Self {
+            root_page_identifier: None,
+            include_children: true,
+        }
+    }
 }
 
 /// Options for standalone offline static HTML export.

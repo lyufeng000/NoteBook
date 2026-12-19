@@ -118,8 +118,8 @@ nb block delete <block_id> --expected-version <N> --json
 - **不擅自建空库**：`tree`、`ls`、`search`、`page get/update/move/delete/snapshots/rollback`、`block *`、`trash *`、`vacuum`、`html attach`、`export *` 等操作已有库/页面的命令遇到不存在的库路径会返回退出码 3，不会生成空 `.nb` 文件；仅 `group create`、`page create` 与 `import` 可按需初始化新库。
 - **导出与导入**：
   ```bash
-  nb export nb <dest.nb> [--root <target>] --json
-  nb export md <dest_dir> [--root <target>] --json
+  nb export nb <dest.nb> [--root <target>] [--no-children] --json
+  nb export md <dest_dir> [--root <target>] [--no-children] --json
   nb export html <dest.html> [--root <target>] [--no-children] [--theme light|dark] --json
   nb import notion <zip_or_dir> [--group "<分组>"] [--parent <target>] --json
   nb import obsidian <vault_dir> [--group "<分组>"] [--parent <target>] --json
